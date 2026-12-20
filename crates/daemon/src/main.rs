@@ -2,10 +2,13 @@
 //!
 //! This is a first draft of all of v1: the passthrough mount with the reserved, read-only `.amber`
 //! namespace (M1), history capture into the CAS and SQLite index (M2), the four history views with
-//! process attribution and `.amberignore` (M3), and retention and garbage collection (M4). It hasn't
-//! been compiled or proved yet.
+//! process attribution and `.amberignore` (M3), and retention and garbage collection (M4). A mounted
+//! daemon also answers `gc`, `status` and `unmount` on a control socket in its state directory. It
+//! hasn't been compiled or proved yet.
 
 mod capture;
+mod collection;
+mod control;
 mod fs;
 mod history;
 mod mounting;
@@ -15,12 +18,13 @@ mod sys;
 mod zstd;
 
 use amber_blake3 as blake3;
-use amber_core::{gc, ignore, paths, retention};
+use amber_core::control::{Request, BUSY, DEGRADED};
+use amber_core::{ignore, mountinfo, paths};
 use amber_wire::BUFFER_LEN;
 
 const USAGE: &str = "usage:
   amber mount   --backing DIR --mountpoint DIR [--state DIR] [--foreground]
-  amber unmount --mountpoint DIR
+  amber unmount --mountpoint DIR [--state DIR]
   amber status  [--state DIR]
   amber gc      [--state DIR] [--max-bytes N] [--grace SECS]";
 
@@ -273,13 +277,20 @@ fn mount(options: Options, foreground: bool) -> u8 {
         Err(errno) => return fail(&format!("can't read history: {}", describe(errno))),
     }
 
+    // Listening before the mount exists means a client that finds the mount also finds its daemon.
+    let server = match control::Server::start(state_dir) {
+        Ok(server) => server,
+        Err(errno) => return fail(&format!("can't listen on the control socket: {}", describe(errno))),
+    };
+
     let fuse = match sys::open_absolute(b"/dev/fuse", sys::O_RDWR, 0) {
         Ok(fd) => fd,
         Err(errno) => return fail(&format!("can't open /dev/fuse: {}", describe(errno))),
     };
     let uid = sys::uid();
     let gid = sys::gid();
-    if let Err(errno) = mounting::mount(&mountpoint, fuse, uid, gid) {
+    // The mount's source is the state directory, so `amber unmount` can find the control socket.
+    if let Err(errno) = mounting::mount(&state, &mountpoint, fuse, uid, gid) {
         return fail(&format!(
             "can't mount at {}: {} (this version calls mount(2) itself, so it needs CAP_SYS_ADMIN)",
             show(&mountpoint),
@@ -293,7 +304,7 @@ fn mount(options: Options, foreground: bool) -> u8 {
         .map(|it| it.as_secs())
         .unwrap_or(0);
     let mut fs = fs::Fs::new(root_fd, &root, uid, gid, started, capture::Capture::new(store, rules), history);
-    serve(fuse, &mut fs)
+    serve(fuse, &mut fs, server)
 }
 
 /// Reads `.amberignore`, if there is one, once per mount. A bad rule blocks the mount, so history
@@ -337,39 +348,177 @@ fn read_ignore_file(root_fd: u32) -> Result<ignore::Rules, String> {
 }
 
 /// Answers requests until the mount goes away.
-fn serve(fuse: u32, fs: &mut fs::Fs) -> u8 {
+fn serve(fuse: u32, fs: &mut fs::Fs, server: control::Server) -> u8 {
     let mut buffer = vec![0u8; BUFFER_LEN];
-    loop {
-        let count = match sys::read(fuse, &mut buffer) {
-            Ok(count) => count,
-            // The kernel dropped an interrupted request, or a signal arrived.
-            Err(sys::ENOENT) | Err(sys::EINTR) | Err(sys::EAGAIN) => continue,
-            Err(sys::ENODEV) => {
-                eprintln!("amber: unmounted");
-                return 0;
-            }
-            Err(errno) => return fail(&format!("reading /dev/fuse failed: {}", describe(errno))),
+    let code = loop {
+        let (fuse_ready, control_ready) = match sys::poll_two(fuse, server.fd()) {
+            Ok(it) => it,
+            Err(sys::EINTR) => continue,
+            Err(errno) => break fail(&format!("waiting for requests failed: {}", describe(errno))),
         };
-        if let Some(reply) = fs.handle(&buffer[..count]) {
-            match sys::write(fuse, &reply) {
-                // The request was interrupted and is gone.
-                Ok(_) | Err(sys::ENOENT) => {}
-                Err(sys::ENODEV) => return 0,
-                Err(errno) => return fail(&format!("writing to /dev/fuse failed: {}", describe(errno))),
+        // FUSE goes first, so a release that the kernel queued as a file was closed is settled before a
+        // drain counts what is open.
+        if fuse_ready {
+            match serve_one(fuse, fs, &mut buffer) {
+                Ok(true) => {}
+                Ok(false) => break 0,
+                Err(code) => break code,
             }
         }
+        if control_ready {
+            if let Some(connection) = server.accept() {
+                answer_control(fs, connection);
+            }
+        }
+    };
+    fs.shutdown();
+    server.stop();
+    code
+}
+
+/// Reads and answers one FUSE request. `Ok(false)` once the mount is gone.
+fn serve_one(fuse: u32, fs: &mut fs::Fs, buffer: &mut [u8]) -> Result<bool, u8> {
+    let count = match sys::read(fuse, buffer) {
+        Ok(count) => count,
+        // The kernel dropped an interrupted request, or a signal arrived.
+        Err(sys::ENOENT) | Err(sys::EINTR) | Err(sys::EAGAIN) => return Ok(true),
+        Err(sys::ENODEV) => {
+            eprintln!("amber: unmounted");
+            return Ok(false);
+        }
+        Err(errno) => return Err(fail(&format!("reading /dev/fuse failed: {}", describe(errno)))),
+    };
+    if let Some(reply) = fs.handle(&buffer[..count]) {
+        match sys::write(fuse, &reply) {
+            // The request was interrupted and is gone.
+            Ok(_) | Err(sys::ENOENT) => {}
+            Err(sys::ENODEV) => return Ok(false),
+            Err(errno) => return Err(fail(&format!("writing to /dev/fuse failed: {}", describe(errno)))),
+        }
+    }
+    Ok(true)
+}
+
+/// Serves one control request, between two FUSE requests.
+fn answer_control(fs: &mut fs::Fs, mut connection: control::Connection) {
+    let request = match connection.request() {
+        Some(request) => request,
+        None => return connection.answer(&["amber: not a control request".to_string()], 2),
+    };
+    match request {
+        Request::Status => {
+            let (files, dirs, past) = fs.open_handles();
+            let mut lines = open_lines(&files, dirs, past);
+            lines.push(format!("capture: {}", if fs.is_suspended() { "suspended until the next mount" } else { "on" }));
+            connection.answer(&lines, 0);
+        }
+        Request::Drain => {
+            let failed = fs.capture_pending("a file's pending changes couldn't be recorded before unmount");
+            let (files, dirs, past) = fs.open_handles();
+            let mut lines = open_lines(&files, dirs, past);
+            for path in &failed {
+                lines.push(format!("unrecorded: {}", show(path)));
+            }
+            if fs.is_suspended() {
+                lines.push("capture: suspended since a change couldn't be recorded".to_string());
+            }
+            let code = if files.len() as u64 + dirs + past > 0 {
+                BUSY
+            } else if fs.is_suspended() || !failed.is_empty() {
+                DEGRADED
+            } else {
+                0
+            };
+            connection.answer(&lines, code);
+        }
+        Request::Collect { max_bytes, grace } => match fs.collect(max_bytes, grace) {
+            Ok(report) => connection.answer(&report.lines(), report.code()),
+            Err(errno) => connection.answer(&[format!("amber: can't collect: {}", describe(errno))], 1),
+        },
     }
 }
 
+fn open_lines(files: &[Vec<u8>], dirs: u64, past: u64) -> Vec<String> {
+    let mut lines = vec![
+        format!("open files: {}", files.len()),
+        format!("open directories: {}", dirs),
+        format!("open history files: {}", past),
+    ];
+    for path in files.iter().take(20) {
+        lines.push(format!("  open: {}", show(path)));
+    }
+    lines
+}
+
+fn print_lines(lines: &[Vec<u8>]) {
+    for line in lines {
+        println!("{}", show(line));
+    }
+}
+
+/// The state directory of the Amber mount at `mountpoint`, from the mount's source.
+fn state_of_mount(mountpoint: &[u8]) -> Option<Vec<u8>> {
+    let fd = sys::open_absolute(b"/proc/self/mountinfo", sys::O_RDONLY, 0).ok()?;
+    let table = store::read_all(fd, 1 << 22);
+    sys::close(fd);
+    mountinfo::find_source(&table.ok()?, mountpoint, mountinfo::FSTYPE)
+}
+
+/// Asks the daemon to record every pending batch and say what is still open, then detaches. A busy
+/// mount stays mounted, and the open files are listed. A degraded one is detached, with exit status 3.
 fn unmount(options: Options) -> u8 {
-    let mountpoint = match options.mountpoint {
+    let given = match options.mountpoint {
         Some(it) => it,
         None => return fail("unmount needs --mountpoint"),
     };
-    // Writes go straight to the backing tree, so there is nothing to drain in this version.
+    // Resolving the mountpoint looks through the mount, so the descriptor is closed at once. A daemon
+    // that is gone leaves a mount that can't be resolved; its path is then taken as given.
+    let mountpoint = match canonical(&given) {
+        Ok((fd, path)) => {
+            sys::close(fd);
+            path
+        }
+        Err(_) => given.clone(),
+    };
+    let state = match options.state {
+        Some(state) => Some(state),
+        None => state_of_mount(&mountpoint),
+    };
+    let mut code = 0;
+    match state.as_ref().and_then(|state| sys::open_absolute(state, sys::O_PATH | sys::O_DIRECTORY, 0).ok()) {
+        Some(dir) => {
+            // A file closed just before this may still have its release on the way to the daemon,
+            // so a busy answer is asked again a few times before it counts.
+            let mut answer = control::ask(dir, Request::Drain);
+            let mut tries = 0;
+            while tries < 10 && matches!(answer, Some((_, BUSY))) {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                answer = control::ask(dir, Request::Drain);
+                tries += 1;
+            }
+            sys::close(dir);
+            match answer {
+                Some((lines, BUSY)) => {
+                    print_lines(&lines);
+                    return fail("the mount is busy, so it stays mounted; close what is open under it and try again");
+                }
+                Some((lines, reply)) => {
+                    if reply != 0 {
+                        print_lines(&lines);
+                    }
+                    if reply == DEGRADED {
+                        eprintln!("amber: some history couldn't be recorded; `amber status` lists the gaps");
+                    }
+                    code = reply;
+                }
+                None => eprintln!("amber: no Amber daemon answers for {}; detaching without draining", show(&mountpoint)),
+            }
+        }
+        None => eprintln!("amber: {} isn't a mount that Amber can find; detaching without draining", show(&mountpoint)),
+    }
     match mounting::unmount(&mountpoint) {
-        Ok(()) => 0,
-        Err(sys::EBUSY) => fail("the mount is busy: a file or directory under it is still open"),
+        Ok(()) => code,
+        Err(sys::EBUSY) => fail("the mount is busy: something under it was opened after the drain"),
         Err(errno) => fail(&format!("can't unmount {}: {}", show(&mountpoint), describe(errno))),
     }
 }
@@ -419,11 +568,17 @@ fn status(options: Options) -> u8 {
             println!("  gap: {} ({})", show(&reason), names.join(", "));
         }
     }
+    if mounted {
+        match control::ask(dir, Request::Status) {
+            Some((lines, _)) => print_lines(&lines),
+            None => println!("daemon: not answering on its control socket"),
+        }
+    }
     if gaps > 0 || pending > 0 { 3 } else { 0 }
 }
 
-/// Retention and collection, offline: the daemon must not be mounted on this state. Online collection
-/// through the daemon isn't in this draft.
+/// Retention and collection. A mounted daemon runs it between requests; otherwise it runs here, under
+/// the same state lock.
 fn collect(options: Options) -> u8 {
     let state = match options.state {
         Some(it) => it,
@@ -434,7 +589,13 @@ fn collect(options: Options) -> u8 {
         Err(message) => return fail(&message),
     };
     if mounted {
-        return fail("this state directory is mounted; unmount it first, since this version collects only offline");
+        return match control::ask(dir, Request::Collect { max_bytes: options.max_bytes, grace: options.grace }) {
+            Some((lines, code)) => {
+                print_lines(&lines);
+                code
+            }
+            None => fail("a daemon holds this state directory but doesn't answer on its control socket"),
+        };
     }
     let mut store = match store::Store::open(dir, &state) {
         Ok(store) => store,
@@ -443,60 +604,13 @@ fn collect(options: Options) -> u8 {
     if let Err(errno) = store.recover() {
         return fail(&format!("can't recover the state directory: {}", describe(errno)));
     }
-    let plan = (|| -> Result<(Vec<u64>, bool, u64), i32> {
-        let revisions = store.revisions()?;
-        let live = store.live_revisions()?;
-        let now = store::now_ns();
-        let candidates: Vec<retention::Candidate> =
-            revisions.iter().map(|it| retention::Candidate { id: it.id, path: it.path.clone(), time_ns: it.time_ns }).collect();
-        let keep = retention::plan(&candidates, now, &live);
-        let mut drop: Vec<u64> = revisions.iter().map(|it| it.id).filter(|id| keep.binary_search(id).is_err()).collect();
-        let mut impossible = false;
-        let mut kept_bytes = 0;
-        if let Some(max_bytes) = options.max_bytes {
-            let objects = store.objects()?;
-            let holders: Vec<gc::Holder> = revisions
-                .iter()
-                .filter(|it| keep.binary_search(&it.id).is_ok())
-                .filter_map(|it| it.object.map(|digest| gc::Holder { id: it.id, time_ns: it.time_ns, digest, protected: live.contains(&it.id) }))
-                .collect();
-            let cap = gc::plan_cap(&holders, &objects, max_bytes);
-            drop.extend_from_slice(&cap.drop);
-            impossible = cap.impossible;
-            kept_bytes = cap.kept_bytes;
+    match collection::run(&mut store, options.max_bytes, options.grace, &[]) {
+        Ok(report) => {
+            for line in report.lines() {
+                println!("{}", line);
+            }
+            report.code()
         }
-        Ok((drop, impossible, kept_bytes))
-    })();
-    let (drop, impossible, _) = match plan {
-        Ok(it) => it,
-        Err(errno) => return fail(&format!("can't plan collection: {}", describe(errno))),
-    };
-    let (count, reclaimed) = match store.drop_and_queue(&drop, &[]) {
-        Ok(it) => it,
-        Err(errno) => return fail(&format!("can't commit the collection: {}", describe(errno))),
-    };
-    let pending = match store.replay_deletions() {
-        Ok(_) => 0,
-        Err(errno) => {
-            eprintln!("amber: some deletions are still queued: {}", describe(errno));
-            count
-        }
-    };
-    let _ = store.remove_temps(options.grace);
-    let reachable = match store.counts() {
-        Ok(counts) => counts[2],
-        Err(_) => -1,
-    };
-    println!("dropped revisions: {}", drop.len());
-    println!("reachable bytes: {}", reachable);
-    println!("reclaimed bytes: {}", reclaimed);
-    println!("pending objects: {}", pending);
-    if impossible {
-        println!("the byte cap can't be met: protected history alone is larger");
-    }
-    match store.verify() {
-        Ok(broken) if broken.is_empty() => 0,
-        Ok(broken) => fail(&format!("{} referenced objects are missing or damaged", broken.len())),
-        Err(errno) => fail(&format!("can't verify objects: {}", describe(errno))),
+        Err(errno) => fail(&format!("can't collect: {}", describe(errno))),
     }
 }

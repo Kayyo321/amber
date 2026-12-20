@@ -1,0 +1,163 @@
+//! The control channel's format. A running daemon listens on `control`, a Unix socket in its state
+//! directory, and `amber gc`, `amber unmount` and `amber status` talk to it there. A client sends one
+//! request line; the daemon answers with `key: value` lines and then `end N`, where N is the command's
+//! exit status. The state directory is private to the mounting user, so only that user and root can
+//! reach the socket.
+
+/// The exit status of a drain that found something still open. The mount stays mounted.
+pub const BUSY: u8 = 4;
+
+/// The exit status of a drain, or an unmount, after some history couldn't be recorded.
+pub const DEGRADED: u8 = 3;
+
+/// The longest request line, with its newline.
+pub const MAX_LINE: usize = 128;
+
+#[derive(Clone, Copy)]
+pub enum Request {
+    /// Retention and collection, with a best-effort byte cap and the grace period for leftover temps.
+    Collect { max_bytes: Option<u64>, grace: u64 },
+    /// Capture every pending batch and say what is still open, before a clean detach.
+    Drain,
+    /// Open handles and whether capture is suspended.
+    Status,
+}
+
+/// A decimal number with no sign, or `None` past `u64`.
+#[total]
+pub fn number(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() == 0 {
+        return None;
+    }
+    let mut value: u64 = 0;
+    for &byte in bytes {
+        if byte < b'0' || byte > b'9' {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add((byte - b'0') as u64)?;
+    }
+    Some(value)
+}
+
+fn push_number(out: &mut Vec<u8>, value: u64) {
+    let mut digits = Vec::new();
+    let mut rest = value;
+    loop {
+        digits.push(b'0' + (rest % 10) as u8);
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    while let Some(digit) = digits.pop() {
+        out.push(digit);
+    }
+}
+
+/// `gc MAX GRACE`, where MAX is `-` for no cap, `drain` or `status`, each with its newline.
+pub fn encode_request(request: Request) -> Vec<u8> {
+    let mut out = Vec::new();
+    match request {
+        Request::Collect { max_bytes, grace } => {
+            out.extend_from_slice(b"gc ");
+            match max_bytes {
+                Some(it) => push_number(&mut out, it),
+                None => out.push(b'-'),
+            }
+            out.push(b' ');
+            push_number(&mut out, grace);
+        }
+        Request::Drain => out.extend_from_slice(b"drain"),
+        Request::Status => out.extend_from_slice(b"status"),
+    }
+    out.push(b'\n');
+    out
+}
+
+/// Reads one request line, with or without its newline. Anything else is `None`.
+pub fn parse_request(line: &[u8]) -> Option<Request> {
+    let line = match line.last() {
+        Some(b'\n') => &line[..line.len() - 1],
+        _ => line,
+    };
+    if line.len() >= MAX_LINE {
+        return None;
+    }
+    let mut words = line.split(|byte| *byte == b' ');
+    let request = match words.next()? {
+        b"drain" => Request::Drain,
+        b"status" => Request::Status,
+        b"gc" => {
+            let max_bytes = match words.next()? {
+                b"-" => None,
+                it => Some(number(it)?),
+            };
+            let grace = number(words.next()?)?;
+            Request::Collect { max_bytes, grace }
+        }
+        _ => return None,
+    };
+    if words.next().is_some() { None } else { Some(request) }
+}
+
+/// The last line of a reply.
+pub fn encode_end(code: u8) -> Vec<u8> {
+    let mut out = b"end ".to_vec();
+    push_number(&mut out, code as u64);
+    out.push(b'\n');
+    out
+}
+
+/// The exit status in an `end N` line, without its newline.
+pub fn parse_end(line: &[u8]) -> Option<u8> {
+    if line.len() < 5 || &line[..4] != b"end " {
+        return None;
+    }
+    let code = number(&line[4..])?;
+    if code > 255 { None } else { Some(code as u8) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn same(a: Request, b: Request) -> bool {
+        match (a, b) {
+            (Request::Drain, Request::Drain) | (Request::Status, Request::Status) => true,
+            (Request::Collect { max_bytes: m, grace: g }, Request::Collect { max_bytes: n, grace: h }) => m == n && g == h,
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn requests_round_trip() {
+        for request in [
+            Request::Drain,
+            Request::Status,
+            Request::Collect { max_bytes: None, grace: 3600 },
+            Request::Collect { max_bytes: Some(0), grace: 0 },
+            Request::Collect { max_bytes: Some(u64::MAX), grace: 12 },
+        ] {
+            let line = encode_request(request);
+            assert!(line.len() < MAX_LINE);
+            assert!(same(parse_request(&line).unwrap(), request));
+        }
+    }
+
+    #[test]
+    fn refuses_other_lines() {
+        for line in [&b""[..], b"gc", b"gc 1", b"gc x 1", b"gc 1 2 3", b"drain now", b"stop\n", b"gc 99999999999999999999 1", b"gc -1 1"] {
+            assert!(parse_request(line).is_none());
+        }
+        assert!(parse_request(&[b'a'; MAX_LINE]).is_none());
+    }
+
+    #[test]
+    fn reads_end_lines() {
+        assert!(parse_end(&encode_end(3)[..5]) == Some(3));
+        assert!(parse_end(b"end 255") == Some(255));
+        assert!(parse_end(b"end 256") == None);
+        assert!(parse_end(b"end") == None);
+        assert!(parse_end(b"busy: 1") == None);
+    }
+}

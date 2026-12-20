@@ -58,6 +58,20 @@ impl History {
         }
     }
 
+    /// Takes dropped revisions out of the views. Their nodes keep their IDs, which now resolve to
+    /// nothing, so the kernel's cached IDs never come to mean another node.
+    pub fn remove(&mut self, dropped: &[u64]) {
+        if dropped.is_empty() {
+            return;
+        }
+        self.events.retain(|event| dropped.binary_search(&event.id).is_err());
+        for id in dropped {
+            self.objects.remove(id);
+            self.sizes.remove(id);
+            self.times.remove(id);
+        }
+    }
+
     fn id_for(&mut self, path: Vec<Vec<u8>>) -> Option<u64> {
         if let Some(id) = self.ids.get(&path) {
             return Some(*id);

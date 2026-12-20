@@ -90,6 +90,7 @@ Objects are named by **BLAKE3**, implemented in pure Rattle. The digest is 32 by
 ```
 <amber-state>/
   lock
+  control
   amber.db
   amber.db-wal
   amber.db-shm
@@ -99,7 +100,7 @@ Objects are named by **BLAKE3**, implemented in pure Rattle. The digest is 32 by
         <64-hex-blake3>.zst
 ```
 
-`aa` and `bb` are the first two bytes of the digest. `lock` holds the exclusive `flock` that keeps a second daemon off the same state. Default `<amber-state>` is `$XDG_STATE_HOME/amber/<id>` (or `$HOME/.local/state/amber/<id>`), where `<id>` is the first 32 hex characters of the BLAKE3 digest of the canonical backing path, with stored backing identity checked on every mount. `--state DIR` overrides it. State never lives inside the backing tree.
+`aa` and `bb` are the first two bytes of the digest. `lock` holds the exclusive `flock` that keeps a second daemon off the same state. `control` is the mounted daemon's Unix socket, mode `0600`, which `amber gc`, `amber status` and `amber unmount` use while it runs; the daemon removes it when it exits, and the next daemon replaces a stale one under the lock. The mount's source in the mount table is the state directory, which is how `amber unmount --mountpoint` finds `control`. Default `<amber-state>` is `$XDG_STATE_HOME/amber/<id>` (or `$HOME/.local/state/amber/<id>`), where `<id>` is the first 32 hex characters of the BLAKE3 digest of the canonical backing path, with stored backing identity checked on every mount. `--state DIR` overrides it. State never lives inside the backing tree.
 
 ### Object format and publication
 
@@ -212,7 +213,7 @@ Route online GC through the daemon and serialize final mark/revalidation, metada
 
 ```
 amber mount   --backing DIR --mountpoint DIR [--state DIR] [--foreground]
-amber unmount --mountpoint DIR
+amber unmount --mountpoint DIR [--state DIR]
 amber status  [--state DIR]
 amber gc      [--state DIR] [--max-bytes N] [--grace SECS]
 ```
@@ -220,9 +221,9 @@ amber gc      [--state DIR] [--max-bytes N] [--grace SECS]
 | Command | Behavior |
 |---|---|
 | `amber mount` | Open `/dev/fuse`, attach the mount, enter the request loop. `--foreground` keeps the daemon in the foreground. |
-| `amber unmount` | Drain tracked handles and pending capture before clean detach; report a busy or degraded state explicitly. Backing files remain in place. |
-| `amber status` | Print mount state, revision and object counts, stored bytes, pending recovery and known history gaps. |
-| `amber gc` | Request coordinated retention and collection. `--max-bytes` sets a best-effort target. Report reachable, reclaimed, and pending bytes separately. |
+| `amber unmount` | Drain tracked handles and pending capture before clean detach; report a busy or degraded state explicitly. Backing files remain in place. The daemon records every batch with unrecorded changes, then reports what is open. With anything open, the mount stays and the open files are listed (exit 1). After a capture failure, it detaches and exits 3. With no daemon answering, it detaches without draining and says so. `--state` names the state directory when the mount table can't. |
+| `amber status` | Print mount state, revision and object counts, stored bytes, pending recovery and known history gaps. While mounted, also print the daemon's open files and whether capture is suspended. |
+| `amber gc` | Request coordinated retention and collection. `--max-bytes` sets a best-effort target. Report reachable, reclaimed, and pending bytes separately. While mounted, the daemon runs it between requests, with open history handles pinning their objects; otherwise it runs in the command under the state lock. |
 
 ### Milestones
 

@@ -2,7 +2,8 @@
  * Amber's mount shim: the two calls that Rattle's std::os::linux lacks. Nothing else is linked from C.
  *
  * Contract of both functions, which the daemon's `extern "C"` block repeats:
- *   - `target` points to `target_len` readable bytes, the last of which is the only NUL.
+ *   - `target`, and `source` where there is one, point to their `_len` readable bytes, the last of which is
+ *     the only NUL.
  *   - The function reads only those bytes, writes no memory that the caller can see, keeps no pointer,
  *     and returns 0 on success or minus Linux's error number. It never returns a positive number.
  *   - It makes exactly one system call, mount(2) or umount2(2), apart from what snprintf needs.
@@ -20,10 +21,12 @@ static int is_string(const char *text, size_t len) {
 
 /*
  * Mounts the FUSE session on `fd` at `target`, for the user `uid` and group `gid`, with no setuid,
- * device or execution privileges, and with the kernel's permission checks.
+ * device or execution privileges, and with the kernel's permission checks. `source` is what the mount
+ * table lists as the mount's source: Amber passes its state directory.
  */
-int amber_mount(const char *target, size_t target_len, unsigned fd, unsigned uid, unsigned gid) {
-    if (!is_string(target, target_len)) {
+int amber_mount(const char *source, size_t source_len, const char *target, size_t target_len, unsigned fd,
+                unsigned uid, unsigned gid) {
+    if (!is_string(source, source_len) || !is_string(target, target_len)) {
         return -EINVAL;
     }
     char options[128];
@@ -32,7 +35,7 @@ int amber_mount(const char *target, size_t target_len, unsigned fd, unsigned uid
     if (written < 0 || (size_t)written >= sizeof options) {
         return -EINVAL;
     }
-    if (mount("amber", target, "fuse.amber", MS_NOSUID | MS_NODEV | MS_NOEXEC, options) != 0) {
+    if (mount(source, target, "fuse.amber", MS_NOSUID | MS_NODEV | MS_NOEXEC, options) != 0) {
         int error = errno;
         return error > 0 ? -error : -EIO;
     }

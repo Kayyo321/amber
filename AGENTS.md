@@ -33,7 +33,7 @@ Isolate C FFI behind **narrow, explicitly audited shims**:
 | `libsqlite3` | WAL metadata index |
 | `crates/mountshim` (libc) | mount(2) and umount2(2), which Rattle's `std::os::linux` lacks |
 
-`fusermount3` is an external mount helper, not a linked FFI data path. Until Rattle's std can start a process or pass a descriptor, the daemon mounts through the mount shim instead, which needs `CAP_SYS_ADMIN`. All other system calls go through `std::os::linux`, from `crates/daemon/src/sys.rt` only. The FUSE data path is Rattle framing on `/dev/fuse`. Do not route request parsing through `libfuse3`. Each foreign function needs a written contract; a false FFI axiom voids the proof.
+`fusermount3` is an external mount helper, not a linked FFI data path. Until Rattle's std can start a process or pass a descriptor, the daemon mounts through the mount shim instead, which needs `CAP_SYS_ADMIN`. All other system calls go through `std::os::linux`, from `crates/daemon/src/sys.rt` only. The one exception is the control socket in `crates/daemon/src/control.rs`, which uses std's own `UnixListener` and `UnixStream`. The FUSE data path is Rattle framing on `/dev/fuse`. Do not route request parsing through `libfuse3`. Each foreign function needs a written contract; a false FFI axiom voids the proof.
 
 ## Hard invariants
 

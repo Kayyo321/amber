@@ -23,6 +23,7 @@ use amber_wire::opcode::{self, Opcode};
 use amber_wire::{BUFFER_LEN, MAX_WRITE};
 
 use crate::capture::{self, Attribution, Capture};
+use crate::collection;
 use crate::history::History;
 use crate::store::{Digest, Kind, NewRevision, OperationKind, Published};
 use crate::sys::{self, Stat};
@@ -186,6 +187,73 @@ impl Fs {
     }
 
     /// Handles one frame from `/dev/fuse`, and returns the reply to write, if the request has one.
+    /// Records every batch that changed since its last capture, as `fsync` would. Returns the paths
+    /// whose bytes couldn't be recorded. Each of those is also a gap.
+    pub fn capture_pending(&mut self, reason: &str) -> Vec<Vec<u8>> {
+        let mut fhs: Vec<u64> = self
+            .handles
+            .iter()
+            .filter_map(|(fh, handle)| match handle {
+                Handle::File { batch: Some(batch), .. } if batch.tracked && batch.dirty => Some(*fh),
+                _ => None,
+            })
+            .collect();
+        fhs.sort();
+        let mut failed = Vec::new();
+        for fh in fhs {
+            if self.capture_batch(fh).is_err() {
+                let path = match self.handles.get(&fh) {
+                    Some(Handle::File { batch: Some(batch), .. }) => batch.path.clone(),
+                    _ => Vec::new(),
+                };
+                self.capture.gap(&[&path], reason);
+                failed.push(path);
+            }
+        }
+        failed
+    }
+
+    /// What the kernel still holds open: the path of each open backing file, sorted, then how many
+    /// directories and history files are open.
+    pub fn open_handles(&self) -> (Vec<Vec<u8>>, u64, u64) {
+        let mut files = Vec::new();
+        let mut dirs = 0;
+        let mut past = 0;
+        for handle in self.handles.values() {
+            match handle {
+                Handle::File { node, .. } => files.push(self.path_of(*node).unwrap_or_default()),
+                Handle::Dir { .. } => dirs += 1,
+                Handle::Past { .. } => past += 1,
+            }
+        }
+        files.sort();
+        (files, dirs, past)
+    }
+
+    /// Whether a failed commit suspended tracked changes until the next mount.
+    pub fn is_suspended(&self) -> bool {
+        self.capture.suspended
+    }
+
+    /// Runs retention and collection between two requests, and takes what it dropped out of `.amber`.
+    /// Open history handles hold their bytes already, and their objects stay pinned.
+    pub fn collect(&mut self, max_bytes: Option<u64>, grace: u64) -> Result<collection::Report, i32> {
+        let pinned = self.capture.pinned();
+        let report = collection::run(&mut self.capture.store, max_bytes, grace, &pinned)?;
+        self.history.remove(&report.dropped);
+        Ok(report)
+    }
+
+    /// After the kernel detached the mount, as a lazy unmount can while files are open: records each
+    /// pending batch as its release would have, and closes every handle.
+    pub fn shutdown(&mut self) {
+        self.capture_pending("a file's last changes couldn't be recorded when the mount went away");
+        let fhs: Vec<u64> = self.handles.keys().copied().collect();
+        for fh in fhs {
+            self.close_handle(fh);
+        }
+    }
+
     pub fn handle(&mut self, frame: &[u8]) -> Option<Vec<u8>> {
         let (header, body) = match decode::parse_header(frame) {
             Ok(it) => it,

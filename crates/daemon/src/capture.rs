@@ -134,6 +134,11 @@ impl Capture {
         *self.pins.entry(digest).or_insert(0) += 1;
     }
 
+    /// The objects that open history handles read.
+    pub fn pinned(&self) -> Vec<Digest> {
+        self.pins.keys().copied().collect()
+    }
+
     pub fn unpin(&mut self, digest: &Digest) {
         if let Some(count) = self.pins.get_mut(digest) {
             *count -= 1;

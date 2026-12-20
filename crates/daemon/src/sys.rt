@@ -451,3 +451,25 @@ pub fn uid() -> u32 {
 pub fn gid() -> u32 {
     linux::getgid() as u32
 }
+
+/// Waits until either descriptor has something to read, or an error or hangup to report. Returns
+/// which of the two are ready.
+#[unconfined]
+pub fn poll_two(first: u32, second: u32) -> Result<(bool, bool), i32> {
+    // Two `struct pollfd`: the descriptor, then `POLLIN` as the events, then revents left at zero.
+    let mut fds = [0u8; 16];
+    let mut at = 0;
+    for fd in [first, second] {
+        let bytes = fd.to_le_bytes();
+        fds[at] = bytes[0];
+        fds[at + 1] = bytes[1];
+        fds[at + 2] = bytes[2];
+        fds[at + 3] = bytes[3];
+        fds[at + 4] = 1;
+        at += 8;
+    }
+    // A timeout of -1 waits for as long as it takes.
+    answer(linux::poll(&mut fds, 2, 0xffff_ffff))?;
+    let ready = |at: usize| fds[at + 6] != 0 || fds[at + 7] != 0;
+    Ok((ready(0), ready(8)))
+}

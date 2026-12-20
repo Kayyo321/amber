@@ -131,6 +131,24 @@ check "refuses a second daemon on the same state" fails_with "another Amber daem
     "$amber" mount --backing "$backing" --mountpoint "$work/mnt2" --state "$state" --foreground
 
 check "reports status" bash -c "'$amber' status --state '$state' | grep -q 'mounted: yes'"
+
+# The control channel: status, collection and draining go through the running daemon.
+check "lists the state directory as the mount's source" grep -q " $mnt [^-]*- fuse.amber $state " /proc/self/mountinfo
+check "reports open handles through the daemon" bash -c "'$amber' status --state '$state' | grep -q '^open files: 0'"
+check "collects while mounted" bash -c "'$amber' gc --state '$state' | grep -q '^reachable bytes: [1-9]'"
+check "still shows history after collecting" test "$(cat "$(latest by-file/children/src/children/kept.rt/revisions)")" = saved
+exec 4<"$mnt/src/main.rt"
+check "refuses to unmount while a file is open" fails_with "busy" "$amber" unmount --mountpoint "$mnt"
+check "names the open file" bash -c "'$amber' unmount --mountpoint '$mnt' 2>/dev/null | grep -q 'open: src/main.rt'"
+check "stays mounted when busy" mountpoint -q "$mnt"
+exec 4<&-
+exec 5>>"$mnt/src/drain.rt"
+printf 'pending\n' >&5
+"$amber" unmount --mountpoint "$mnt" >/dev/null 2>&1 || true
+check "records a pending batch when draining" test "$(cat "$(latest by-file/children/src/children/drain.rt/revisions)")" = pending
+exec 5>&-
+check "trims history to a byte cap while mounted" "$amber" gc --state "$state" --max-bytes 0
+check "keeps the latest content of live files under a cap" test "$(cat "$(latest by-file/children/src/children/kept.rt/revisions)")" = saved
 check "unmounts" "$amber" unmount --mountpoint "$mnt"
 wait "$daemon" || true
 check "leaves the backing tree intact" test "$(cat "$backing/src/main.rt")" = hello -a -f "$backing/.amberignore"
