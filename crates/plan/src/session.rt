@@ -1,0 +1,74 @@
+//! Sessions: their scope, and the coverage that a window of history has.
+
+/// How much of a window's changes history holds.
+#[derive(Clone, Copy)]
+pub enum Coverage {
+    /// Nothing was recorded for the window.
+    NoCoverage,
+    /// Some changes in the window weren't recorded, or their earlier bytes are unknown.
+    Partial,
+    /// Every through-mount change to a tracked file in the window was recorded.
+    Complete,
+}
+
+/// A window's coverage. A window that started before capture did, holds a gap or a suspension, or
+/// touches a file that changed outside Amber is never complete: a retrospective session gets the
+/// coverage that its revisions have, and no more.
+#[total]
+pub fn window(
+    capture_was_active: bool,
+    started_before_capture: bool,
+    gaps: u64,
+    changed_outside: u64,
+    suspended: bool,
+    revisions: u64,
+) -> Coverage
+    ensures complete {
+        result ≡ types.Complete
+        → (capture_was_active ≡ true) × (started_before_capture ≡ false) × (gaps ≡ 0) × (changed_outside ≡ 0)
+          × (suspended ≡ false)
+    }
+    ensures inactive { capture_was_active ≡ false → revisions ≡ 0 → result ≡ types.NoCoverage }
+{
+    if !capture_was_active && revisions == 0 {
+        Coverage::NoCoverage
+    } else if !capture_was_active || started_before_capture || gaps > 0 || changed_outside > 0 || suspended {
+        Coverage::Partial
+    } else {
+        Coverage::Complete
+    }
+}
+
+/// Whether a session may be used for a request about `workspace`. A session belongs to the workspace
+/// that registered it, and its number means nothing elsewhere.
+#[total]
+pub fn in_scope(session_workspace: &[u8], workspace: &[u8], session_exists: bool) -> bool
+    ensures { result ≡ true → (specs.same_bytes session_workspace.now workspace.now ≡ true) × (session_exists ≡ true) }
+{
+    session_exists && session_workspace == workspace
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coverage_keeps_its_limits() {
+        assert!(matches!(window(true, false, 0, 0, false, 5), Coverage::Complete));
+        assert!(matches!(window(true, false, 0, 0, false, 0), Coverage::Complete));
+        assert!(matches!(window(true, true, 0, 0, false, 5), Coverage::Partial));
+        assert!(matches!(window(true, false, 1, 0, false, 5), Coverage::Partial));
+        assert!(matches!(window(true, false, 0, 2, false, 5), Coverage::Partial));
+        assert!(matches!(window(true, false, 0, 0, true, 5), Coverage::Partial));
+        assert!(matches!(window(false, false, 0, 0, false, 5), Coverage::Partial));
+        assert!(matches!(window(false, false, 0, 0, false, 0), Coverage::NoCoverage));
+    }
+
+    #[test]
+    fn a_session_is_scoped_to_its_workspace() {
+        assert!(in_scope(b"abc", b"abc", true));
+        assert!(!in_scope(b"abc", b"abd", true));
+        assert!(!in_scope(b"abc", b"abc", false));
+        assert!(!in_scope(b"", b"abc", true));
+    }
+}

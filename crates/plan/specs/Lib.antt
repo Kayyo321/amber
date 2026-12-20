@@ -1,0 +1,25 @@
+-- The vocabulary of amber_plan's contracts.
+
+from RattleGenerated.Prelude use Bool, List, [], false, true, ℕ, ◌&&◌, ◌∷◌
+from Rattle.core.specs.Traits.Cmp use is_eq, list_eq, nat_cmp
+from Rattle.amber_plan.types use evidence-Confidence, Unattributed, Mixed, Observed, Confirmed
+
+-- How much a confidence claims, from nothing to a confirmed author.
+abbrev pub rank : evidence-Confidence → ℕ
+rank Unattributed = 0
+rank Mixed = 1
+rank Observed = 2
+rank Confirmed = 3
+
+abbrev pub is_confirmed : evidence-Confidence → Bool
+is_confirmed Unattributed = false
+is_confirmed Mixed = false
+is_confirmed Observed = false
+is_confirmed Confirmed = true
+
+abbrev pub all_confirmed : List evidence-Confidence → Bool
+all_confirmed [] = true
+all_confirmed (member ∷ rest) = is_confirmed member && all_confirmed rest
+
+abbrev pub same_bytes : List ℕ → List ℕ → Bool
+same_bytes = list_eq (λ x y. is_eq (nat_cmp x y))

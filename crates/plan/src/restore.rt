@@ -1,0 +1,279 @@
+//! Guarded restoration: what may happen to one file, and who may make it happen.
+//!
+//! A restoration takes a file from what it holds now to an earlier state. For a session's undo, the
+//! earlier state is what the file held before the session and the later one what it held after. The
+//! planner never looks at a process name, a label or a time: the caller turns those into a
+//! `Confidence` with `evidence::classify`, which bounds what they can do.
+
+use crate::evidence::Confidence;
+
+/// How a file's current bytes relate to a session's two ends.
+#[derive(Clone, Copy)]
+pub enum Current {
+    /// The file is as the session found it, so there is nothing to undo.
+    IsBefore,
+    /// The file is as the session left it.
+    IsAfter,
+    /// Something changed the file since.
+    Differs,
+}
+
+/// What a three-way merge of the inverse change onto the current bytes gave.
+#[derive(Clone, Copy)]
+pub enum Merge {
+    /// The bytes aren't text, or one side is a creation or a deletion.
+    Unmergeable,
+    /// The inverse change applies beside the later changes.
+    Clean,
+    /// The inverse change overlaps a later change.
+    Overlapping,
+}
+
+/// What Amber offers for one file.
+#[derive(Clone, Copy)]
+pub enum Decision {
+    /// The file is in another workspace than the plan's. Never touched.
+    OtherWorkspace,
+    /// History doesn't hold the state to return to.
+    MissingHistory,
+    /// The file already holds the earlier state.
+    AlreadyRestored,
+    /// The earlier state can replace the current one exactly, and the evidence supports doing so
+    /// without a review of this file.
+    Exact,
+    /// The earlier state can replace the current one exactly, but only after the user reviews this
+    /// file: the attribution is uncertain, coverage has a gap, or the file changed outside Amber.
+    Review,
+    /// A merged result is proposed, for review.
+    Merged,
+    /// The inverse change overlaps later changes. Nothing is proposed.
+    Conflict,
+}
+
+/// A state as bytes: empty for an absent file, and otherwise its digest.
+#[total]
+pub fn relate(current: &[u8], before: &[u8], after: &[u8]) -> Current
+    ensures before { result ≡ types.IsBefore → specs.same_bytes current.now before.now ≡ true }
+    ensures after { result ≡ types.IsAfter → specs.same_bytes current.now after.now ≡ true }
+{
+    if current == before {
+        Current::IsBefore
+    } else if current == after {
+        Current::IsAfter
+    } else {
+        Current::Differs
+    }
+}
+
+/// What to offer for one file of a plan.
+#[total]
+pub fn decide(
+    confidence: Confidence,
+    same_workspace: bool,
+    before_known: bool,
+    coverage_complete: bool,
+    changed_outside: bool,
+    current: Current,
+    merge: Merge,
+) -> Decision
+    ensures exact {
+        result ≡ types.Exact
+        → (confidence ≡ types.Confirmed) × (same_workspace ≡ true) × (before_known ≡ true)
+          × (coverage_complete ≡ true) × (changed_outside ≡ false) × (current ≡ types.IsAfter)
+    }
+    ensures workspace { same_workspace ≡ false → result ≡ types.OtherWorkspace }
+    ensures history { before_known ≡ false → (result ≡ types.OtherWorkspace) ⊎ (result ≡ types.MissingHistory) }
+    ensures later_changes { current ≡ types.Differs → result ≢ types.Exact × result ≢ types.Review }
+{
+    if !same_workspace {
+        return Decision::OtherWorkspace;
+    }
+    if !before_known {
+        return Decision::MissingHistory;
+    }
+    match current {
+        Current::IsBefore => Decision::AlreadyRestored,
+        Current::IsAfter => match confidence {
+            Confidence::Confirmed if coverage_complete && !changed_outside => Decision::Exact,
+            _ => Decision::Review,
+        },
+        Current::Differs => match merge {
+            Merge::Clean => Decision::Merged,
+            Merge::Unmergeable | Merge::Overlapping => Decision::Conflict,
+        },
+    }
+}
+
+/// Who asked for something, or confirmed it.
+#[derive(Clone, Copy)]
+pub enum Party {
+    /// The developer, at Amber's own interface.
+    User,
+    /// An AI agent, through MCP or an adapter.
+    Agent,
+    /// An application integration acting for itself.
+    Adapter,
+}
+
+/// Whether a restoration has the developer's approval.
+#[derive(Clone, Copy)]
+pub enum Approval {
+    NotApproved,
+    ApprovedByUser,
+}
+
+/// What the developer chose for a file that needs a choice.
+#[derive(Clone, Copy)]
+pub enum Choice {
+    /// No choice was made.
+    Undecided,
+    /// Leave the file as it is.
+    KeepCurrent,
+    /// Put the earlier state back, over the later changes.
+    TakeEarlier,
+    /// Take the proposed merge.
+    TakeMerged,
+}
+
+/// The approval that a confirmation amounts to. Only the developer approves, and only at Amber's own
+/// interface, whoever proposed the restoration.
+#[total]
+pub fn approval(proposer: Party, confirmer: Party, at_amber_interface: bool, preview_shown: bool) -> Approval
+    ensures user {
+        result ≡ types.ApprovedByUser
+        → (confirmer ≡ types.User) × (at_amber_interface ≡ true) × (preview_shown ≡ true)
+    }
+    ensures not_itself { proposer ≡ types.Agent → confirmer ≡ types.Agent → result ≡ types.NotApproved }
+{
+    let _ = proposer;
+    match confirmer {
+        Party::User if at_amber_interface && preview_shown => Approval::ApprovedByUser,
+        _ => Approval::NotApproved,
+    }
+}
+
+/// Whether one file's step of an approved plan may run.
+#[total]
+pub fn may_apply(decision: Decision, selected: bool, choice: Choice, approval: Approval, checkpoint_durable: bool) -> bool
+    ensures approved { result ≡ true → approval ≡ types.ApprovedByUser }
+    ensures checkpoint { result ≡ true → checkpoint_durable ≡ true }
+    ensures reviewed { result ≡ true → (decision ≡ types.Exact) ⊎ (selected ≡ true) }
+    ensures conflict { result ≡ true → decision ≡ types.Conflict → choice ≡ types.TakeEarlier }
+    ensures merged { result ≡ true → decision ≡ types.Merged → (choice ≡ types.TakeMerged) ⊎ (choice ≡ types.TakeEarlier) }
+    ensures untouched {
+        result ≡ true
+        → (decision ≢ types.OtherWorkspace) × (decision ≢ types.MissingHistory) × (decision ≢ types.AlreadyRestored)
+    }
+{
+    if !matches!(approval, Approval::ApprovedByUser) || !checkpoint_durable {
+        return false;
+    }
+    match decision {
+        Decision::Exact => !matches!(choice, Choice::KeepCurrent),
+        Decision::Review => selected && !matches!(choice, Choice::KeepCurrent),
+        Decision::Merged => selected && matches!(choice, Choice::TakeMerged | Choice::TakeEarlier),
+        Decision::Conflict => selected && matches!(choice, Choice::TakeEarlier),
+        Decision::OtherWorkspace | Decision::MissingHistory | Decision::AlreadyRestored => false,
+    }
+}
+
+/// Whether a step's target is one that a plan for `plan_workspace` may write: in that workspace, by a
+/// relative path that Amber tracks, outside the reserved history tree.
+#[total]
+pub fn may_target(plan_workspace: &[u8], step_workspace: &[u8], relative: bool, reserved: bool, tracked: bool) -> bool
+    ensures workspace { result ≡ true → specs.same_bytes plan_workspace.now step_workspace.now ≡ true }
+    ensures path { result ≡ true → (relative ≡ true) × (reserved ≡ false) × (tracked ≡ true) }
+{
+    plan_workspace == step_workspace && relative && !reserved && tracked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DECISIONS: [Decision; 7] = [
+        Decision::OtherWorkspace,
+        Decision::MissingHistory,
+        Decision::AlreadyRestored,
+        Decision::Exact,
+        Decision::Review,
+        Decision::Merged,
+        Decision::Conflict,
+    ];
+
+    #[test]
+    fn relates_a_file_to_a_sessions_ends() {
+        assert!(matches!(relate(b"a", b"a", b"b"), Current::IsBefore));
+        assert!(matches!(relate(b"b", b"a", b"b"), Current::IsAfter));
+        assert!(matches!(relate(b"c", b"a", b"b"), Current::Differs));
+        assert!(matches!(relate(b"", b"", b"b"), Current::IsBefore));
+        assert!(matches!(relate(b"", b"a", b""), Current::IsAfter));
+        // A session that left the file as it found it has nothing to undo.
+        assert!(matches!(relate(b"a", b"a", b"a"), Current::IsBefore));
+    }
+
+    #[test]
+    fn exact_needs_every_condition() {
+        assert!(matches!(decide(Confidence::Confirmed, true, true, true, false, Current::IsAfter, Merge::Unmergeable), Decision::Exact));
+        assert!(matches!(decide(Confidence::Observed, true, true, true, false, Current::IsAfter, Merge::Clean), Decision::Review));
+        assert!(matches!(decide(Confidence::Mixed, true, true, true, false, Current::IsAfter, Merge::Clean), Decision::Review));
+        assert!(matches!(decide(Confidence::Unattributed, true, true, true, false, Current::IsAfter, Merge::Clean), Decision::Review));
+        assert!(matches!(decide(Confidence::Confirmed, true, true, false, false, Current::IsAfter, Merge::Clean), Decision::Review));
+        assert!(matches!(decide(Confidence::Confirmed, true, true, true, true, Current::IsAfter, Merge::Clean), Decision::Review));
+        assert!(matches!(decide(Confidence::Confirmed, false, true, true, false, Current::IsAfter, Merge::Clean), Decision::OtherWorkspace));
+        assert!(matches!(decide(Confidence::Confirmed, true, false, true, false, Current::IsAfter, Merge::Clean), Decision::MissingHistory));
+        assert!(matches!(decide(Confidence::Confirmed, true, true, true, false, Current::IsBefore, Merge::Clean), Decision::AlreadyRestored));
+        assert!(matches!(decide(Confidence::Confirmed, true, true, true, false, Current::Differs, Merge::Clean), Decision::Merged));
+        assert!(matches!(decide(Confidence::Confirmed, true, true, true, false, Current::Differs, Merge::Overlapping), Decision::Conflict));
+        assert!(matches!(decide(Confidence::Confirmed, true, true, true, false, Current::Differs, Merge::Unmergeable), Decision::Conflict));
+    }
+
+    #[test]
+    fn only_the_user_approves_at_ambers_interface() {
+        for proposer in [Party::User, Party::Agent, Party::Adapter] {
+            assert!(matches!(approval(proposer, Party::User, true, true), Approval::ApprovedByUser));
+            assert!(matches!(approval(proposer, Party::User, false, true), Approval::NotApproved));
+            assert!(matches!(approval(proposer, Party::User, true, false), Approval::NotApproved));
+            assert!(matches!(approval(proposer, Party::Agent, true, true), Approval::NotApproved));
+            assert!(matches!(approval(proposer, Party::Adapter, true, true), Approval::NotApproved));
+        }
+    }
+
+    #[test]
+    fn nothing_applies_without_approval_and_a_checkpoint() {
+        for decision in DECISIONS {
+            for choice in [Choice::Undecided, Choice::KeepCurrent, Choice::TakeEarlier, Choice::TakeMerged] {
+                assert!(!may_apply(decision, true, choice, Approval::NotApproved, true));
+                assert!(!may_apply(decision, true, choice, Approval::ApprovedByUser, false));
+            }
+        }
+    }
+
+    #[test]
+    fn a_conflict_needs_a_choice() {
+        let yes = Approval::ApprovedByUser;
+        assert!(may_apply(Decision::Exact, false, Choice::Undecided, yes, true));
+        assert!(!may_apply(Decision::Exact, false, Choice::KeepCurrent, yes, true));
+        assert!(!may_apply(Decision::Review, false, Choice::Undecided, yes, true));
+        assert!(may_apply(Decision::Review, true, Choice::Undecided, yes, true));
+        assert!(!may_apply(Decision::Merged, true, Choice::Undecided, yes, true));
+        assert!(may_apply(Decision::Merged, true, Choice::TakeMerged, yes, true));
+        assert!(!may_apply(Decision::Conflict, true, Choice::Undecided, yes, true));
+        assert!(!may_apply(Decision::Conflict, true, Choice::TakeMerged, yes, true));
+        assert!(!may_apply(Decision::Conflict, false, Choice::TakeEarlier, yes, true));
+        assert!(may_apply(Decision::Conflict, true, Choice::TakeEarlier, yes, true));
+        for decision in [Decision::OtherWorkspace, Decision::MissingHistory, Decision::AlreadyRestored] {
+            assert!(!may_apply(decision, true, Choice::TakeEarlier, yes, true));
+        }
+    }
+
+    #[test]
+    fn a_plan_stays_in_its_workspace() {
+        assert!(may_target(b"one", b"one", true, false, true));
+        assert!(!may_target(b"one", b"two", true, false, true));
+        assert!(!may_target(b"one", b"one", false, false, true));
+        assert!(!may_target(b"one", b"one", true, true, true));
+        assert!(!may_target(b"one", b"one", true, false, false));
+        assert!(!may_target(b"", b"one", true, false, true));
+    }
+}

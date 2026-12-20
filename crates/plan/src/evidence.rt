@@ -1,0 +1,154 @@
+//! How strongly a change is tied to a participant, and what follows from combining changes.
+
+/// Why Amber associates a change with a participant, strongest last. See section 12 of the spec.
+#[derive(Clone, Copy)]
+pub enum Evidence {
+    /// Nothing ties the change to a participant.
+    NoEvidence,
+    /// Only closeness in time to other activity.
+    Temporal,
+    /// A process relationship read from procfs: a name, an ancestor or a group.
+    ProcessObserved,
+    /// A lifecycle event from an application integration.
+    Lifecycle,
+    /// Membership of a qualified execution context.
+    ExecutionContext,
+    /// The change was made in a workspace dedicated to one participant.
+    DedicatedWorkspace,
+    /// An explicit session registration covers the writer.
+    AuthenticatedSession,
+}
+
+/// What Amber says of a change's author.
+#[derive(Clone, Copy)]
+pub enum Confidence {
+    /// Nothing is known of the author.
+    Unattributed,
+    /// More than one participant may have made the change.
+    Mixed,
+    /// A participant was observed, which authenticates nothing.
+    Observed,
+    /// The evidence is a dedicated workspace or a verified registration.
+    Confirmed,
+}
+
+/// The confidence that a kind of evidence supports. A process name that matches a profile, a label
+/// that the user or an application gave, and closeness in time can make an unattributed change an
+/// observed one, and nothing more.
+#[total]
+pub fn classify(
+    evidence: Evidence,
+    adapter_connected: bool,
+    registration_verified: bool,
+    label_matches: bool,
+    name_matches: bool,
+    close_in_time: bool,
+) -> Confidence
+    ensures confirmed {
+        result ≡ types.Confirmed
+        → (evidence ≡ types.DedicatedWorkspace)
+          ⊎ ((evidence ≡ types.AuthenticatedSession) × (adapter_connected ≡ true) × (registration_verified ≡ true))
+    }
+{
+    let observed = if name_matches || (label_matches && close_in_time) { Confidence::Observed } else { Confidence::Unattributed };
+    match evidence {
+        Evidence::DedicatedWorkspace => Confidence::Confirmed,
+        Evidence::AuthenticatedSession => {
+            if adapter_connected && registration_verified { Confidence::Confirmed } else { Confidence::Observed }
+        }
+        Evidence::ExecutionContext | Evidence::Lifecycle | Evidence::ProcessObserved => Confidence::Observed,
+        Evidence::Temporal | Evidence::NoEvidence => observed,
+    }
+}
+
+/// The confidence of two changes taken together, such as two transitions of one file. Together they
+/// claim no more than either does alone, and changes by different participants are mixed.
+#[total]
+pub fn join(a: Confidence, b: Confidence, same_participant: bool) -> Confidence
+    ensures confirmed { result ≡ types.Confirmed → (a ≡ types.Confirmed) × (b ≡ types.Confirmed) × (same_participant ≡ true) }
+    ensures left { specs.rank result ≤ specs.rank a }
+    ensures right { specs.rank result ≤ specs.rank b }
+{
+    match (a, b) {
+        (Confidence::Unattributed, _) | (_, Confidence::Unattributed) => Confidence::Unattributed,
+        (Confidence::Mixed, _) | (_, Confidence::Mixed) => Confidence::Mixed,
+        _ if !same_participant => Confidence::Mixed,
+        (Confidence::Confirmed, Confidence::Confirmed) => Confidence::Confirmed,
+        _ => Confidence::Observed,
+    }
+}
+
+/// The confidence of a whole group of changes. An empty group claims nothing, and a group is confirmed
+/// only if every member is and one participant made them all.
+#[total]
+pub fn group(members: &[Confidence], one_participant: bool) -> Confidence
+    ensures confirmed {
+        result ≡ types.Confirmed
+        → (specs.all_confirmed members.now ≡ true) × (one_participant ≡ true) × (0 < length members.now)
+    }
+{
+    if members.len() == 0 {
+        return Confidence::Unattributed;
+    }
+    let mut so_far = Confidence::Confirmed;
+    for &member in members {
+        so_far = join(so_far, member, true);
+    }
+    // Several participants make even confirmed changes a mixed group.
+    if one_participant { so_far } else { join(so_far, Confidence::Mixed, true) }
+}
+
+/// The confidence that a group keeps when a label, a name or a retrospective session claims `claimed`
+/// for it: the weaker of the claim and what its changes support.
+#[total]
+pub fn inherit(supported: Confidence, claimed: Confidence) -> Confidence
+    ensures supported { specs.rank result ≤ specs.rank supported }
+    ensures claimed { specs.rank result ≤ specs.rank claimed }
+{
+    join(supported, claimed, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weak_signals_never_confirm() {
+        for evidence in [Evidence::NoEvidence, Evidence::Temporal, Evidence::ProcessObserved, Evidence::Lifecycle, Evidence::ExecutionContext] {
+            assert!(!matches!(classify(evidence, true, true, true, true, true), Confidence::Confirmed));
+        }
+        assert!(matches!(classify(Evidence::AuthenticatedSession, false, true, true, true, true), Confidence::Observed));
+        assert!(matches!(classify(Evidence::AuthenticatedSession, true, false, true, true, true), Confidence::Observed));
+        assert!(matches!(classify(Evidence::AuthenticatedSession, true, true, false, false, false), Confidence::Confirmed));
+        assert!(matches!(classify(Evidence::NoEvidence, false, false, false, false, true), Confidence::Unattributed));
+        assert!(matches!(classify(Evidence::Temporal, false, false, false, true, false), Confidence::Observed));
+    }
+
+    #[test]
+    fn joining_never_upgrades() {
+        assert!(matches!(join(Confidence::Confirmed, Confidence::Confirmed, true), Confidence::Confirmed));
+        assert!(matches!(join(Confidence::Confirmed, Confidence::Confirmed, false), Confidence::Mixed));
+        assert!(matches!(join(Confidence::Confirmed, Confidence::Observed, true), Confidence::Observed));
+        assert!(matches!(join(Confidence::Observed, Confidence::Mixed, true), Confidence::Mixed));
+        assert!(matches!(join(Confidence::Confirmed, Confidence::Unattributed, true), Confidence::Unattributed));
+        assert!(matches!(join(Confidence::Mixed, Confidence::Unattributed, false), Confidence::Unattributed));
+    }
+
+    #[test]
+    fn a_group_is_as_weak_as_its_weakest_member() {
+        assert!(matches!(group(&[], true), Confidence::Unattributed));
+        assert!(matches!(group(&[Confidence::Confirmed, Confidence::Confirmed], true), Confidence::Confirmed));
+        assert!(matches!(group(&[Confidence::Confirmed, Confidence::Confirmed], false), Confidence::Mixed));
+        assert!(matches!(group(&[Confidence::Confirmed, Confidence::Observed, Confidence::Confirmed], true), Confidence::Observed));
+        assert!(matches!(group(&[Confidence::Observed, Confidence::Unattributed], true), Confidence::Unattributed));
+        assert!(matches!(group(&[Confidence::Observed], false), Confidence::Mixed));
+    }
+
+    #[test]
+    fn a_claim_never_upgrades() {
+        assert!(matches!(inherit(Confidence::Observed, Confidence::Confirmed), Confidence::Observed));
+        assert!(matches!(inherit(Confidence::Confirmed, Confidence::Observed), Confidence::Observed));
+        assert!(matches!(inherit(Confidence::Unattributed, Confidence::Confirmed), Confidence::Unattributed));
+        assert!(matches!(inherit(Confidence::Confirmed, Confidence::Confirmed), Confidence::Confirmed));
+    }
+}

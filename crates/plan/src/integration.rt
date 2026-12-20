@@ -1,0 +1,104 @@
+//! Application integrations: what an adapter's event is evidence of, and what an adapter may ask for.
+
+use crate::evidence::Evidence;
+
+/// Whether a task boundary came from an integration.
+#[derive(Clone, Copy)]
+pub enum Event {
+    /// No integration sent it.
+    NotReceived,
+    /// Amber guessed it, from a pause in activity or the like.
+    Inferred,
+    /// An integration sent it.
+    Received,
+}
+
+/// The evidence that a task boundary gives. Only an event that a connected adapter actually sent, for
+/// a capability that it declared, from a peer whose process the kernel named, registers a session. A
+/// missing or inferred event never does.
+#[total]
+pub fn boundary(event: Event, adapter_connected: bool, capability_declared: bool, peer_verified: bool) -> Evidence
+    ensures registered {
+        result ≡ types.AuthenticatedSession
+        → (event ≡ types.Received) × (adapter_connected ≡ true) × (capability_declared ≡ true) × (peer_verified ≡ true)
+    }
+    ensures missing { event ≡ types.NotReceived → result ≡ types.NoEvidence }
+    ensures inferred { event ≡ types.Inferred → result ≡ types.Temporal }
+{
+    match event {
+        Event::NotReceived => Evidence::NoEvidence,
+        Event::Inferred => Evidence::Temporal,
+        Event::Received => {
+            if adapter_connected && capability_declared && peer_verified {
+                Evidence::AuthenticatedSession
+            } else {
+                Evidence::Lifecycle
+            }
+        }
+    }
+}
+
+/// What an adapter can ask of Amber. The names are those of the adapter protocol.
+#[derive(Clone, Copy)]
+pub enum Capability {
+    ApplicationRegister,
+    ApplicationDisconnect,
+    WorkspaceAttach,
+    WorkspaceDetach,
+    TaskStarted,
+    TaskCompleted,
+    TaskFailed,
+    ParticipantRegister,
+    ParticipantUnregister,
+    CheckpointRequest,
+    RevisionList,
+    SessionDiff,
+    TestResult,
+    BenchmarkResult,
+    RestorePreview,
+    RestorePropose,
+    /// Applying a restoration. No adapter has it: it is here so the contract can say so.
+    RestoreApply,
+}
+
+/// Whether Amber serves a request from an adapter. A disconnected adapter gets nothing but a new
+/// registration, an adapter gets only what it declared, and none can apply a restoration.
+#[total]
+pub fn serves(capability: Capability, connected: bool, declared: bool) -> bool
+    ensures connected {
+        result ≡ true → (connected ≡ true) ⊎ (capability ≡ types.ApplicationRegister)
+    }
+    ensures declared { result ≡ true → (declared ≡ true) ⊎ (capability ≡ types.ApplicationRegister) }
+    ensures never_applies { capability ≡ types.RestoreApply → result ≡ false }
+{
+    match capability {
+        Capability::RestoreApply => false,
+        Capability::ApplicationRegister => true,
+        _ => connected && declared,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_received_verified_event_registers() {
+        assert!(matches!(boundary(Event::Received, true, true, true), Evidence::AuthenticatedSession));
+        assert!(matches!(boundary(Event::Received, false, true, true), Evidence::Lifecycle));
+        assert!(matches!(boundary(Event::Received, true, false, true), Evidence::Lifecycle));
+        assert!(matches!(boundary(Event::Received, true, true, false), Evidence::Lifecycle));
+        assert!(matches!(boundary(Event::Inferred, true, true, true), Evidence::Temporal));
+        assert!(matches!(boundary(Event::NotReceived, true, true, true), Evidence::NoEvidence));
+    }
+
+    #[test]
+    fn a_disconnected_adapter_is_served_nothing() {
+        assert!(serves(Capability::TaskStarted, true, true));
+        assert!(!serves(Capability::TaskStarted, false, true));
+        assert!(!serves(Capability::TaskStarted, true, false));
+        assert!(!serves(Capability::RestorePropose, false, true));
+        assert!(serves(Capability::ApplicationRegister, false, false));
+        assert!(!serves(Capability::RestoreApply, true, true));
+    }
+}
