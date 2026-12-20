@@ -57,9 +57,9 @@ bazel-bin/crates/daemon/amber unmount --mountpoint ~/mnt/src
 
 As root, the daemon calls mount(2) itself through `crates/mountshim`. As anyone else, it mounts through
 `fusermount3`, which the `fuse3` package installs. It always runs in the foreground. `amber gc`, `amber status`
-and `amber unmount` reach a running daemon through the `control` socket in its state directory. The daemon serves one control request at a time between FUSE requests, so the
-mount waits while a collection runs. Building needs the libzstd and
-libsqlite3 development libraries.
+and `amber unmount` reach a running daemon through the `control` socket in its state directory. The daemon
+serves one control request at a time between FUSE requests, so the mount waits while a collection runs.
+Building needs the libzstd and libsqlite3 development libraries.
 
 ## Layout
 
