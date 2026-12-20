@@ -6,6 +6,7 @@
 //! daemon also answers `gc`, `status` and `unmount` on a control socket in its state directory. It
 //! hasn't been compiled or proved yet.
 
+mod backend;
 mod capture;
 mod collection;
 mod control;
@@ -18,6 +19,7 @@ mod sys;
 mod zstd;
 
 use amber_blake3 as blake3;
+use backend::{LinuxFuse, Received, VfsBackend};
 use amber_core::control::{Request, BUSY, DEGRADED};
 use amber_core::filesystems::{self, Belonging, Identity, Refusal};
 use amber_core::{ignore, mountinfo, paths};
@@ -347,14 +349,14 @@ fn mount(options: Options, foreground: bool) -> u8 {
         Err(errno) => return fail(&format!("can't listen on the control socket: {}", describe(errno))),
     };
 
-    let fuse = match sys::open_absolute(b"/dev/fuse", sys::O_RDWR, 0) {
-        Ok(fd) => fd,
+    let mut session = match LinuxFuse::open() {
+        Ok(it) => it,
         Err(errno) => return fail(&format!("can't open /dev/fuse: {}", describe(errno))),
     };
     let uid = sys::uid();
     let gid = sys::gid();
     // The mount's source is the state directory, so `amber unmount` can find the control socket.
-    if let Err(errno) = mounting::mount(&state, &mountpoint, fuse, uid, gid) {
+    if let Err(errno) = session.mount(&state, &mountpoint, uid, gid) {
         return fail(&format!(
             "can't mount at {}: {} (this version calls mount(2) itself, so it needs CAP_SYS_ADMIN)",
             show(&mountpoint),
@@ -367,8 +369,8 @@ fn mount(options: Options, foreground: bool) -> u8 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|it| it.as_secs())
         .unwrap_or(0);
-    let mut fs = fs::Fs::new(root_fd, &root, uid, gid, started, capture::Capture::new(store, rules), history);
-    serve(fuse, &mut fs, server)
+    let mut fs = fs::Fs::<backend::LinuxBacking>::new(root_fd, &root, uid, gid, started, capture::Capture::new(store, rules), history);
+    serve(&mut session, &mut fs, server)
 }
 
 /// Reads `.amberignore`, if there is one, once per mount. A bad rule blocks the mount, so history
@@ -412,10 +414,10 @@ fn read_ignore_file(root_fd: u32) -> Result<ignore::Rules, String> {
 }
 
 /// Answers requests until the mount goes away.
-fn serve(fuse: u32, fs: &mut fs::Fs, server: control::Server) -> u8 {
+fn serve<V: VfsBackend>(session: &mut V, fs: &mut fs::Fs<V::Backing>, server: control::Server) -> u8 {
     let mut buffer = vec![0u8; BUFFER_LEN];
     let code = loop {
-        let (fuse_ready, control_ready) = match sys::poll_two(fuse, server.fd()) {
+        let (fuse_ready, control_ready) = match sys::poll_two(session.request_fd(), server.fd()) {
             Ok(it) => it,
             Err(sys::EINTR) => continue,
             Err(errno) => break fail(&format!("waiting for requests failed: {}", describe(errno))),
@@ -423,7 +425,7 @@ fn serve(fuse: u32, fs: &mut fs::Fs, server: control::Server) -> u8 {
         // FUSE goes first, so a release that the kernel queued as a file was closed is settled before a
         // drain counts what is open.
         if fuse_ready {
-            match serve_one(fuse, fs, &mut buffer) {
+            match serve_one(session, fs, &mut buffer) {
                 Ok(true) => {}
                 Ok(false) => break 0,
                 Err(code) => break code,
@@ -440,31 +442,25 @@ fn serve(fuse: u32, fs: &mut fs::Fs, server: control::Server) -> u8 {
     code
 }
 
-/// Reads and answers one FUSE request. `Ok(false)` once the mount is gone.
-fn serve_one(fuse: u32, fs: &mut fs::Fs, buffer: &mut [u8]) -> Result<bool, u8> {
-    let count = match sys::read(fuse, buffer) {
-        Ok(count) => count,
-        // The kernel dropped an interrupted request, or a signal arrived.
-        Err(sys::ENOENT) | Err(sys::EINTR) | Err(sys::EAGAIN) => return Ok(true),
-        Err(sys::ENODEV) => {
+/// Reads and answers one request. `Ok(false)` once the mount is gone.
+fn serve_one<V: VfsBackend>(session: &mut V, fs: &mut fs::Fs<V::Backing>, buffer: &mut [u8]) -> Result<bool, u8> {
+    let count = match session.receive(buffer) {
+        Ok(Received::Request(count)) => count,
+        Ok(Received::Retry) => return Ok(true),
+        Ok(Received::Gone) => {
             eprintln!("amber: unmounted");
             return Ok(false);
         }
-        Err(errno) => return Err(fail(&format!("reading /dev/fuse failed: {}", describe(errno)))),
+        Err(errno) => return Err(fail(&format!("reading a request failed: {}", describe(errno)))),
     };
-    if let Some(reply) = fs.handle(&buffer[..count]) {
-        match sys::write(fuse, &reply) {
-            // The request was interrupted and is gone.
-            Ok(_) | Err(sys::ENOENT) => {}
-            Err(sys::ENODEV) => return Ok(false),
-            Err(errno) => return Err(fail(&format!("writing to /dev/fuse failed: {}", describe(errno)))),
-        }
+    match fs.handle(&buffer[..count]) {
+        Some(reply) => session.send(&reply).map_err(|errno| fail(&format!("sending a reply failed: {}", describe(errno)))),
+        None => Ok(true),
     }
-    Ok(true)
 }
 
 /// Serves one control request, between two FUSE requests.
-fn answer_control(fs: &mut fs::Fs, mut connection: control::Connection) {
+fn answer_control<B: backend::Backing>(fs: &mut fs::Fs<B>, mut connection: control::Connection) {
     let request = match connection.request() {
         Some(request) => request,
         None => return connection.answer(&["amber: not a control request".to_string()], 2),
@@ -580,7 +576,7 @@ fn unmount(options: Options) -> u8 {
         }
         None => eprintln!("amber: {} isn't a mount that Amber can find; detaching without draining", show(&mountpoint)),
     }
-    match mounting::unmount(&mountpoint) {
+    match LinuxFuse::unmount(&mountpoint) {
         Ok(()) => code,
         Err(sys::EBUSY) => fail("the mount is busy: something under it was opened after the drain"),
         Err(errno) => fail(&format!("can't unmount {}: {}", show(&mountpoint), describe(errno))),

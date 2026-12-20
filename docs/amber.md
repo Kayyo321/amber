@@ -251,6 +251,8 @@ Tiered retention, mark-and-sweep planner, grace window, `amber status` / `amber 
 
 Core logic sits behind an internal `VfsBackend` trait: mount, request loop, backing syscalls, and unmount. v1 implements `VfsBackend` with Linux `/dev/fuse`. Keep pure planners portable where possible; each backend must qualify its own operation, namespace and durability semantics.
 
+In v1 the seam is two traits in `crates/daemon/src/backend.rs`. `VfsBackend` is the kernel session: attach, receive a request, send a reply, detach. `Backing` is every call that the request handlers and capture make on the backing tree, with paths always relative to a directory descriptor that they must not leave. The handlers are generic over `Backing` and the request loop over `VfsBackend`. Requests and replies stay FUSE wire frames (protocol 7.31) with Linux error numbers, so a backend for a platform that speaks another protocol translates to them. FUSE-T, which serves FUSE frames over a local NFS server on macOS, is one way to get there. The state directory isn't behind the seam.
+
 v2 macOS options:
 
 | Option | Strengths | Limits |

@@ -12,6 +12,7 @@
 //! intent with their preimages before they touch the backing tree, and their revisions after.
 
 use std::collections::HashMap;
+use std::marker::PhantomData;
 
 use amber_core::coalesce::{self, RenamePlan};
 use amber_core::route::{self, Space};
@@ -22,6 +23,7 @@ use amber_wire::encode::{self, Attr};
 use amber_wire::opcode::{self, Opcode};
 use amber_wire::{BUFFER_LEN, MAX_WRITE};
 
+use crate::backend::{Backing, DirEntry};
 use crate::capture::{self, Attribution, Capture};
 use crate::collection;
 use crate::history::History;
@@ -37,11 +39,17 @@ const DT_DIR: u32 = 4;
 const DT_REG: u32 = 8;
 
 /// A descriptor that is closed when it goes out of scope.
-struct Fd(u32);
+struct Fd<B: Backing>(u32, PhantomData<B>);
 
-impl Drop for Fd {
+impl<B: Backing> Fd<B> {
+    fn new(fd: u32) -> Fd<B> {
+        Fd(fd, PhantomData)
+    }
+}
+
+impl<B: Backing> Drop for Fd<B> {
     fn drop(&mut self) {
-        sys::close(self.0);
+        B::close(self.0);
     }
 }
 
@@ -53,10 +61,6 @@ struct Node {
     lookups: u64,
 }
 
-struct Entry {
-    name: Vec<u8>,
-    kind: u32,
-}
 
 /// A writable handle's batch, for a tracked file.
 struct Batch {
@@ -76,12 +80,12 @@ struct Batch {
 enum Handle {
     /// `pid` is the process that opened it, as the kernel reported it.
     File { fd: u32, node: u64, writable: bool, pid: u32, batch: Option<Batch> },
-    Dir { entries: Vec<Entry> },
+    Dir { entries: Vec<DirEntry> },
     /// A historical file's bytes, read and checked at open. Its object is pinned while it is open.
     Past { bytes: Vec<u8>, digest: Digest },
 }
 
-pub struct Fs {
+pub struct Fs<B: Backing> {
     root_fd: u32,
     nodes: HashMap<u64, Node>,
     by_path: HashMap<Vec<u8>, u64>,
@@ -96,6 +100,7 @@ pub struct Fs {
     initialized: bool,
     capture: Capture,
     history: History,
+    backing: PhantomData<B>,
 }
 
 type Reply = Result<Vec<u8>, i32>;
@@ -163,8 +168,8 @@ fn unique_of(frame: &[u8]) -> Option<u64> {
     Some(u64::from_le_bytes(bytes))
 }
 
-impl Fs {
-    pub fn new(root_fd: u32, root: &Stat, uid: u32, gid: u32, started: u64, capture: Capture, history: History) -> Fs {
+impl<B: Backing> Fs<B> {
+    pub fn new(root_fd: u32, root: &Stat, uid: u32, gid: u32, started: u64, capture: Capture, history: History) -> Fs<B> {
         let mut nodes = HashMap::new();
         nodes.insert(nodes::ROOT, Node { path: b".".to_vec(), dev: root.dev, ino: root.ino, lookups: 1 });
         let mut by_path = HashMap::new();
@@ -183,6 +188,7 @@ impl Fs {
             initialized: false,
             capture,
             history,
+            backing: PhantomData,
         }
     }
 
@@ -381,12 +387,12 @@ impl Fs {
     }
 
     /// Opens a backing node's path with the given flags.
-    fn open_path(&self, path: &[u8], flags: u32, mode: u32) -> Result<Fd, i32> {
-        Ok(Fd(sys::open_beneath(self.root_fd, path, flags, mode)?))
+    fn open_path(&self, path: &[u8], flags: u32, mode: u32) -> Result<Fd<B>, i32> {
+        Ok(Fd::new(B::open_beneath(self.root_fd, path, flags, mode)?))
     }
 
     /// Opens a backing directory to use as the parent of a mutation.
-    fn open_dir(&self, id: u64) -> Result<(Fd, Vec<u8>), i32> {
+    fn open_dir(&self, id: u64) -> Result<(Fd<B>, Vec<u8>), i32> {
         let path = self.path_of(id)?;
         let fd = self.open_path(&path, sys::O_PATH | sys::O_DIRECTORY, 0)?;
         Ok((fd, path))
@@ -414,10 +420,10 @@ impl Fs {
     fn stat_node(&self, id: u64) -> Result<Stat, i32> {
         let node = self.node(id)?;
         let stat = if id == nodes::ROOT {
-            sys::stat_at(self.root_fd, b"")?
+            B::stat_at(self.root_fd, b"")?
         } else {
             let fd = self.open_path(&node.path, sys::O_PATH, 0)?;
-            sys::fstat(fd.0)?
+            B::fstat(fd.0)?
         };
         if stat.dev != node.dev || stat.ino != node.ino {
             return Err(sys::ESTALE);
@@ -490,7 +496,7 @@ impl Fs {
         }
         check_name(name)?;
         let (dir, parent_path) = self.open_dir(parent)?;
-        let stat = sys::stat_at(dir.0, name)?;
+        let stat = B::stat_at(dir.0, name)?;
         let id = self.remember(child_path(&parent_path, name), &stat)?;
         Ok(self.entry_reply(h.unique, id, &attr_of(id, &stat)))
     }
@@ -503,7 +509,7 @@ impl Fs {
         } else {
             let stat = match decode::parse_getattr(body).map_err(bad)? {
                 Some(fh) => match self.handles.get(&fh) {
-                    Some(Handle::File { fd, .. }) => sys::fstat(*fd)?,
+                    Some(Handle::File { fd, .. }) => B::fstat(*fd)?,
                     _ => self.stat_node(id)?,
                 },
                 None => self.stat_node(id)?,
@@ -549,7 +555,7 @@ impl Fs {
                     // Part of the writer's batch, like a write.
                     self.before_change(fh)?;
                     let (fd, _) = self.file_fd(fh)?;
-                    sys::ftruncate(fd, set.size)?;
+                    B::ftruncate(fd, set.size)?;
                     self.mark_dirty(fh, h.pid);
                 }
                 None => {
@@ -564,22 +570,22 @@ impl Fs {
 
         // The rest change metadata, which v1 doesn't version.
         let (dir, name) = if id == nodes::ROOT {
-            (Fd(sys::open_beneath(self.root_fd, b".", sys::O_PATH | sys::O_DIRECTORY, 0)?), Vec::new())
+            (Fd::new(B::open_beneath(self.root_fd, b".", sys::O_PATH | sys::O_DIRECTORY, 0)?), Vec::new())
         } else {
             let (parent, name) = split_parent(&path);
             (self.open_path(&parent, sys::O_PATH | sys::O_DIRECTORY, 0)?, name)
         };
         if set.valid & decode::FATTR_MODE != 0 {
             if id == nodes::ROOT {
-                sys::fchmod(self.root_fd, set.mode & 0o7777)?;
+                B::fchmod(self.root_fd, set.mode & 0o7777)?;
             } else {
-                sys::chmod_at(dir.0, &name, set.mode & 0o7777)?;
+                B::chmod_at(dir.0, &name, set.mode & 0o7777)?;
             }
         }
         if set.valid & (decode::FATTR_UID | decode::FATTR_GID) != 0 {
             let uid = if set.valid & decode::FATTR_UID != 0 { set.uid } else { 0xffff_ffff };
             let gid = if set.valid & decode::FATTR_GID != 0 { set.gid } else { 0xffff_ffff };
-            sys::chown_at(dir.0, &name, uid, gid)?;
+            B::chown_at(dir.0, &name, uid, gid)?;
         }
         let times = decode::FATTR_ATIME | decode::FATTR_MTIME | decode::FATTR_ATIME_NOW | decode::FATTR_MTIME_NOW;
         if set.valid & times != 0 {
@@ -597,7 +603,7 @@ impl Fs {
             } else {
                 (0, sys::UTIME_OMIT)
             };
-            sys::set_times_at(dir.0, &name, atime, mtime)?;
+            B::set_times_at(dir.0, &name, atime, mtime)?;
         }
 
         let stat = self.stat_node(id)?;
@@ -611,11 +617,11 @@ impl Fs {
     fn truncate_by_path(&mut self, path: &[u8], size: u64, pid: u32) -> Result<(), i32> {
         if !self.capture.is_tracked(path, false) {
             let fd = self.open_path(path, sys::O_WRONLY, 0)?;
-            return sys::ftruncate(fd.0, size);
+            return B::ftruncate(fd.0, size);
         }
         self.capture.check_open()?;
         let who = capture::observe(pid);
-        let (preimage, _) = self.capture.publish_path(self.root_fd, path)?;
+        let (preimage, _) = self.capture.publish_path::<B>(self.root_fd, path)?;
         let operation = self.capture.store.begin_operation(OperationKind::Truncate, &[path], &[preimage]).map_err(|_| sys::EIO)?;
         let fd = match self.open_path(path, sys::O_RDWR, 0) {
             Ok(fd) => fd,
@@ -624,11 +630,11 @@ impl Fs {
                 return Err(errno);
             }
         };
-        if let Err(errno) = sys::ftruncate(fd.0, size) {
+        if let Err(errno) = B::ftruncate(fd.0, size) {
             let _ = self.capture.store.finish(Some(operation), OperationKind::Truncate, &[], &[]);
             return Err(errno);
         }
-        let after = Capture::snapshot(fd.0).and_then(|bytes| self.capture.store.publish(&bytes));
+        let after = Capture::snapshot::<B>(fd.0).and_then(|bytes| self.capture.store.publish(&bytes));
         let result = match after {
             Ok(postimage) => {
                 let mut revisions = Vec::new();
@@ -665,7 +671,7 @@ impl Fs {
             _ => return Ok(()),
         };
         self.capture.check_open()?;
-        let bytes = match Capture::snapshot(fd) {
+        let bytes = match Capture::snapshot::<B>(fd) {
             Ok(bytes) => bytes,
             Err(crate::store::EFBIG) => {
                 // Too large to record: the change goes through, and history says why it lacks it.
@@ -707,7 +713,7 @@ impl Fs {
             Some(Handle::File { fd, batch: Some(batch), .. }) if batch.tracked && batch.dirty => (*fd, batch.path.clone(), batch.who.clone()),
             _ => return Ok(()),
         };
-        let bytes = match Capture::snapshot(fd) {
+        let bytes = match Capture::snapshot::<B>(fd) {
             Ok(bytes) => bytes,
             Err(crate::store::EFBIG) => {
                 self.capture.gap(&[&path], "a file was larger than the capture limit");
@@ -732,8 +738,8 @@ impl Fs {
         }
         check_name(name)?;
         let (dir, parent_path) = self.open_dir(h.nodeid)?;
-        sys::mkdir_at(dir.0, name, mode & 0o7777)?;
-        let stat = sys::stat_at(dir.0, name)?;
+        B::mkdir_at(dir.0, name, mode & 0o7777)?;
+        let stat = B::stat_at(dir.0, name)?;
         let id = self.remember(child_path(&parent_path, name), &stat)?;
         Ok(self.entry_reply(h.unique, id, &attr_of(id, &stat)))
     }
@@ -753,7 +759,7 @@ impl Fs {
             }
         }
         let tracked = self.capture.is_tracked(&path, false);
-        let existed = match sys::stat_at(dir.0, name) {
+        let existed = match B::stat_at(dir.0, name) {
             Ok(stat) => {
                 if !is_regular(&stat) || stat.nlink > 1 {
                     return Err(sys::EOPNOTSUPP);
@@ -770,7 +776,7 @@ impl Fs {
         let who = if tracked { capture::observe(h.pid) } else { Attribution::unknown() };
         if tracked && truncating {
             // The existing bytes are the preimage of this truncate.
-            let (preimage, bytes) = self.capture.publish_path(self.root_fd, &path)?;
+            let (preimage, bytes) = self.capture.publish_path::<B>(self.root_fd, &path)?;
             let _ = preimage;
             let committed = self.capture.record_content(&path, &bytes, Kind::Preimage, &who).map_err(|_| sys::EIO)?;
             let store = &self.capture.store;
@@ -782,16 +788,16 @@ impl Fs {
             access = sys::O_RDWR;
         }
         let flags = sys::O_CREAT | access | (create.flags & (sys::O_EXCL | sys::O_TRUNC | sys::O_APPEND | sys::O_DSYNC | sys::O_SYNC | sys::O_NOATIME));
-        let fd = sys::open_beneath(self.root_fd, &path, flags, create.mode & 0o7777)?;
-        let stat = match sys::fstat(fd) {
+        let fd = B::open_beneath(self.root_fd, &path, flags, create.mode & 0o7777)?;
+        let stat = match B::fstat(fd) {
             Ok(it) => it,
             Err(errno) => {
-                sys::close(fd);
+                B::close(fd);
                 return Err(errno);
             }
         };
         if !is_regular(&stat) || stat.nlink > 1 {
-            sys::close(fd);
+            B::close(fd);
             return Err(sys::EOPNOTSUPP);
         }
         let id = self.remember(path.clone(), &stat)?;
@@ -831,12 +837,12 @@ impl Fs {
             }
         }
         let tracked_file = !directory
-            && match sys::stat_at(dir.0, name) {
+            && match B::stat_at(dir.0, name) {
                 Ok(stat) => is_regular(&stat) && self.capture.is_tracked(&path, false),
                 Err(errno) => return Err(errno),
             };
         if !tracked_file {
-            sys::unlink_at(dir.0, name, directory)?;
+            B::unlink_at(dir.0, name, directory)?;
             self.by_path.remove(&path);
             return Ok(encode::finish(encode::begin(h.unique)));
         }
@@ -844,14 +850,14 @@ impl Fs {
         // A tracked unlink: the intent and its preimage are durable before the backing tree changes.
         self.capture.check_open()?;
         let who = capture::observe(h.pid);
-        let (preimage, _) = self.capture.publish_path(self.root_fd, &path)?;
+        let (preimage, _) = self.capture.publish_path::<B>(self.root_fd, &path)?;
         let operation = self.capture.store.begin_operation(OperationKind::Unlink, &[&path], &[preimage]).map_err(|_| sys::EIO)?;
-        if let Err(errno) = sys::unlink_at(dir.0, name, false) {
+        if let Err(errno) = B::unlink_at(dir.0, name, false) {
             let _ = self.capture.store.finish(Some(operation), OperationKind::Unlink, &[], &[]);
             return Err(errno);
         }
         self.by_path.remove(&path);
-        let _ = sys::fsync(dir.0, false);
+        let _ = B::fsync(dir.0, false);
         let deletion = revision(Kind::Delete, &path, Some(preimage.digest), &who, Some(false));
         if self.commit(Some(operation), OperationKind::Unlink, &[preimage], &[deletion]).is_err() {
             self.capture.fail_after_mutation(Some(operation), OperationKind::Unlink, &[&path], "an unlink's history couldn't be recorded");
@@ -875,7 +881,7 @@ impl Fs {
         check_name(rename.new_name)?;
         let (from_dir, from_parent) = self.open_dir(h.nodeid)?;
         let (to_dir, to_parent) = self.open_dir(rename.new_parent)?;
-        let source = sys::stat_at(from_dir.0, rename.old_name)?;
+        let source = B::stat_at(from_dir.0, rename.old_name)?;
         if is_dir(&source) {
             // Directory renames aren't supported in v1.
             return Err(sys::EOPNOTSUPP);
@@ -883,7 +889,7 @@ impl Fs {
         if !is_regular(&source) || source.nlink > 1 {
             return Err(sys::EOPNOTSUPP);
         }
-        let destination = match sys::stat_at(to_dir.0, rename.new_name) {
+        let destination = match B::stat_at(to_dir.0, rename.new_name) {
             Ok(stat) if is_regular(&stat) && stat.nlink == 1 => true,
             Ok(stat) if is_dir(&stat) => return Err(sys::EISDIR),
             Ok(_) => return Err(sys::EOPNOTSUPP),
@@ -909,14 +915,14 @@ impl Fs {
             }
         };
 
-        if let Err(errno) = sys::rename_at(from_dir.0, rename.old_name, to_dir.0, rename.new_name, rename.flags & RENAME_NOREPLACE != 0) {
+        if let Err(errno) = B::rename_at(from_dir.0, rename.old_name, to_dir.0, rename.new_name, rename.flags & RENAME_NOREPLACE != 0) {
             if let Some((operation, _, _)) = operation {
                 let _ = self.capture.store.finish(Some(operation), OperationKind::Rename, &[], &[]);
             }
             return Err(errno);
         }
-        let _ = sys::fsync(from_dir.0, false);
-        let _ = sys::fsync(to_dir.0, false);
+        let _ = B::fsync(from_dir.0, false);
+        let _ = B::fsync(to_dir.0, false);
 
         // The destination's old node, if any, no longer has a path. The source's node moves.
         self.by_path.remove(&to_path);
@@ -939,11 +945,11 @@ impl Fs {
     /// of the spec.
     fn prepare_rename(&mut self, plan: RenamePlan, from: &[u8], to: &[u8], destination: bool, pid: u32) -> Result<(i64, Vec<Published>, Vec<NewRevision>), i32> {
         let who = capture::observe(pid);
-        let (moved, _) = self.capture.publish_path(self.root_fd, from)?;
+        let (moved, _) = self.capture.publish_path::<B>(self.root_fd, from)?;
         let mut objects = vec![moved];
         let mut revisions = Vec::new();
         let replaced = if destination && coalesce::records_destination(plan) {
-            let (preimage, _) = self.capture.publish_path(self.root_fd, to)?;
+            let (preimage, _) = self.capture.publish_path::<B>(self.root_fd, to)?;
             objects.push(preimage);
             Some(preimage)
         } else {
@@ -988,11 +994,11 @@ impl Fs {
         }
         // Open without truncating first, so a file that turns out to be unsupported is left as it was.
         let kept = access | (flags & (sys::O_APPEND | sys::O_DSYNC | sys::O_SYNC | sys::O_NOATIME | sys::O_NONBLOCK));
-        let fd = sys::open_beneath(self.root_fd, &path, kept, 0)?;
-        let stat = match sys::fstat(fd) {
+        let fd = B::open_beneath(self.root_fd, &path, kept, 0)?;
+        let stat = match B::fstat(fd) {
             Ok(it) => it,
             Err(errno) => {
-                sys::close(fd);
+                B::close(fd);
                 return Err(errno);
             }
         };
@@ -1007,7 +1013,7 @@ impl Fs {
             None
         };
         if let Some(errno) = problem {
-            sys::close(fd);
+            B::close(fd);
             return Err(errno);
         }
         let batch = if writable {
@@ -1018,7 +1024,7 @@ impl Fs {
         };
         let fh = self.add_file_handle(fd, id, writable, h.pid, batch);
         if truncating {
-            let truncated = self.before_change(fh).and_then(|()| sys::ftruncate(fd, 0));
+            let truncated = self.before_change(fh).and_then(|()| B::ftruncate(fd, 0));
             if let Err(errno) = truncated {
                 self.close_handle(fh);
                 return Err(errno);
@@ -1071,7 +1077,7 @@ impl Fs {
             }
             Some(Handle::File { fd, .. }) => {
                 let mut data = vec![0u8; size];
-                let count = sys::pread(*fd, &mut data, read.offset)?;
+                let count = B::pread(*fd, &mut data, read.offset)?;
                 out.extend_from_slice(&data[..count]);
             }
             _ => return Err(sys::EBADF),
@@ -1092,7 +1098,7 @@ impl Fs {
         self.before_change(write.fh)?;
         let mut done = 0;
         while done < write.data.len() {
-            let count = match sys::pwrite(fd, &write.data[done..], write.offset + done as u64) {
+            let count = match B::pwrite(fd, &write.data[done..], write.offset + done as u64) {
                 Ok(count) => count,
                 Err(errno) if done == 0 => return Err(errno),
                 Err(_) => break,
@@ -1127,7 +1133,7 @@ impl Fs {
     fn fsync(&mut self, h: &InHeader, body: &[u8]) -> Reply {
         let (fh, data_only) = decode::parse_fsync(body).map_err(bad)?;
         let (fd, _) = self.file_fd(fh)?;
-        sys::fsync(fd, data_only)?;
+        B::fsync(fd, data_only)?;
         self.capture_batch(fh).map_err(|_| sys::EIO)?;
         Ok(encode::finish(encode::begin(h.unique)))
     }
@@ -1150,7 +1156,7 @@ impl Fs {
     fn close_handle(&mut self, fh: u64) {
         match self.handles.remove(&fh) {
             Some(Handle::File { fd, node, writable, .. }) => {
-                sys::close(fd);
+                B::close(fd);
                 if writable {
                     if let Some(count) = self.writers.get_mut(&node) {
                         *count = count.saturating_sub(1);
@@ -1167,7 +1173,7 @@ impl Fs {
 
     fn opendir(&mut self, h: &InHeader) -> Reply {
         let id = h.nodeid;
-        let mut entries = vec![Entry { name: b".".to_vec(), kind: DT_DIR }, Entry { name: b"..".to_vec(), kind: DT_DIR }];
+        let mut entries = vec![DirEntry { name: b".".to_vec(), kind: DT_DIR }, DirEntry { name: b"..".to_vec(), kind: DT_DIR }];
         if nodes::is_virtual(id) {
             match self.history.resolve(id) {
                 Lookup::Dir => {}
@@ -1175,14 +1181,14 @@ impl Fs {
                 Lookup::Missing => return Err(sys::ENOENT),
             }
             for (name, _, is_dir) in self.history.list(id) {
-                entries.push(Entry { name, kind: if is_dir { DT_DIR } else { DT_REG } });
+                entries.push(DirEntry { name, kind: if is_dir { DT_DIR } else { DT_REG } });
             }
         } else {
             let path = self.path_of(id)?;
             let dir = self.open_path(&path, sys::O_RDONLY | sys::O_DIRECTORY, 0)?;
-            read_entries(dir.0, &mut entries)?;
+            entries.extend(B::read_dir(dir.0)?);
             if id == nodes::ROOT {
-                entries.push(Entry { name: names::RESERVED.to_vec(), kind: DT_DIR });
+                entries.push(DirEntry { name: names::RESERVED.to_vec(), kind: DT_DIR });
             }
         }
         // The listing is frozen at open, so offsets stay stable.
@@ -1244,13 +1250,13 @@ impl Fs {
         if !nodes::is_virtual(h.nodeid) {
             let path = self.path_of(h.nodeid)?;
             let dir = self.open_path(&path, sys::O_RDONLY | sys::O_DIRECTORY, 0)?;
-            sys::fsync(dir.0, false)?;
+            B::fsync(dir.0, false)?;
         }
         Ok(encode::finish(encode::begin(h.unique)))
     }
 
     fn statfs(&mut self, h: &InHeader) -> Reply {
-        let it = sys::fstatfs(self.root_fd)?;
+        let it = B::fstatfs(self.root_fd)?;
         let mut out = encode::begin(h.unique);
         encode::push_statfs(
             &mut out,
@@ -1279,31 +1285,5 @@ fn split_parent(path: &[u8]) -> (Vec<u8>, Vec<u8>) {
     match path.iter().rposition(|byte| *byte == b'/') {
         Some(at) => (path[..at].to_vec(), path[at + 1..].to_vec()),
         None => (b".".to_vec(), path.to_vec()),
-    }
-}
-
-/// Appends every entry of an open directory. The root's real `.amber` was refused at mount.
-fn read_entries(fd: u32, entries: &mut Vec<Entry>) -> Result<(), i32> {
-    let mut buffer = [0u8; 32768];
-    loop {
-        let count = sys::getdents(fd, &mut buffer)?;
-        if count == 0 {
-            return Ok(());
-        }
-        let mut at = 0;
-        while at + 19 <= count {
-            let reclen = u16::from_le_bytes([buffer[at + 16], buffer[at + 17]]) as usize;
-            if reclen < 20 || at + reclen > count {
-                return Err(sys::EIO);
-            }
-            let kind = buffer[at + 18] as u32;
-            let raw = &buffer[at + 19..at + reclen];
-            let len = raw.iter().position(|byte| *byte == 0).unwrap_or(raw.len());
-            let name = raw[..len].to_vec();
-            if name != b"." && name != b".." {
-                entries.push(Entry { name, kind });
-            }
-            at += reclen;
-        }
     }
 }

@@ -7,7 +7,7 @@
 
 use amber_blake3 as blake3;
 
-use crate::sqlite::{self, blob_at, int_at, is_null_at, Db, DbError, Value};
+use crate::sqlite::{blob_at, int_at, is_null_at, Db, DbError, Value};
 use crate::sys;
 use crate::zstd;
 

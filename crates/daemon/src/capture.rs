@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use amber_core::{ignore::Rules, procfs};
 
+use crate::backend::Backing;
 use crate::store::{self, Digest, Kind, NewRevision, OperationKind, Published, Revision, Store};
 use crate::sys;
 
@@ -101,15 +102,15 @@ impl Capture {
     }
 
     /// Reads a file's bytes for history, within the capture limit.
-    pub fn snapshot(fd: u32) -> Result<Vec<u8>, i32> {
-        store::read_all(fd, store::MAX_CAPTURE)
+    pub fn snapshot<B: Backing>(fd: u32) -> Result<Vec<u8>, i32> {
+        B::read_all(fd, store::MAX_CAPTURE)
     }
 
     /// Reads and publishes the bytes of `path` below the backing root, for a preimage.
-    pub fn publish_path(&mut self, root_fd: u32, path: &[u8]) -> Result<(Published, Vec<u8>), i32> {
-        let fd = sys::open_beneath(root_fd, path, sys::O_RDONLY, 0)?;
-        let bytes = Capture::snapshot(fd);
-        sys::close(fd);
+    pub fn publish_path<B: Backing>(&mut self, root_fd: u32, path: &[u8]) -> Result<(Published, Vec<u8>), i32> {
+        let fd = B::open_beneath(root_fd, path, sys::O_RDONLY, 0)?;
+        let bytes = Capture::snapshot::<B>(fd);
+        B::close(fd);
         let bytes = bytes?;
         let published = self.store.publish(&bytes)?;
         Ok((published, bytes))
