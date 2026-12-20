@@ -145,6 +145,10 @@ pub struct Outcome {
     pub checkpoint: Option<u64>,
 }
 
+/// Who proposed a restoration: a tool acting for an agent, or a registered integration.
+pub const PROPOSER_TOOL: i64 = 2;
+pub const PROPOSER_ADAPTER: i64 = 3;
+
 pub const PROPOSAL_OPEN: i64 = 0;
 pub const PROPOSAL_DISMISSED: i64 = 1;
 pub const PROPOSAL_APPLIED: i64 = 2;
@@ -796,6 +800,50 @@ impl Store {
                 )
                 .map_err(db_error)?;
             Ok(())
+        })
+    }
+
+    /// The revisions of pinned sessions, which retention keeps. A registered session's revisions are
+    /// those tied to it; any other session's are those in its window, by its process name if it has one.
+    pub fn pinned_revisions(&self) -> Result<Vec<u64>, i32> {
+        let rows = self
+            .db
+            .query(
+                "SELECT DISTINCT revisions.id FROM revisions JOIN sessions ON sessions.pinned = 1 AND (
+                     (sessions.kind = 2 AND revisions.session = sessions.id)
+                     OR (sessions.kind != 2 AND revisions.time_ns >= sessions.from_ns
+                         AND (sessions.to_ns IS NULL OR revisions.time_ns <= sessions.to_ns)
+                         AND (sessions.comm IS NULL OR revisions.comm = sessions.comm)))
+                 ORDER BY revisions.id",
+                &[],
+                1,
+            )
+            .map_err(db_error)?;
+        Ok(rows.iter().map(|row| int_at(row, 0) as u64).collect())
+    }
+
+    /// Ends the registered sessions that are still open, of one adapter or of all, without an
+    /// outcome: their integration went away before saying how they ended.
+    pub fn abandon_sessions(&mut self, adapter: Option<u64>) -> Result<(), i32> {
+        self.transaction(|store| {
+            match adapter {
+                Some(id) => store.db.execute(
+                    "UPDATE sessions SET to_ns = ?1 WHERE kind = 2 AND to_ns IS NULL AND adapter = ?2",
+                    &[Value::Int(now_ns()), Value::Int(id as i64)],
+                ),
+                None => store.db.execute("UPDATE sessions SET to_ns = ?1 WHERE kind = 2 AND to_ns IS NULL", &[Value::Int(now_ns())]),
+            }
+            .map_err(db_error)?;
+            Ok(())
+        })
+    }
+
+    /// Removes a session's record and its ties. Its revisions stay.
+    pub fn forget_session(&mut self, id: u64) -> Result<bool, i32> {
+        self.transaction(|store| {
+            store.db.execute("UPDATE revisions SET session = NULL WHERE session = ?1", &[Value::Int(id as i64)]).map_err(db_error)?;
+            let changed = store.db.execute("DELETE FROM sessions WHERE id = ?1", &[Value::Int(id as i64)]).map_err(db_error)?;
+            Ok(changed > 0)
         })
     }
 

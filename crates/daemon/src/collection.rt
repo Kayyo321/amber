@@ -57,7 +57,11 @@ pub fn run(store: &mut Store, max_bytes: Option<u64>, grace: u64, pinned: &[Dige
     store.replay_deletions()?;
     store.clean_staging(grace)?;
     let revisions = store.revisions()?;
-    let live = store.live_revisions()?;
+    // A live path's latest revision is kept, and so is every revision of a pinned session.
+    let mut live = store.live_revisions()?;
+    live.extend(store.pinned_revisions()?);
+    live.sort();
+    live.dedup();
     let now = store::now_ns();
     let candidates: Vec<retention::Candidate> =
         revisions.iter().map(|it| retention::Candidate { id: it.id, path: it.path.clone(), time_ns: it.time_ns }).collect();

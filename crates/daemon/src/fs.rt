@@ -93,6 +93,11 @@ enum Handle {
     Past { node: u64, bytes: Vec<u8>, digest: Digest },
 }
 
+/// What `prepare_rename` fails with when a restoration's guard refuses the rename. The caller
+/// turns it into `EBUSY`. A guard never answers `ESTALE`: the kernel answers that by asking
+/// again, and the second request would find the step settled and no guard in its way.
+const REFUSED: i32 = -1;
+
 /// One step of the restoration in progress: the file that it may change, and what makes the
 /// change the plan's own.
 pub struct Guard {
@@ -112,6 +117,8 @@ pub struct Guard {
 pub struct Restoring {
     pub id: u64,
     pub guards: Vec<Guard>,
+    /// The process that began it, and its start time. Once it is gone, another may begin.
+    pub owner: (u32, Option<u64>),
 }
 
 pub struct Fs<B: Backing> {
@@ -135,6 +142,8 @@ pub struct Fs<B: Backing> {
     pub hide_history: bool,
     /// Whether a kernel mount serves this tree. An offline command has none.
     pub mounted: bool,
+    /// The row of this mount in the index's list of mounts.
+    pub epoch: u64,
     backing: PhantomData<B>,
 }
 
@@ -226,6 +235,7 @@ impl<B: Backing> Fs<B> {
             restoring: None,
             hide_history: false,
             mounted: false,
+            epoch: 0,
             backing: PhantomData,
         }
     }
@@ -272,6 +282,19 @@ impl<B: Backing> Fs<B> {
         }
         files.sort();
         (files, dirs, past)
+    }
+
+    /// The paths of the files that are open for writing, sorted.
+    pub fn writer_paths(&self) -> Vec<Vec<u8>> {
+        let mut paths: Vec<Vec<u8>> = self.writers.keys().filter_map(|node| self.path_of(*node).ok()).collect();
+        paths.sort();
+        paths
+    }
+
+    /// Adds revisions that a command committed to the history views.
+    pub fn add_history(&mut self, committed: &[crate::store::Revision]) {
+        let store = &self.capture.store;
+        self.history.add(committed, |digest| store.logical_size(digest));
     }
 
     /// Whether a failed commit suspended tracked changes until the next mount.
@@ -1003,7 +1026,7 @@ impl<B: Backing> Fs<B> {
             };
             if !allowed {
                 self.settle_guard(index, records::STEP_REFUSED);
-                return Err(sys::ESTALE);
+                return Err(sys::EBUSY);
             }
         }
         let operation = self.capture.store.begin_operation(OperationKind::Unlink, &[&path], &[preimage]).map_err(|_| sys::EIO)?;
@@ -1085,12 +1108,13 @@ impl<B: Backing> Fs<B> {
                 self.capture.check_open()?;
                 match self.prepare_rename(plan, &from_path, &to_path, destination, h.pid, guard) {
                     Ok(prepared) => Some(prepared),
-                    Err(errno) => {
-                        if let (Some(index), sys::ESTALE) = (guard, errno) {
+                    Err(REFUSED) => {
+                        if let Some(index) = guard {
                             self.settle_guard(index, records::STEP_REFUSED);
                         }
-                        return Err(errno);
+                        return Err(sys::EBUSY);
                     }
+                    Err(errno) => return Err(errno),
                 }
             }
         };
@@ -1159,7 +1183,7 @@ impl<B: Backing> Fs<B> {
     ///
     /// With `guard`, the rename is a step of the restoration in progress. It goes ahead only if the
     /// bytes arrive from the step's staging name, are the step's target, and replace what the plan
-    /// saw; otherwise it fails with `ESTALE` before anything is recorded or changed.
+    /// saw; otherwise it fails with `REFUSED` before anything is recorded or changed.
     fn prepare_rename(
         &mut self,
         plan: RenamePlan,
@@ -1189,7 +1213,7 @@ impl<B: Backing> Fs<B> {
         if let (Some(index), Some(restoring)) = (guard, &self.restoring) {
             let guard = &restoring.guards[index];
             if !planner::may_swap(guard.staged == from, guard.target == State::Present(moved.digest), guard.expected == before) {
-                return Err(sys::ESTALE);
+                return Err(REFUSED);
             }
             restore = Some(restoring.id);
         }

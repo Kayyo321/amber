@@ -448,6 +448,57 @@ pub fn read_link(path: &[u8], buffer: &mut [u8; 4096]) -> Result<usize, i32> {
     answer(linux::readlinkat(AT_FDCWD, &string, buffer, 4096))
 }
 
+/// The process and user at the other end of a connected Unix socket, as they were when it connected.
+#[unconfined]
+pub fn peer_of(fd: u32) -> Result<(u32, u32), i32> {
+    // `SOL_SOCKET` is 1 and `SO_PEERCRED` is 17. The answer is a `struct ucred`: pid, uid, gid.
+    let mut buffer = [0u8; 128];
+    let mut length = [128u8, 0, 0, 0];
+    unit(linux::getsockopt_peercred(fd, 1, 17, &mut buffer, &mut length))?;
+    if u32::from_le_bytes(length) < 12 {
+        return Err(EIO);
+    }
+    let pid = u32::from_le_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]);
+    let uid = u32::from_le_bytes([buffer[4], buffer[5], buffer[6], buffer[7]]);
+    Ok((pid, uid))
+}
+
+/// Fills `buffer` from the kernel's random source.
+#[unconfined]
+pub fn random(buffer: &mut [u8; 16]) -> Result<(), i32> {
+    let mut filled = 0;
+    while filled < 16 {
+        let mut part = [0u8; 16];
+        let count = answer(linux::getrandom(&mut part, 0))?;
+        let mut i = 0;
+        while i < count && filled < 16 {
+            buffer[filled] = part[i];
+            filled += 1;
+            i += 1;
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+pub fn pid() -> u32 {
+    linux::getpid() as u32
+}
+
+/// How many columns the terminal at `fd` has, or nothing if it isn't a terminal.
+#[unconfined]
+pub fn terminal_columns(fd: u32) -> Option<usize> {
+    // `TIOCGWINSZ` answers a `struct winsize`: rows, columns, and two pixel sizes.
+    if fd > 0x7fff_ffff {
+        return None;
+    }
+    let mut buffer = [0u8; 8];
+    match answer(linux::ioctl_tiocgwinsz(fd, 0x5413, &mut buffer)) {
+        Ok(_) => Some(u16::from_le_bytes([buffer[2], buffer[3]]) as usize),
+        Err(_) => None,
+    }
+}
+
 /// Takes an exclusive advisory lock, or fails with `EAGAIN` if another process holds it.
 #[unconfined]
 pub fn lock_exclusive(fd: u32) -> Result<(), i32> {

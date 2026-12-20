@@ -16,6 +16,8 @@ mod control;
 mod fs;
 mod history;
 mod mounting;
+mod ops;
+mod reconcile;
 mod records;
 mod sqlite;
 mod store;
@@ -35,12 +37,16 @@ const USAGE: &str = "usage:
   amber status  --state DIR
   amber gc      --state DIR [--max-bytes N] [--grace SECS]";
 
-struct Options {
-    backing: Option<Vec<u8>>,
-    mountpoint: Option<Vec<u8>>,
-    state: Option<Vec<u8>>,
-    max_bytes: Option<u64>,
-    grace: u64,
+pub struct Options {
+    pub backing: Option<Vec<u8>>,
+    pub mountpoint: Option<Vec<u8>>,
+    pub state: Option<Vec<u8>>,
+    pub max_bytes: Option<u64>,
+    pub grace: u64,
+    /// Whether the mount shows no `.amber`.
+    pub hide_history: bool,
+    /// Whether the mount records every tracked file and a baseline checkpoint, if it has none.
+    pub baseline: bool,
 }
 
 /// How old a leftover temp file has to be before `gc` removes it, by default.
@@ -64,7 +70,7 @@ fn show(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).to_string()
 }
 
-fn describe(errno: i32) -> &'static str {
+pub fn describe(errno: i32) -> &'static str {
     match errno {
         sys::EPERM => "operation not permitted",
         sys::EACCES => "permission denied",
@@ -76,6 +82,9 @@ fn describe(errno: i32) -> &'static str {
         sys::EINVAL => "invalid argument",
         sys::ELOOP => "a symlink is in the way",
         sys::EBUSY => "device or resource busy",
+        sys::EROFS => "read-only file system",
+        sys::EPROTO => "the state directory has an older format",
+        sys::EIO => "input/output error",
         _ => "system error",
     }
 }
@@ -97,13 +106,18 @@ fn main() -> u8 {
         return 2;
     }
     let command = args[1].clone();
-    let mut options = Options { backing: None, mountpoint: None, state: None, max_bytes: None, grace: DEFAULT_GRACE };
+    let mut options =
+        Options { backing: None, mountpoint: None, state: None, max_bytes: None, grace: DEFAULT_GRACE, hide_history: false, baseline: false };
     let mut foreground = false;
     let mut i = 2;
     while i < args.len() {
         let flag = args[i].as_slice();
-        if flag == b"--foreground" {
-            foreground = true;
+        if flag == b"--foreground" || flag == b"--hide-history" || flag == b"--baseline" {
+            match flag {
+                b"--foreground" => foreground = true,
+                b"--hide-history" => options.hide_history = true,
+                _ => options.baseline = true,
+            }
             i += 1;
             continue;
         }
@@ -233,6 +247,17 @@ fn prepare_state(path: &[u8], backing: &[u8], mountpoint: &[u8]) -> Result<Vec<u
     Ok(current)
 }
 
+/// A backing tree and its state directory, opened and locked, with what a crash left settled. A
+/// mount serves it; a command that reads the backing tree with nothing mounted uses it as it is.
+pub struct Site {
+    pub backing: Vec<u8>,
+    pub state: Vec<u8>,
+    pub state_dir: u32,
+    pub root_fd: u32,
+    pub root: sys::Stat,
+    pub capture: capture::Capture,
+}
+
 fn mount(options: Options, foreground: bool) -> u8 {
     let (backing, mountpoint) = match (options.backing, options.mountpoint) {
         (Some(backing), Some(mountpoint)) => (backing, mountpoint),
@@ -241,106 +266,109 @@ fn mount(options: Options, foreground: bool) -> u8 {
     if !foreground {
         eprintln!("amber: this version always runs in the foreground; run it under a service manager to detach it");
     }
-    let (backing_path_fd, backing) = match canonical(&backing) {
-        Ok(it) => it,
-        Err(errno) => return fail(&format!("can't open the backing directory {}: {}", show(&backing), describe(errno))),
-    };
-    sys::close(backing_path_fd);
     let (mountpoint_fd, mountpoint) = match canonical(&mountpoint) {
         Ok(it) => it,
         Err(errno) => return fail(&format!("can't open the mountpoint {}: {}", show(&mountpoint), describe(errno))),
     };
     sys::close(mountpoint_fd);
-
-    let state = match options.state {
-        Some(state) => state,
-        None => match default_state(&backing) {
-            Some(state) => state,
-            None => return fail("set --state, or HOME or XDG_STATE_HOME for the default"),
-        },
-    };
-    if state.first() != Some(&b'/') {
-        return fail("--state has to be an absolute path");
-    }
-    let state = match prepare_state(&state, &backing, &mountpoint) {
-        Ok(path) => path,
+    let site = match open_site(&backing, Some(&mountpoint), options.state) {
+        Ok(site) => site,
         Err(message) => return fail(&message),
     };
+    serve_site(site, &mountpoint, options.hide_history, options.baseline)
+}
+
+/// Opens and locks the backing tree and its state directory, and settles what a crash left. `Err`
+/// says why not. The locks are held until the process ends.
+pub fn open_site(backing: &[u8], mountpoint: Option<&[u8]>, state: Option<Vec<u8>>) -> Result<Site, String> {
+    let (backing_path_fd, backing) =
+        canonical(backing).map_err(|errno| format!("can't open the backing directory {}: {}", show(backing), describe(errno)))?;
+    sys::close(backing_path_fd);
+    // With no mountpoint, the layout is checked against a path that overlaps nothing.
+    let mountpoint = mountpoint.map(|it| it.to_vec()).unwrap_or(b"/proc/self/amber-no-mountpoint".to_vec());
+    let state = match state {
+        Some(state) => state,
+        None => default_state(&backing).ok_or("set --state, or HOME or XDG_STATE_HOME for the default")?,
+    };
+    if state.first() != Some(&b'/') {
+        return Err("--state has to be an absolute path".to_string());
+    }
+    let state = prepare_state(&state, &backing, &mountpoint)?;
 
     match paths::check_layout(&backing, &state, &mountpoint) {
         Ok(()) => {}
-        Err(paths::LayoutError::NotAbsolute) => return fail("a path didn't resolve to an absolute path"),
-        Err(paths::LayoutError::BackingAndState) => return fail("the state directory and the backing directory overlap"),
-        Err(paths::LayoutError::BackingAndMountpoint) => return fail("the mountpoint and the backing directory overlap"),
-        Err(paths::LayoutError::StateAndMountpoint) => return fail("the state directory and the mountpoint overlap"),
+        Err(paths::LayoutError::NotAbsolute) => return Err("a path didn't resolve to an absolute path".to_string()),
+        Err(paths::LayoutError::BackingAndState) => return Err("the state directory and the backing directory overlap".to_string()),
+        Err(paths::LayoutError::BackingAndMountpoint) => return Err("the mountpoint and the backing directory overlap".to_string()),
+        Err(paths::LayoutError::StateAndMountpoint) => return Err("the state directory and the mountpoint overlap".to_string()),
     }
 
     // The lock keeps two Amber daemons off one state directory. It is held until the process ends.
     let state_dir = match sys::open_absolute(&state, sys::O_PATH | sys::O_DIRECTORY, 0) {
         Ok(fd) => fd,
-        Err(errno) => return fail(&format!("can't open the state directory: {}", describe(errno))),
+        Err(errno) => return Err(format!("can't open the state directory: {}", describe(errno))),
     };
     if let Err(message) = check_state_privacy(state_dir, &state) {
-        return fail(&message);
+        return Err(message);
     }
     let lock = match sys::open_beneath(state_dir, b"lock", sys::O_RDWR | sys::O_CREAT, 0o600) {
         Ok(fd) => fd,
-        Err(errno) => return fail(&format!("can't open the state lock: {}", describe(errno))),
+        Err(errno) => return Err(format!("can't open the state lock: {}", describe(errno))),
     };
     match sys::lock_exclusive(lock) {
         Ok(()) => {}
-        Err(sys::EAGAIN) => return fail("another Amber daemon is using this state directory"),
-        Err(errno) => return fail(&format!("can't lock the state directory: {}", describe(errno))),
+        Err(sys::EAGAIN) => return Err("another Amber daemon is using this state directory".to_string()),
+        Err(errno) => return Err(format!("can't lock the state directory: {}", describe(errno))),
     }
     let root_fd = match sys::open_absolute(&backing, sys::O_RDONLY | sys::O_DIRECTORY, 0) {
         Ok(fd) => fd,
-        Err(errno) => return fail(&format!("can't open the backing directory: {}", describe(errno))),
+        Err(errno) => return Err(format!("can't open the backing directory: {}", describe(errno))),
     };
     // A different --state must not allow a second writer on this tree.
     if let Err(errno) = sys::lock_exclusive(root_fd) {
-        return if errno == sys::EAGAIN {
-            fail("another Amber daemon is using this backing directory")
+        return Err(if errno == sys::EAGAIN {
+            "another Amber daemon is using this backing directory".to_string()
         } else {
-            fail(&format!("can't lock the backing directory: {}", describe(errno)))
-        };
+            format!("can't lock the backing directory: {}", describe(errno))
+        });
     }
     let root = match sys::stat_at(root_fd, b"") {
         Ok(stat) => stat,
-        Err(errno) => return fail(&format!("can't read the backing directory: {}", describe(errno))),
+        Err(errno) => return Err(format!("can't read the backing directory: {}", describe(errno))),
     };
     let backing_fs = match sys::fstatfs(root_fd) {
         Ok(it) => it,
-        Err(errno) => return fail(&format!("can't read the backing directory's filesystem: {}", describe(errno))),
+        Err(errno) => return Err(format!("can't read the backing directory's filesystem: {}", describe(errno))),
     };
     if let Err(message) = check_filesystem(root_fd, "the backing directory").and(check_filesystem(state_dir, "the state directory")) {
-        return fail(&message);
+        return Err(message);
     }
     match sys::stat_at(root_fd, amber_core::names::RESERVED) {
         Err(sys::ENOENT) => {}
-        Ok(_) => return fail("the backing directory has its own .amber, which Amber reserves; rename it first"),
-        Err(errno) => return fail(&format!("can't check for .amber in the backing directory: {}", describe(errno))),
+        Ok(_) => return Err("the backing directory has its own .amber, which Amber reserves; rename it first".to_string()),
+        Err(errno) => return Err(format!("can't check for .amber in the backing directory: {}", describe(errno))),
     }
     let rules = match read_ignore_file(root_fd) {
         Ok(rules) => rules,
-        Err(message) => return fail(&message),
+        Err(message) => return Err(message),
     };
 
     // Settle what a crash left before anything changes the backing tree through the mount.
     let mut store = match store::Store::open(state_dir, &state, true, false) {
         Ok(store) => store,
-        Err(message) => return fail(&message),
+        Err(message) => return Err(message),
     };
     let here = Identity { fsid: backing_fs.fsid, ino: root.ino };
     let recorded = match store.backing() {
         Ok(it) => it,
-        Err(errno) => return fail(&format!("can't read which backing tree the state belongs to: {}", describe(errno))),
+        Err(errno) => return Err(format!("can't read which backing tree the state belongs to: {}", describe(errno))),
     };
     let stored = recorded.as_ref().map(|(fsid, ino, path)| (Identity { fsid: *fsid, ino: *ino }, path.as_slice()));
     match filesystems::belongs(stored, here, &backing) {
         Belonging::Same => {}
         Belonging::Other => {
             let path = recorded.map(|it| it.2).unwrap_or_default();
-            return fail(&format!(
+            return Err(format!(
                 "the state directory {} holds the history of another backing tree, {}; give this one its own --state",
                 show(&state),
                 show(&path)
@@ -351,20 +379,69 @@ fn mount(options: Options, foreground: bool) -> u8 {
                 eprintln!("amber: the backing directory moved here from {}", show(&recorded.map(|it| it.2).unwrap_or_default()));
             }
             if let Err(errno) = store.set_backing(here.fsid, here.ino, &backing) {
-                return fail(&format!("can't record which backing tree the state belongs to: {}", describe(errno)));
+                return Err(format!("can't record which backing tree the state belongs to: {}", describe(errno)));
             }
         }
     }
     match store.recover(DEFAULT_GRACE) {
         Ok(0) => {}
         Ok(gaps) => eprintln!("amber: {} interrupted changes are recorded as history gaps", gaps),
-        Err(errno) => return fail(&format!("can't recover the state directory: {}", describe(errno))),
+        Err(errno) => return Err(format!("can't recover the state directory: {}", describe(errno))),
     }
+    Ok(Site { backing, state, state_dir, root_fd, root, capture: capture::Capture::new(store, rules) })
+}
+
+/// Mounts `site` at `mountpoint` and serves it until it is unmounted.
+fn serve_site(site: Site, mountpoint: &[u8], hide_history: bool, baseline: bool) -> u8 {
+    let Site { backing, state, state_dir, root_fd, root, mut capture } = site;
+    // Nothing carries over from the daemon before: its integrations are gone, its registered
+    // sessions ended when it did, and a restoration that it left unfinished stays as it is.
+    let epoch = capture
+        .store
+        .disconnect_adapters(None)
+        .and_then(|()| capture.store.abandon_sessions(None))
+        .and_then(|()| capture.store.interrupt_restores())
+        .and_then(|interrupted| {
+            if interrupted > 0 {
+                eprintln!("amber: {} restorations were interrupted; `amber restores` shows what each one changed", interrupted);
+            }
+            capture.store.open_mount()
+        });
+    let epoch = match epoch {
+        Ok(id) => id,
+        Err(errno) => return fail(&format!("can't record the mount: {}", describe(errno))),
+    };
+    // What changed in the backing directory while nothing was mounted is recorded as such, before
+    // anything can change through the mount.
+    match reconcile::run::<backend::LinuxBacking>(&mut capture, root_fd, false, baseline, &|_| false) {
+        Ok((report, _)) => {
+            let outside = report.changed.len() + report.removed.len();
+            if outside > 0 {
+                eprintln!("amber: {} files changed in the backing directory while it wasn't mounted; they are recorded as changed outside the mount", outside);
+            }
+            if baseline {
+                match capture.store.checkpoints() {
+                    Ok(all) if all.iter().any(|it| it.kind == records::CHECKPOINT_BASELINE) => {}
+                    Ok(_) => {
+                        if let Err(errno) =
+                            capture.store.create_checkpoint(records::CHECKPOINT_BASELINE, Some(b"baseline"), report.uncovered.is_empty(), None, &report.uncovered)
+                        {
+                            return fail(&format!("can't record the baseline checkpoint: {}", describe(errno)));
+                        }
+                    }
+                    Err(errno) => return fail(&format!("can't read the checkpoints: {}", describe(errno))),
+                }
+            }
+        }
+        Err(errno) => return fail(&format!("can't compare the backing directory with the index: {}", describe(errno))),
+    }
+    let store = &capture.store;
     let mut history = history::History::new();
     match store.revisions() {
         Ok(revisions) => history.add(&revisions, |digest| store.logical_size(digest)),
         Err(errno) => return fail(&format!("can't read history: {}", describe(errno))),
     }
+    let _ = &root;
 
     // Listening before the mount exists means a client that finds the mount also finds its daemon.
     let server = match control::Server::start(state_dir) {
@@ -376,23 +453,31 @@ fn mount(options: Options, foreground: bool) -> u8 {
     let uid = sys::uid();
     let gid = sys::gid();
     // The mount's source is the state directory, so `amber unmount` can find the control socket.
-    if let Err(errno) = session.mount(&state, &mountpoint, uid, gid) {
+    if let Err(errno) = session.mount(&state, mountpoint, uid, gid) {
         let why = match errno {
             sys::ENOENT => "mounting needs CAP_SYS_ADMIN, or fusermount3 installed".to_string(),
             sys::EINVAL => "fusermount3 can't take a state path with a comma or backslash; choose another --state".to_string(),
             sys::EPERM => "fusermount3 refused, and said why above".to_string(),
             _ => describe(errno).to_string(),
         };
-        return fail(&format!("can't mount at {}: {}", show(&mountpoint), why));
+        return fail(&format!("can't mount at {}: {}", show(mountpoint), why));
     }
-    eprintln!("amber: mounted {} at {}", show(&backing), show(&mountpoint));
+    eprintln!("amber: mounted {} at {}", show(&backing), show(mountpoint));
 
     let started = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|it| it.as_secs())
         .unwrap_or(0);
-    let mut fs = fs::Fs::<backend::LinuxBacking>::new(root_fd, &root, uid, gid, started, capture::Capture::new(store, rules), history);
-    serve(&mut session, &mut fs, server)
+    let mut fs = fs::Fs::<backend::LinuxBacking>::new(root_fd, &root, uid, gid, started, capture, history);
+    fs.hide_history = hide_history;
+    fs.mounted = true;
+    fs.epoch = epoch;
+    let code = serve(&mut session, &mut fs, server);
+    // A mount that ends here ended cleanly: every pending batch was recorded or is a gap.
+    if let Err(errno) = fs.capture.store.close_mount(epoch) {
+        eprintln!("amber: can't record the mount's end: {}", describe(errno));
+    }
+    code
 }
 
 /// Reads `.amberignore`, if there is one, once per mount. A bad rule blocks the mount, so history
@@ -488,7 +573,21 @@ fn serve_one<V: VfsBackend>(session: &mut V, fs: &mut fs::Fs<V::Backing>, buffer
 /// Serves one control request, between two FUSE requests.
 fn answer_control<B: backend::Backing>(fs: &mut fs::Fs<B>, mut connection: control::Connection) {
     let request = match connection.request() {
-        Some(request) => request,
+        Some(control::Incoming::First(request)) => request,
+        Some(control::Incoming::Second(command)) => {
+            // The kernel says which process connected. Only this user's processes may ask.
+            let peer = match connection.peer() {
+                Some((pid, uid)) if uid == sys::uid() || uid == 0 => {
+                    let start = capture::start_of(pid);
+                    let session = start.and_then(|start| fs.capture.session_of(pid, start));
+                    Some(ops::Peer { pid, start, session })
+                }
+                Some(_) => return connection.answer(&["amber: only the mounting user may ask".to_string()], 1),
+                None => None,
+            };
+            let (lines, code) = ops::on_mount(fs, &command, peer);
+            return connection.answer(&lines, code);
+        }
         None => return connection.answer(&["amber: not a control request".to_string()], 2),
     };
     match request {
@@ -496,6 +595,10 @@ fn answer_control<B: backend::Backing>(fs: &mut fs::Fs<B>, mut connection: contr
             let (files, dirs, past) = fs.open_handles();
             let mut lines = open_lines(&files, dirs, past);
             lines.push(format!("capture: {}", if fs.is_suspended() { "suspended until the next mount" } else { "on" }));
+            lines.push(format!("mount: {}", fs.epoch));
+            if let Some(restoring) = &fs.restoring {
+                lines.push(format!("restoring: {}", restoring.id));
+            }
             connection.answer(&lines, 0);
         }
         Request::Drain => {

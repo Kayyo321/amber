@@ -80,8 +80,9 @@ CREATE TABLE IF NOT EXISTS deletion_queue (
 /// What format 2 adds to format 1. A new state directory gets format 1's schema and then this, so
 /// there is one path to format 2 and every test of a new state directory tests the upgrade.
 ///
-/// `revisions.prior` is a digest, not a reference: it says what a path held before a revision, and
-/// the object may be gone. `checkpoint_files.object` is a reference, and keeps its object.
+/// `revisions.prior` says what a path held before a revision. It has no foreign key, since a
+/// column added to a table can't have one that is enforced, but collection counts it as a reference
+/// like `checkpoint_files.object`: while a revision is kept, so are the bytes that undoing it needs.
 const UPGRADE_2: &str = "
 ALTER TABLE revisions ADD COLUMN prior_state INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE revisions ADD COLUMN prior BLOB;
@@ -191,6 +192,7 @@ CREATE TABLE proposals (
 /// Every reference to an object, for collection and verification. A table that names objects has to
 /// be here, or collection would delete what it names.
 const REFERENCES: &str = "SELECT object FROM revisions WHERE object IS NOT NULL
+    UNION SELECT prior FROM revisions WHERE prior IS NOT NULL
     UNION SELECT object FROM intent_refs
     UNION SELECT object FROM checkpoint_files WHERE object IS NOT NULL";
 

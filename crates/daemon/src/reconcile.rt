@@ -1,0 +1,303 @@
+//! Comparing the backing tree with the index. A file can change without Amber recording it: in the
+//! backing directory past the mount, while nothing was mounted, or through a gap. This walk finds
+//! those files and records what they hold now, marked as changed outside the mount, so history says
+//! what it knows and no more. It can also record every tracked file that the index has never seen,
+//! which a complete checkpoint needs.
+//!
+//! A file whose size and modification time are those of its latest revision is taken as unchanged,
+//! as `git status` does, unless the walk is told to read everything. The walk never writes to the
+//! backing tree.
+
+#![dialect(Rust)]
+
+use std::collections::HashMap;
+
+use amber_blake3 as blake3;
+use amber_core::names;
+use amber_review::activity::State;
+
+use crate::backend::Backing;
+use crate::capture::{stamp_of, Capture};
+use crate::store::{self, Digest, Kind, NewRevision, OperationKind, Published, Revision};
+use crate::sys;
+
+/// How many revisions one transaction commits.
+const BATCH: usize = 128;
+
+/// `DT_DIR`.
+const DT_DIR: u32 = 4;
+
+pub struct Report {
+    /// Tracked files that the walk looked at.
+    pub seen: u64,
+    /// Those that it read and hashed.
+    pub read: u64,
+    /// Files whose bytes differ from the index's, or that the index didn't expect: now recorded.
+    pub changed: Vec<Vec<u8>>,
+    /// Files that the index held and that are gone: now recorded as deleted.
+    pub removed: Vec<Vec<u8>>,
+    /// Files recorded for the first time, as a baseline.
+    pub baselined: u64,
+    /// Tracked files that the index has never recorded, left alone because no baseline was asked.
+    pub unrecorded: u64,
+    /// Files that a writer has open through the mount, which their own capture records.
+    pub open: u64,
+    /// Files that can't be recorded, with why.
+    pub uncovered: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl Report {
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = vec![
+            format!("tracked files: {}", self.seen),
+            format!("read: {}", self.read),
+            format!("changed outside the mount: {}", self.changed.len() + self.removed.len()),
+            format!("recorded as a baseline: {}", self.baselined),
+            format!("never recorded: {}", self.unrecorded),
+            format!("open for writing: {}", self.open),
+            format!("not recordable: {}", self.uncovered.len()),
+        ];
+        for path in self.changed.iter().take(50) {
+            lines.push(format!("  changed: {}", amber_review::text::display(path)));
+        }
+        for path in self.removed.iter().take(50) {
+            lines.push(format!("  removed: {}", amber_review::text::display(path)));
+        }
+        for (path, reason) in self.uncovered.iter().take(50) {
+            lines.push(format!("  not recordable: {} ({})", amber_review::text::display(path), amber_review::text::display(reason)));
+        }
+        lines
+    }
+}
+
+fn child(parent: &[u8], name: &[u8]) -> Vec<u8> {
+    if parent == b"." {
+        return name.to_vec();
+    }
+    let mut path = parent.to_vec();
+    path.push(b'/');
+    path.extend_from_slice(name);
+    path
+}
+
+fn external(kind: Kind, path: &[u8], object: Digest, live: bool, prior: State, marked: bool, stamp: Option<(u64, i64)>) -> NewRevision {
+    NewRevision {
+        kind,
+        path: path.to_vec(),
+        source: None,
+        object: Some(object),
+        comm: None,
+        pid: None,
+        live: Some(live),
+        prior,
+        start: None,
+        session: None,
+        restore: None,
+        external: marked,
+        stamp,
+    }
+}
+
+struct Pending {
+    objects: Vec<Published>,
+    revisions: Vec<NewRevision>,
+    committed: Vec<Revision>,
+}
+
+impl Pending {
+    fn push(&mut self, capture: &mut Capture, object: Option<Published>, revision: NewRevision) -> Result<(), i32> {
+        if let Some(object) = object {
+            self.objects.push(object);
+        }
+        self.revisions.push(revision);
+        if self.revisions.len() >= BATCH { self.flush(capture) } else { Ok(()) }
+    }
+
+    fn flush(&mut self, capture: &mut Capture) -> Result<(), i32> {
+        if self.revisions.is_empty() {
+            return Ok(());
+        }
+        let committed = capture.store.finish(None, OperationKind::Write, &self.objects, &self.revisions)?;
+        self.committed.extend(committed);
+        self.objects.clear();
+        self.revisions.clear();
+        Ok(())
+    }
+}
+
+/// Walks the tracked files below `root_fd` and brings the index up to what they hold. `full` reads
+/// every file, whatever its size and time say. `baseline` also records files that the index has
+/// never seen. `busy` says whether a writer has a path open through the mount. Returns the report
+/// and the revisions that it committed, for the history views.
+pub fn run<B: Backing>(
+    capture: &mut Capture,
+    root_fd: u32,
+    full: bool,
+    baseline: bool,
+    busy: &dyn Fn(&[u8]) -> bool,
+) -> Result<(Report, Vec<Revision>), i32> {
+    capture.check_open()?;
+    let mut known: HashMap<Vec<u8>, (bool, Option<Digest>, Option<(u64, i64)>)> = HashMap::new();
+    for (path, present, digest, stamp) in capture.store.live_entries()? {
+        known.insert(path, (present, digest, stamp));
+    }
+    let mut report =
+        Report { seen: 0, read: 0, changed: Vec::new(), removed: Vec::new(), baselined: 0, unrecorded: 0, open: 0, uncovered: Vec::new() };
+    let mut pending = Pending { objects: Vec::new(), revisions: Vec::new(), committed: Vec::new() };
+    let mut visited: HashMap<Vec<u8>, ()> = HashMap::new();
+
+    let mut stack: Vec<Vec<u8>> = vec![b".".to_vec()];
+    while let Some(dir_path) = stack.pop() {
+        let dir = match B::open_beneath(root_fd, &dir_path, sys::O_RDONLY | sys::O_DIRECTORY, 0) {
+            Ok(fd) => fd,
+            // It went away during the walk, or it isn't ours to read.
+            Err(_) => continue,
+        };
+        let entries = B::read_dir(dir);
+        let entries = match entries {
+            Ok(entries) => entries,
+            Err(_) => {
+                B::close(dir);
+                continue;
+            }
+        };
+        for entry in entries {
+            let path = child(&dir_path, &entry.name);
+            if !names::is_valid_name(&entry.name) || entry.name.len() > names::NAME_MAX {
+                continue;
+            }
+            if dir_path == b"." && entry.name == names::RESERVED {
+                continue;
+            }
+            let stat = match B::stat_at(dir, &entry.name) {
+                Ok(stat) => stat,
+                Err(_) => continue,
+            };
+            let kind = stat.mode & sys::S_IFMT;
+            if kind == sys::S_IFDIR || (kind != sys::S_IFREG && entry.kind == DT_DIR) {
+                if !capture.is_ignored_dir(&path) {
+                    stack.push(path);
+                }
+                continue;
+            }
+            if !capture.is_tracked(&path, false) {
+                continue;
+            }
+            if kind != sys::S_IFREG || stat.nlink != 1 {
+                // Symlinks, special files and hard links aren't supported, so they have no history.
+                if baseline {
+                    report.uncovered.push((path, b"not a single-link regular file".to_vec()));
+                }
+                continue;
+            }
+            report.seen += 1;
+            visited.insert(path.clone(), ());
+            if busy(&path) {
+                report.open += 1;
+                continue;
+            }
+            let entry = known.get(&path).cloned();
+            let stamp = stamp_of(&stat);
+            let latest = match &entry {
+                Some((true, digest, recorded)) => {
+                    if !full && *recorded == Some(stamp) {
+                        continue;
+                    }
+                    *digest
+                }
+                _ => None,
+            };
+            if entry.is_none() && !baseline {
+                report.unrecorded += 1;
+                continue;
+            }
+            if stat.size > store::MAX_CAPTURE {
+                report.uncovered.push((path, b"larger than the capture limit".to_vec()));
+                continue;
+            }
+            let fd = match B::open_beneath(dir, &entry_name(&path), sys::O_RDONLY | sys::O_NONBLOCK, 0) {
+                Ok(fd) => fd,
+                Err(_) => {
+                    report.uncovered.push((path, b"can't be read".to_vec()));
+                    continue;
+                }
+            };
+            let bytes = B::read_all(fd, store::MAX_CAPTURE);
+            // The time after the read: a file that changed meanwhile is read again next time.
+            let after = B::fstat(fd).map(|stat| stamp_of(&stat));
+            B::close(fd);
+            let bytes = match bytes {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    report.uncovered.push((path, b"can't be read".to_vec()));
+                    continue;
+                }
+            };
+            report.read += 1;
+            let stamp = match after {
+                Ok(after) if after == stamp => Some(stamp),
+                _ => None,
+            };
+            let digest = blake3::hash(&bytes);
+            if latest == Some(digest) {
+                if let Some(stamp) = stamp {
+                    capture.store.set_stamp(&path, stamp)?;
+                }
+                continue;
+            }
+            let published = capture.store.publish(&bytes)?;
+            match entry {
+                // The index holds other bytes for it.
+                Some((true, Some(old), _)) => {
+                    pending.push(capture, Some(published), external(Kind::Capture, &path, digest, true, State::Present(old), true, stamp))?;
+                    report.changed.push(path);
+                }
+                // The index says it was deleted, or holds it without bytes.
+                Some(_) => {
+                    pending.push(capture, Some(published), external(Kind::Capture, &path, digest, true, State::Absent, true, stamp))?;
+                    report.changed.push(path);
+                }
+                // The index has never seen it. What it held before isn't known.
+                None => {
+                    pending.push(capture, Some(published), external(Kind::Capture, &path, digest, true, State::Unknown, false, stamp))?;
+                    report.baselined += 1;
+                }
+            }
+        }
+        B::close(dir);
+    }
+
+    // What the index holds and the walk didn't meet: gone, unless it is merely out of the walk's
+    // sight now, as a file under a newly ignored directory is.
+    let mut missing: Vec<(Vec<u8>, Digest)> = Vec::new();
+    for (path, (present, digest, _)) in known.iter() {
+        if let (true, Some(digest)) = (*present, digest) {
+            if visited.get(path).is_none() && !busy(path) {
+                missing.push((path.clone(), *digest));
+            }
+        }
+    }
+    missing.sort();
+    for (path, digest) in missing {
+        match B::open_beneath(root_fd, &path, sys::O_PATH | sys::O_NOFOLLOW, 0) {
+            Ok(fd) => B::close(fd),
+            Err(sys::ENOENT) | Err(sys::ENOTDIR) => {
+                pending.push(capture, None, external(Kind::Delete, &path, digest, false, State::Present(digest), true, None))?;
+                report.removed.push(path);
+            }
+            Err(_) => {}
+        }
+    }
+    pending.flush(capture)?;
+    report.changed.sort();
+    report.uncovered.sort();
+    Ok((report, pending.committed))
+}
+
+/// The last component of a path.
+fn entry_name(path: &[u8]) -> Vec<u8> {
+    match path.iter().rposition(|byte| *byte == b'/') {
+        Some(at) => path[at + 1..].to_vec(),
+        None => path.to_vec(),
+    }
+}
