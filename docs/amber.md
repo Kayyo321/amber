@@ -133,14 +133,14 @@ Allocate FUSE IDs from disjoint ranges. Project backing identities into the low 
 
 ## 6. Virtual read-only history layouts
 
-All four views are derived from committed revisions. A directory open freezes its listing (with bounded storage or a stable cursor) for deterministic readdir cookies; a later open sees retention changes. The timestamp component is always UTC with nanoseconds followed by `.<revision-id>`. Never assign suffixes conditionally as history grows. These are per-file revision views, not reconstructable tree snapshots.
+All four views are derived from committed revisions. A directory open freezes its listing (with bounded storage or a stable cursor) for deterministic readdir cookies; a later open sees retention changes. The timestamp component is always UTC with nanoseconds followed by `.<revision-id>`, as `2026-12-20T14-30-05.123456789Z.42`. Never assign suffixes conditionally as history grows. These are per-file revision views, not reconstructable tree snapshots.
 
 | View | Example / rule |
 |---|---|
 | `by-time/` | `by-time/2026/12/20/<time.id>/src/main.rt`. The event directory contains the recorded path for one content revision, not the whole tree. Deletions go under `deleted/`. |
 | `by-file/` | `by-file/children/src/children/main.rt/revisions/<time.id>`. Within each logical path node, literal `children` holds original path components and `revisions` holds history. This keeps former files, later directories, and timestamp-like names distinct without expanding raw names. |
 | `deleted/` | Same path structure as `by-file/`, with retained deletion entries exposing pre-unlink bytes, including when the name has since been recreated. An event with unavailable bytes is diagnostic metadata, not an empty historical file. |
-| `by-proc/` | `by-proc/<encoded-comm>/2026/12/20/<time.id>/src/main.rt`. Encode raw process-name bytes without collisions using a tagged representation, reserving a disjoint key for unknown attribution. Exclude deletion entries here. |
+| `by-proc/` | `by-proc/<encoded-comm>/2026/12/20/<time.id>/src/main.rt`. Encode raw process-name bytes without collisions using a tagged representation, reserving a disjoint key for unknown attribution: `n-<name>` when the name is only ASCII letters, digits, `.`, `_` and `-`, otherwise `x-<hex>`, and `unknown`. Exclude deletion entries here. |
 
 History follows the recorded pathname. A rename records a source departure and destination arrival with a common operation identity; do not rewrite preexisting history or promise identity-following across renames. Do not replay historical setuid or executable permissions through the virtual tree; mount without device, setuid or execution privileges.
 

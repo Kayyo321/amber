@@ -100,6 +100,33 @@ assert open('$backing/src/main.rt', 'rb').read() == b'hello '
 "
 printf 'hello\n' > "$mnt/src/main.rt"
 
+# History.
+revisions() { find "$mnt/.amber/$1" -type f 2>/dev/null | sort; }
+latest() { revisions "$1" | tail -1; }
+printf 'one\n' > "$mnt/src/story.txt"
+printf 'two\n' > "$mnt/src/story.txt"
+check "records each save" test "$(revisions by-file/children/src/children/story.txt/revisions | wc -l)" -ge 2
+check "keeps the earlier bytes" grep -qx one $(revisions by-file/children/src/children/story.txt/revisions)
+check "shows the latest bytes last" test "$(cat "$(latest by-file/children/src/children/story.txt/revisions)")" = two
+check "lists saves by time" bash -c "find '$mnt/.amber/by-time' -path '*/src/story.txt' | grep -q ."
+check "attributes saves to the process" bash -c "ls '$mnt/.amber/by-proc' | grep -q '^n-'"
+check "refuses writing history" fails_with "Read-only file system" bash -c "echo x > '$(latest by-file/children/src/children/story.txt/revisions)'"
+rm "$mnt/src/story.txt"
+check "keeps what an unlink removed" test "$(cat "$(latest deleted/children/src/children/story.txt/revisions)")" = two
+check "remembers notes.txt's deletion" bash -c "find '$mnt/.amber/deleted' -path '*notes.txt/revisions/*' -type f | grep -q ."
+printf 'draft\n' > "$mnt/src/save.rt"
+printf 'saved\n' > "$mnt/src/save.rt.tmp"
+mv "$mnt/src/save.rt.tmp" "$mnt/src/save.rt"
+check "records an atomic save at its destination" test "$(cat "$(latest by-file/children/src/children/save.rt/revisions)")" = saved
+check "keeps the replaced bytes" grep -rqx draft "$mnt/.amber/deleted/children/src/children/save.rt"
+check "records nothing under a temp name" test -z "$(revisions by-file/children/src/children/save.rt.tmp)"
+printf 'obj\n' > "$mnt/src/main.o"
+check "records nothing for ignored files" test -z "$(revisions by-file/children/src/children/main.o)"
+mv "$mnt/src/save.rt" "$mnt/src/kept.rt"
+check "records a rename's arrival" test "$(cat "$(latest by-file/children/src/children/kept.rt/revisions)")" = saved
+check "records a rename's departure" bash -c "find '$mnt/.amber/deleted/children/src/children/save.rt' -type f | xargs grep -lx saved | grep -q ."
+check "counts revisions in status" bash -c "'$amber' status --state '$state' | grep -Eq '^revisions: [1-9]'"
+
 check "refuses a second daemon on the same state" fails_with "another Amber daemon" \
     "$amber" mount --backing "$backing" --mountpoint "$work/mnt2" --state "$state" --foreground
 
@@ -107,7 +134,39 @@ check "reports status" bash -c "'$amber' status --state '$state' | grep -q 'moun
 check "unmounts" "$amber" unmount --mountpoint "$mnt"
 wait "$daemon" || true
 check "leaves the backing tree intact" test "$(cat "$backing/src/main.rt")" = hello -a -f "$backing/.amberignore"
-check "keeps state out of the backing tree" test ! -e "$backing/lock"
+check "keeps state out of the backing tree" test ! -e "$backing/lock" -a ! -e "$backing/amber.db"
+check "collects offline and finds every object intact" "$amber" gc --state "$state"
+check "keeps recent history through collection" bash -c "'$amber' status --state '$state' | grep -Eq '^revisions: [1-9]'"
+
+"$amber" mount --backing "$backing" --mountpoint "$mnt" --state "$state" --foreground &
+daemon=$!
+for _ in $(seq 50); do
+    mountpoint -q "$mnt" && break
+    sleep 0.1
+done
+check "keeps history across mounts" test "$(cat "$(latest by-file/children/src/children/kept.rt/revisions)")" = saved
+"$amber" unmount --mountpoint "$mnt"
+wait "$daemon" || true
+
+# A crash between an intent and its revisions leaves an unsettled operation. The next mount records a
+# visible gap instead of guessing what happened.
+python3 -c "
+import sqlite3
+db = sqlite3.connect('$state/amber.db')
+db.execute(\"INSERT INTO operations (kind, paths, stage, time_ns) VALUES (2, x'737263', 0, 0)\")
+db.commit()
+"
+check "reports pending recovery" bash -c "'$amber' status --state '$state' | grep -q 'pending recovery: 1'"
+"$amber" mount --backing "$backing" --mountpoint "$mnt" --state "$state" --foreground 2>"$work/recovery.log" &
+daemon=$!
+for _ in $(seq 50); do
+    mountpoint -q "$mnt" && break
+    sleep 0.1
+done
+check "turns an interrupted change into a gap" grep -q "recorded as history gaps" "$work/recovery.log"
+"$amber" unmount --mountpoint "$mnt"
+wait "$daemon" || true
+check "shows the gap in status" bash -c "'$amber' status --state '$state' | grep -q 'known history gaps: 1'"
 
 mkdir "$backing/.amber"
 check "refuses a real root .amber" fails_with "reserves" "$amber" mount --backing "$backing" --mountpoint "$mnt" --state "$state" --foreground

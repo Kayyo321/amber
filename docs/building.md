@@ -34,16 +34,18 @@ sudo bazel-bin/crates/daemon/amber unmount --mountpoint /mnt/src
 ```
 
 This version calls mount(2) itself through `crates/mountshim`, so it needs `CAP_SYS_ADMIN`. It always runs in
-the foreground.
+the foreground, and `amber gc` runs only while the state directory isn't mounted. Building needs the libzstd and
+libsqlite3 development libraries.
 
 ## Layout
 
 | Path | Contents |
 |---|---|
-| `crates/core` | Pure planners: names, the reserved namespace, node IDs, ignore rules, rename coalescing, layout checks |
+| `crates/core` | Pure planners: names, the reserved namespace, node IDs, ignore rules, rename coalescing, layout checks, history views, timestamps, procfs parsing, retention and GC |
 | `crates/wire` | The FUSE wire format: bounded request decoding and reply encoding |
 | `crates/blake3` | BLAKE3 in pure Rattle, checked against the published test vectors' input pattern |
-| `crates/daemon` | The `amber` command: CLI, `/dev/fuse` loop, passthrough handlers, the virtual `.amber` tree |
+| `crates/daemon` | The `amber` command: CLI, `/dev/fuse` loop, passthrough handlers with capture, the virtual `.amber` tree, the CAS and SQLite store, status and offline gc |
 | `crates/daemon/src/sys.rt` | The only module that makes system calls, through `std::os::linux` |
 | `crates/mountshim` | The audited C shim for mount(2) and umount2(2) |
+| `crates/native` | libzstd, and the audited C shim over libsqlite3 |
 | `tests/` | The kernel mount test |

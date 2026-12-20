@@ -1,9 +1,14 @@
 load("@rattle//bazel:rules.bzl", "rattle_binary")
 
-# The `amber` command and its FUSE daemon.
+# The `amber` command and its FUSE daemon. Its foreign code is the mount shim, libzstd and the SQLite
+# shim, each with its contract written beside its declaration.
 rattle_binary(
     name = "amber",
-    cc_deps = ["//crates/mountshim"],
+    cc_deps = [
+        "//crates/mountshim",
+        "//crates/native:sqlite",
+        "//crates/native:zstd",
+    ],
     visibility = ["//visibility:public"],
     deps = [
         "//crates/blake3:amber_blake3",

@@ -1,28 +1,39 @@
-//! The request handlers: passthrough to the backing tree, and the read-only `.amber` tree.
+//! The request handlers: passthrough to the backing tree with history capture, and the read-only
+//! `.amber` tree.
 //!
-//! Requests are handled one at a time, so mutations are serialized. Each backing node remembers its
-//! path from the backing root and the device and inode that it had at lookup. Every operation opens
-//! what it needs again with `sys::open_beneath` from the root's descriptor, so nothing escapes the
-//! backing tree through a symlink, a magic link or another mount.
+//! Requests are handled one at a time, so mutations and capture are serialized. Each backing node
+//! remembers its path from the backing root and the device and inode that it had at lookup. Every
+//! operation opens what it needs again with `sys::open_beneath` from the root's descriptor, so nothing
+//! escapes the backing tree through a symlink, a magic link or another mount.
+//!
+//! Capture follows section 3 of the spec. A writable handle on a tracked file is a batch: its first
+//! write or truncate first records the file's preimage, and its bytes are recorded at `fsync`, at the
+//! first `flush`, and at `release` as a last resort. Unlink, rename and truncate by path record an
+//! intent with their preimages before they touch the backing tree, and their revisions after.
 
 use std::collections::HashMap;
 
+use amber_core::coalesce::{self, RenamePlan};
 use amber_core::route::{self, Space};
+use amber_core::views::Lookup;
 use amber_core::{names, nodes};
 use amber_wire::decode::{self, InHeader};
 use amber_wire::encode::{self, Attr};
 use amber_wire::opcode::{self, Opcode};
 use amber_wire::{BUFFER_LEN, MAX_WRITE};
 
+use crate::capture::{self, Attribution, Capture};
+use crate::history::History;
+use crate::store::{Digest, Kind, NewRevision, OperationKind, Published};
 use crate::sys::{self, Stat};
-use crate::virt;
 
 /// How long the kernel may cache names and attributes, in seconds. Amber assumes that nothing else
 /// changes the backing tree while it is mounted.
 const VALID: u64 = 1;
 
-/// `DT_DIR` and `DT_REG`, and `DT_UNKNOWN` for the rest.
+/// `DT_DIR` and `DT_REG`.
 const DT_DIR: u32 = 4;
+const DT_REG: u32 = 8;
 
 /// A descriptor that is closed when it goes out of scope.
 struct Fd(u32);
@@ -46,10 +57,27 @@ struct Entry {
     kind: u32,
 }
 
+/// A writable handle's batch, for a tracked file.
+struct Batch {
+    /// The file's path when it was opened. A writer's file can't be renamed or unlinked.
+    path: Vec<u8>,
+    tracked: bool,
+    /// Whether the preimage is recorded, or there was none.
+    preimage_done: bool,
+    /// Whether bytes changed since the last capture.
+    dirty: bool,
+    /// Whether the handle has written. A `flush` before any write, such as the one that `dup2` makes
+    /// right after a shell's open, isn't an eligible capture point.
+    wrote: bool,
+    who: Attribution,
+}
+
 enum Handle {
     /// `pid` is the process that opened it, as the kernel reported it.
-    File { fd: u32, node: u64, writable: bool, pid: u32 },
+    File { fd: u32, node: u64, writable: bool, pid: u32, batch: Option<Batch> },
     Dir { entries: Vec<Entry> },
+    /// A historical file's bytes, read and checked at open. Its object is pinned while it is open.
+    Past { bytes: Vec<u8>, digest: Digest },
 }
 
 pub struct Fs {
@@ -65,6 +93,8 @@ pub struct Fs {
     gid: u32,
     started: u64,
     initialized: bool,
+    capture: Capture,
+    history: History,
 }
 
 type Reply = Result<Vec<u8>, i32>;
@@ -133,7 +163,7 @@ fn unique_of(frame: &[u8]) -> Option<u64> {
 }
 
 impl Fs {
-    pub fn new(root_fd: u32, root: &Stat, uid: u32, gid: u32, started: u64) -> Fs {
+    pub fn new(root_fd: u32, root: &Stat, uid: u32, gid: u32, started: u64, capture: Capture, history: History) -> Fs {
         let mut nodes = HashMap::new();
         nodes.insert(nodes::ROOT, Node { path: b".".to_vec(), dev: root.dev, ino: root.ino, lookups: 1 });
         let mut by_path = HashMap::new();
@@ -150,6 +180,8 @@ impl Fs {
             gid,
             started,
             initialized: false,
+            capture,
+            history,
         }
     }
 
@@ -335,6 +367,29 @@ impl Fs {
         encode::finish(out)
     }
 
+    /// The attributes of a node of `.amber`: a read-only directory, or a read-only file with a
+    /// revision's bytes. Historical permissions are never replayed, and nothing here is executable.
+    fn past_attr(&self, id: u64, found: Lookup) -> Option<Attr> {
+        match found {
+            Lookup::Missing => None,
+            Lookup::Dir => Some(self.virtual_attr(id)),
+            Lookup::File(revision) => {
+                let mut attr = self.virtual_attr(id);
+                let seconds = self.history.time(revision).div_euclid(1_000_000_000);
+                let nanos = self.history.time(revision).rem_euclid(1_000_000_000) as u32;
+                attr.mode = sys::S_IFREG | 0o444;
+                attr.nlink = 1;
+                attr.size = self.history.size(revision);
+                attr.blocks = (attr.size + 511) / 512;
+                attr.mtime = seconds as u64;
+                attr.ctime = seconds as u64;
+                attr.mtimensec = nanos;
+                attr.ctimensec = nanos;
+                Some(attr)
+            }
+        }
+    }
+
     fn virtual_attr(&self, id: u64) -> Attr {
         Attr {
             ino: id,
@@ -361,8 +416,9 @@ impl Fs {
         let name = decode::only_name(body).map_err(bad)?;
         let parent = h.nodeid;
         if let Space::Virtual = route::space_of_child(parent, name) {
-            let id = virt::lookup(parent, name).ok_or(sys::ENOENT)?;
-            return Ok(self.entry_reply(h.unique, id, &self.virtual_attr(id)));
+            let (id, found) = self.history.lookup(parent, name).ok_or(sys::ENOENT)?;
+            let attr = self.past_attr(id, found).ok_or(sys::ENOENT)?;
+            return Ok(self.entry_reply(h.unique, id, &attr));
         }
         check_name(name)?;
         let (dir, parent_path) = self.open_dir(parent)?;
@@ -374,10 +430,8 @@ impl Fs {
     fn getattr(&mut self, h: &InHeader, body: &[u8]) -> Reply {
         let id = h.nodeid;
         let attr = if nodes::is_virtual(id) {
-            if !virt::exists(id) {
-                return Err(sys::ENOENT);
-            }
-            self.virtual_attr(id)
+            let found = self.history.resolve(id);
+            self.past_attr(id, found).ok_or(sys::ENOENT)?
         } else {
             let stat = match decode::parse_getattr(body).map_err(bad)? {
                 Some(fh) => match self.handles.get(&fh) {
@@ -413,24 +467,29 @@ impl Fs {
             // it, since the kernel doesn't always name the handle.
             let own = if set.valid & decode::FATTR_FH != 0 {
                 match self.handles.get(&set.fh) {
-                    Some(Handle::File { fd, node, writable: true, .. }) if *node == id => Some(*fd),
+                    Some(Handle::File { node, writable: true, .. }) if *node == id => Some(set.fh),
                     _ => None,
                 }
             } else {
-                self.handles.values().find_map(|handle| match handle {
-                    Handle::File { fd, node, writable: true, pid } if *node == id && *pid == h.pid => Some(*fd),
+                self.handles.iter().find_map(|(fh, handle)| match handle {
+                    Handle::File { node, writable: true, pid, .. } if *node == id && *pid == h.pid => Some(*fh),
                     _ => None,
                 })
             };
             match own {
-                Some(fd) => sys::ftruncate(fd, set.size)?,
+                Some(fh) => {
+                    // Part of the writer's batch, like a write.
+                    self.before_change(fh)?;
+                    let (fd, _) = self.file_fd(fh)?;
+                    sys::ftruncate(fd, set.size)?;
+                    self.mark_dirty(fh, h.pid);
+                }
                 None => {
                     // A truncate by path can't cut under another process's writable handle.
                     if self.has_writer(id) {
                         return Err(sys::EBUSY);
                     }
-                    let fd = self.open_path(&path, sys::O_WRONLY, 0)?;
-                    sys::ftruncate(fd.0, set.size)?;
+                    self.truncate_by_path(&path, set.size, h.pid)?;
                 }
             }
         }
@@ -479,6 +538,125 @@ impl Fs {
         Ok(encode::finish(out))
     }
 
+    /// A truncate by path of a file with no writer: an intent with the preimage, the truncate, and
+    /// then the postimage.
+    fn truncate_by_path(&mut self, path: &[u8], size: u64, pid: u32) -> Result<(), i32> {
+        if !self.capture.is_tracked(path, false) {
+            let fd = self.open_path(path, sys::O_WRONLY, 0)?;
+            return sys::ftruncate(fd.0, size);
+        }
+        self.capture.check_open()?;
+        let who = capture::observe(pid);
+        let (preimage, _) = self.capture.publish_path(self.root_fd, path)?;
+        let operation = self.capture.store.begin_operation(OperationKind::Truncate, &[path], &[preimage]).map_err(|_| sys::EIO)?;
+        let fd = match self.open_path(path, sys::O_RDWR, 0) {
+            Ok(fd) => fd,
+            Err(errno) => {
+                let _ = self.capture.store.finish(Some(operation), OperationKind::Truncate, &[], &[]);
+                return Err(errno);
+            }
+        };
+        if let Err(errno) = sys::ftruncate(fd.0, size) {
+            let _ = self.capture.store.finish(Some(operation), OperationKind::Truncate, &[], &[]);
+            return Err(errno);
+        }
+        let after = Capture::snapshot(fd.0).and_then(|bytes| self.capture.store.publish(&bytes));
+        let result = match after {
+            Ok(postimage) => {
+                let mut revisions = Vec::new();
+                if self.capture.store.latest(path) != Some(preimage.digest) {
+                    revisions.push(revision(Kind::Preimage, path, Some(preimage.digest), &who, Some(true)));
+                }
+                revisions.push(revision(Kind::Truncate, path, Some(postimage.digest), &who, Some(true)));
+                self.commit(Some(operation), OperationKind::Truncate, &[preimage, postimage], &revisions)
+            }
+            Err(errno) => Err(errno),
+        };
+        if result.is_err() {
+            self.capture.fail_after_mutation(Some(operation), OperationKind::Truncate, &[path], "a truncate's history couldn't be recorded");
+            return Err(sys::EIO);
+        }
+        Ok(())
+    }
+
+    /// Commits revisions, and shows them in the views.
+    fn commit(&mut self, operation: Option<i64>, kind: OperationKind, objects: &[Published], revisions: &[NewRevision]) -> Result<(), i32> {
+        let committed = self.capture.store.finish(operation, kind, objects, revisions)?;
+        let store = &self.capture.store;
+        self.history.add(&committed, |digest| store.logical_size(digest));
+        Ok(())
+    }
+
+    /// Before a batch's first change: checks that tracked mutations aren't suspended, and records the
+    /// file's preimage from the handle.
+    fn before_change(&mut self, fh: u64) -> Result<(), i32> {
+        let (fd, path, who) = match self.handles.get(&fh) {
+            Some(Handle::File { fd, batch: Some(batch), .. }) if batch.tracked && !batch.preimage_done => {
+                (*fd, batch.path.clone(), batch.who.clone())
+            }
+            _ => return Ok(()),
+        };
+        self.capture.check_open()?;
+        let bytes = match Capture::snapshot(fd) {
+            Ok(bytes) => bytes,
+            Err(crate::store::EFBIG) => {
+                // Too large to record: the change goes through, and history says why it lacks it.
+                self.capture.gap(&[&path], "a file was larger than the capture limit");
+                self.untrack(fh);
+                return Ok(());
+            }
+            Err(errno) => return Err(errno),
+        };
+        let committed = self.capture.record_content(&path, &bytes, Kind::Preimage, &who).map_err(|_| sys::EIO)?;
+        let store = &self.capture.store;
+        self.history.add(&committed, |digest| store.logical_size(digest));
+        if let Some(Handle::File { batch: Some(batch), .. }) = self.handles.get_mut(&fh) {
+            batch.preimage_done = true;
+        }
+        Ok(())
+    }
+
+    fn untrack(&mut self, fh: u64) {
+        if let Some(Handle::File { batch: Some(batch), .. }) = self.handles.get_mut(&fh) {
+            batch.tracked = false;
+        }
+    }
+
+    /// After a change through the handle. A change from another process makes the batch's author
+    /// unknown.
+    fn mark_dirty(&mut self, fh: u64, pid: u32) {
+        if let Some(Handle::File { batch: Some(batch), .. }) = self.handles.get_mut(&fh) {
+            batch.dirty = true;
+            if batch.who.pid.is_some() && batch.who.pid != Some(pid) {
+                batch.who = Attribution::unknown();
+            }
+        }
+    }
+
+    /// Records a dirty batch's bytes. Returns an error if they couldn't be recorded.
+    fn capture_batch(&mut self, fh: u64) -> Result<(), i32> {
+        let (fd, path, who) = match self.handles.get(&fh) {
+            Some(Handle::File { fd, batch: Some(batch), .. }) if batch.tracked && batch.dirty => (*fd, batch.path.clone(), batch.who.clone()),
+            _ => return Ok(()),
+        };
+        let bytes = match Capture::snapshot(fd) {
+            Ok(bytes) => bytes,
+            Err(crate::store::EFBIG) => {
+                self.capture.gap(&[&path], "a file was larger than the capture limit");
+                self.untrack(fh);
+                return Ok(());
+            }
+            Err(errno) => return Err(errno),
+        };
+        let committed = self.capture.record_content(&path, &bytes, Kind::Capture, &who)?;
+        let store = &self.capture.store;
+        self.history.add(&committed, |digest| store.logical_size(digest));
+        if let Some(Handle::File { batch: Some(batch), .. }) = self.handles.get_mut(&fh) {
+            batch.dirty = false;
+        }
+        Ok(())
+    }
+
     fn mkdir(&mut self, h: &InHeader, body: &[u8]) -> Reply {
         let (mode, _umask, name) = decode::parse_mkdir(body).map_err(bad)?;
         if !route::allows(route::check_child_mutation(h.nodeid, name)) {
@@ -498,14 +676,44 @@ impl Fs {
             return Err(sys::EROFS);
         }
         check_name(name)?;
-        let parent_path = self.path_of(h.nodeid)?;
+        let (dir, parent_path) = self.open_dir(h.nodeid)?;
         let path = child_path(&parent_path, name);
+        let writable = create.flags & sys::O_ACCMODE != sys::O_RDONLY;
         if let Some(&existing) = self.by_path.get(&path) {
-            if self.has_writer(existing) && create.flags & sys::O_ACCMODE != sys::O_RDONLY {
+            if self.has_writer(existing) && writable {
                 return Err(sys::EBUSY);
             }
         }
-        let flags = sys::O_CREAT | (create.flags & (sys::O_ACCMODE | sys::O_EXCL | sys::O_TRUNC | sys::O_APPEND | sys::O_DSYNC | sys::O_SYNC | sys::O_NOATIME));
+        let tracked = self.capture.is_tracked(&path, false);
+        let existed = match sys::stat_at(dir.0, name) {
+            Ok(stat) => {
+                if !is_regular(&stat) || stat.nlink > 1 {
+                    return Err(sys::EOPNOTSUPP);
+                }
+                true
+            }
+            Err(sys::ENOENT) => false,
+            Err(errno) => return Err(errno),
+        };
+        let truncating = existed && writable && create.flags & sys::O_TRUNC != 0;
+        if tracked {
+            self.capture.check_open()?;
+        }
+        let who = if tracked { capture::observe(h.pid) } else { Attribution::unknown() };
+        if tracked && truncating {
+            // The existing bytes are the preimage of this truncate.
+            let (preimage, bytes) = self.capture.publish_path(self.root_fd, &path)?;
+            let _ = preimage;
+            let committed = self.capture.record_content(&path, &bytes, Kind::Preimage, &who).map_err(|_| sys::EIO)?;
+            let store = &self.capture.store;
+            self.history.add(&committed, |digest| store.logical_size(digest));
+        }
+        // A tracked writer reads its own bytes for capture.
+        let mut access = create.flags & sys::O_ACCMODE;
+        if tracked && access == sys::O_WRONLY {
+            access = sys::O_RDWR;
+        }
+        let flags = sys::O_CREAT | access | (create.flags & (sys::O_EXCL | sys::O_TRUNC | sys::O_APPEND | sys::O_DSYNC | sys::O_SYNC | sys::O_NOATIME));
         let fd = sys::open_beneath(self.root_fd, &path, flags, create.mode & 0o7777)?;
         let stat = match sys::fstat(fd) {
             Ok(it) => it,
@@ -518,22 +726,26 @@ impl Fs {
             sys::close(fd);
             return Err(sys::EOPNOTSUPP);
         }
-        let id = self.remember(path, &stat)?;
-        let writable = flags & sys::O_ACCMODE != sys::O_RDONLY;
-        let fh = self.add_file_handle(fd, id, writable, h.pid);
+        let id = self.remember(path.clone(), &stat)?;
+        let batch = if writable {
+            Some(Batch { path, tracked, preimage_done: !existed || truncating, dirty: !existed || truncating, wrote: false, who })
+        } else {
+            None
+        };
+        let fh = self.add_file_handle(fd, id, writable, h.pid, batch);
         let mut out = encode::begin(h.unique);
         encode::push_entry(&mut out, id, 0, VALID, &attr_of(id, &stat));
         encode::push_open(&mut out, fh, 0);
         Ok(encode::finish(out))
     }
 
-    fn add_file_handle(&mut self, fd: u32, node: u64, writable: bool, pid: u32) -> u64 {
+    fn add_file_handle(&mut self, fd: u32, node: u64, writable: bool, pid: u32, batch: Option<Batch>) -> u64 {
         let fh = self.next_fh;
         self.next_fh += 1;
         if writable {
             *self.writers.entry(node).or_insert(0) += 1;
         }
-        self.handles.insert(fh, Handle::File { fd, node, writable, pid });
+        self.handles.insert(fh, Handle::File { fd, node, writable, pid, batch });
         fh
     }
 
@@ -550,8 +762,32 @@ impl Fs {
                 return Err(sys::EBUSY);
             }
         }
-        sys::unlink_at(dir.0, name, directory)?;
+        let tracked_file = !directory
+            && match sys::stat_at(dir.0, name) {
+                Ok(stat) => is_regular(&stat) && self.capture.is_tracked(&path, false),
+                Err(errno) => return Err(errno),
+            };
+        if !tracked_file {
+            sys::unlink_at(dir.0, name, directory)?;
+            self.by_path.remove(&path);
+            return Ok(encode::finish(encode::begin(h.unique)));
+        }
+
+        // A tracked unlink: the intent and its preimage are durable before the backing tree changes.
+        self.capture.check_open()?;
+        let who = capture::observe(h.pid);
+        let (preimage, _) = self.capture.publish_path(self.root_fd, &path)?;
+        let operation = self.capture.store.begin_operation(OperationKind::Unlink, &[&path], &[preimage]).map_err(|_| sys::EIO)?;
+        if let Err(errno) = sys::unlink_at(dir.0, name, false) {
+            let _ = self.capture.store.finish(Some(operation), OperationKind::Unlink, &[], &[]);
+            return Err(errno);
+        }
         self.by_path.remove(&path);
+        let _ = sys::fsync(dir.0, false);
+        let deletion = revision(Kind::Delete, &path, Some(preimage.digest), &who, Some(false));
+        if self.commit(Some(operation), OperationKind::Unlink, &[preimage], &[deletion]).is_err() {
+            self.capture.fail_after_mutation(Some(operation), OperationKind::Unlink, &[&path], "an unlink's history couldn't be recorded");
+        }
         Ok(encode::finish(encode::begin(h.unique)))
     }
 
@@ -579,6 +815,13 @@ impl Fs {
         if !is_regular(&source) || source.nlink > 1 {
             return Err(sys::EOPNOTSUPP);
         }
+        let destination = match sys::stat_at(to_dir.0, rename.new_name) {
+            Ok(stat) if is_regular(&stat) && stat.nlink == 1 => true,
+            Ok(stat) if is_dir(&stat) => return Err(sys::EISDIR),
+            Ok(_) => return Err(sys::EOPNOTSUPP),
+            Err(sys::ENOENT) => false,
+            Err(errno) => return Err(errno),
+        };
         let from_path = child_path(&from_parent, rename.old_name);
         let to_path = child_path(&to_parent, rename.new_name);
         for path in [&from_path, &to_path] {
@@ -588,7 +831,24 @@ impl Fs {
                 }
             }
         }
-        sys::rename_at(from_dir.0, rename.old_name, to_dir.0, rename.new_name, rename.flags & RENAME_NOREPLACE != 0)?;
+
+        let plan = coalesce::plan_rename(self.capture.is_tracked(&from_path, false), self.capture.is_tracked(&to_path, false));
+        let operation = match plan {
+            RenamePlan::Untracked => None,
+            _ => {
+                self.capture.check_open()?;
+                Some(self.prepare_rename(plan, &from_path, &to_path, destination, h.pid)?)
+            }
+        };
+
+        if let Err(errno) = sys::rename_at(from_dir.0, rename.old_name, to_dir.0, rename.new_name, rename.flags & RENAME_NOREPLACE != 0) {
+            if let Some((operation, _, _)) = operation {
+                let _ = self.capture.store.finish(Some(operation), OperationKind::Rename, &[], &[]);
+            }
+            return Err(errno);
+        }
+        let _ = sys::fsync(from_dir.0, false);
+        let _ = sys::fsync(to_dir.0, false);
 
         // The destination's old node, if any, no longer has a path. The source's node moves.
         self.by_path.remove(&to_path);
@@ -596,9 +856,47 @@ impl Fs {
             if let Some(node) = self.nodes.get_mut(&id) {
                 node.path = to_path.clone();
             }
-            self.by_path.insert(to_path, id);
+            self.by_path.insert(to_path.clone(), id);
+        }
+
+        if let Some((operation, objects, revisions)) = operation {
+            if self.commit(Some(operation), OperationKind::Rename, &objects, &revisions).is_err() {
+                self.capture.fail_after_mutation(Some(operation), OperationKind::Rename, &[&from_path, &to_path], "a rename's history couldn't be recorded");
+            }
         }
         Ok(encode::finish(encode::begin(h.unique)))
+    }
+
+    /// Publishes a tracked rename's bytes, records its intent, and plans its revisions, per section 7
+    /// of the spec.
+    fn prepare_rename(&mut self, plan: RenamePlan, from: &[u8], to: &[u8], destination: bool, pid: u32) -> Result<(i64, Vec<Published>, Vec<NewRevision>), i32> {
+        let who = capture::observe(pid);
+        let (moved, _) = self.capture.publish_path(self.root_fd, from)?;
+        let mut objects = vec![moved];
+        let mut revisions = Vec::new();
+        let replaced = if destination && coalesce::records_destination(plan) {
+            let (preimage, _) = self.capture.publish_path(self.root_fd, to)?;
+            objects.push(preimage);
+            Some(preimage)
+        } else {
+            None
+        };
+        if let Some(preimage) = replaced {
+            revisions.push(revision(Kind::Replaced, to, Some(preimage.digest), &who, None));
+        }
+        match plan {
+            RenamePlan::Move => {
+                revisions.push(revision(Kind::Depart, from, Some(moved.digest), &who, Some(false)));
+                let mut arrival = revision(Kind::Arrive, to, Some(moved.digest), &who, Some(true));
+                arrival.source = Some(from.to_vec());
+                revisions.push(arrival);
+            }
+            RenamePlan::AtomicSave => revisions.push(revision(Kind::Capture, to, Some(moved.digest), &who, Some(true))),
+            RenamePlan::Departure => revisions.push(revision(Kind::Depart, from, Some(moved.digest), &who, Some(false))),
+            RenamePlan::Untracked => {}
+        }
+        let operation = self.capture.store.begin_operation(OperationKind::Rename, &[from, to], &objects).map_err(|_| sys::EIO)?;
+        Ok((operation, objects, revisions))
     }
 
     fn open(&mut self, h: &InHeader, body: &[u8]) -> Reply {
@@ -606,15 +904,22 @@ impl Fs {
         let flags = decode::parse_open(body).map_err(bad)?;
         let writable = flags & sys::O_ACCMODE != sys::O_RDONLY;
         if nodes::is_virtual(id) {
-            return Err(if writable { sys::EROFS } else { sys::EISDIR });
+            return self.open_past(h, writable);
         }
         if writable && self.has_writer(id) {
             return Err(sys::EBUSY);
         }
         let path = self.path_of(id)?;
+        let tracked = writable && self.capture.is_tracked(&path, false);
         let truncating = writable && flags & sys::O_TRUNC != 0;
+        // A tracked writer reads its own bytes for capture, so it opens for reading too. If that is
+        // denied, the change is refused before it happens.
+        let mut access = flags & sys::O_ACCMODE;
+        if tracked && access == sys::O_WRONLY {
+            access = sys::O_RDWR;
+        }
         // Open without truncating first, so a file that turns out to be unsupported is left as it was.
-        let kept = flags & (sys::O_ACCMODE | sys::O_APPEND | sys::O_DSYNC | sys::O_SYNC | sys::O_NOATIME | sys::O_NONBLOCK);
+        let kept = access | (flags & (sys::O_APPEND | sys::O_DSYNC | sys::O_SYNC | sys::O_NOATIME | sys::O_NONBLOCK));
         let fd = sys::open_beneath(self.root_fd, &path, kept, 0)?;
         let stat = match sys::fstat(fd) {
             Ok(it) => it,
@@ -637,15 +942,45 @@ impl Fs {
             sys::close(fd);
             return Err(errno);
         }
+        let batch = if writable {
+            let who = if tracked { capture::observe(h.pid) } else { Attribution::unknown() };
+            Some(Batch { path, tracked, preimage_done: false, dirty: false, wrote: false, who })
+        } else {
+            None
+        };
+        let fh = self.add_file_handle(fd, id, writable, h.pid, batch);
         if truncating {
-            if let Err(errno) = sys::ftruncate(fd, 0) {
-                sys::close(fd);
+            let truncated = self.before_change(fh).and_then(|()| sys::ftruncate(fd, 0));
+            if let Err(errno) = truncated {
+                self.close_handle(fh);
                 return Err(errno);
             }
+            self.mark_dirty(fh, h.pid);
         }
-        let fh = self.add_file_handle(fd, id, writable, h.pid);
         let mut out = encode::begin(h.unique);
         encode::push_open(&mut out, fh, 0);
+        Ok(encode::finish(out))
+    }
+
+    /// Opens a historical file: reads its object, checked against its length and digest, and pins it.
+    fn open_past(&mut self, h: &InHeader, writable: bool) -> Reply {
+        let revision = match self.history.resolve(h.nodeid) {
+            Lookup::File(revision) => revision,
+            Lookup::Dir => return Err(if writable { sys::EROFS } else { sys::EISDIR }),
+            Lookup::Missing => return Err(sys::ENOENT),
+        };
+        if writable {
+            return Err(sys::EROFS);
+        }
+        let digest = self.history.object(revision).ok_or(sys::EIO)?;
+        let bytes = self.capture.store.read_object(&digest)?;
+        self.capture.pin(digest);
+        let fh = self.next_fh;
+        self.next_fh += 1;
+        self.handles.insert(fh, Handle::Past { bytes, digest });
+        let mut out = encode::begin(h.unique);
+        // FOPEN_KEEP_CACHE: a revision's bytes never change.
+        encode::push_open(&mut out, fh, 2);
         Ok(encode::finish(out))
     }
 
@@ -658,12 +993,21 @@ impl Fs {
 
     fn read(&mut self, h: &InHeader, body: &[u8]) -> Reply {
         let read = decode::parse_read(body).map_err(bad)?;
-        let (fd, _) = self.file_fd(read.fh)?;
         let size = (read.size as usize).min(BUFFER_LEN);
-        let mut data = vec![0u8; size];
-        let count = sys::pread(fd, &mut data, read.offset)?;
         let mut out = encode::begin(h.unique);
-        out.extend_from_slice(&data[..count]);
+        match self.handles.get(&read.fh) {
+            Some(Handle::Past { bytes, .. }) => {
+                let start = (read.offset as usize).min(bytes.len());
+                let end = start.saturating_add(size).min(bytes.len());
+                out.extend_from_slice(&bytes[start..end]);
+            }
+            Some(Handle::File { fd, .. }) => {
+                let mut data = vec![0u8; size];
+                let count = sys::pread(*fd, &mut data, read.offset)?;
+                out.extend_from_slice(&data[..count]);
+            }
+            _ => return Err(sys::EBADF),
+        }
         Ok(encode::finish(out))
     }
 
@@ -676,57 +1020,94 @@ impl Fs {
         if write.data.len() > MAX_WRITE as usize {
             return Err(sys::EINVAL);
         }
+        // A pre-mutation history failure blocks the write.
+        self.before_change(write.fh)?;
         let mut done = 0;
         while done < write.data.len() {
-            let count = sys::pwrite(fd, &write.data[done..], write.offset + done as u64)?;
+            let count = match sys::pwrite(fd, &write.data[done..], write.offset + done as u64) {
+                Ok(count) => count,
+                Err(errno) if done == 0 => return Err(errno),
+                Err(_) => break,
+            };
             if count == 0 {
                 break;
             }
             done += count;
+        }
+        self.mark_dirty(write.fh, h.pid);
+        if let Some(Handle::File { batch: Some(batch), .. }) = self.handles.get_mut(&write.fh) {
+            batch.wrote = true;
         }
         let mut out = encode::begin(h.unique);
         encode::push_write(&mut out, done as u32);
         Ok(encode::finish(out))
     }
 
+    /// The first `flush` after a batch's writes records it. A later one finds it clean.
     fn flush(&mut self, h: &InHeader, body: &[u8]) -> Reply {
         let fh = decode::parse_flush(body).map_err(bad)?;
-        self.file_fd(fh)?;
+        match self.handles.get(&fh) {
+            Some(Handle::File { batch: Some(batch), .. }) if batch.wrote => self.capture_batch(fh).map_err(|_| sys::EIO)?,
+            Some(_) => {}
+            None => return Err(sys::EBADF),
+        }
         Ok(encode::finish(encode::begin(h.unique)))
     }
 
+    /// Syncs the backing bytes, then publishes the batch, before reporting success. A repeated sync
+    /// with no new writes finds the batch clean.
     fn fsync(&mut self, h: &InHeader, body: &[u8]) -> Reply {
         let (fh, data_only) = decode::parse_fsync(body).map_err(bad)?;
         let (fd, _) = self.file_fd(fh)?;
         sys::fsync(fd, data_only)?;
+        self.capture_batch(fh).map_err(|_| sys::EIO)?;
         Ok(encode::finish(encode::begin(h.unique)))
     }
 
+    /// The last chance to record a batch. The kernel doesn't report an error here, so a failure
+    /// becomes a gap that `amber status` shows.
     fn release(&mut self, h: &InHeader, body: &[u8]) -> Reply {
         let fh = decode::parse_release(body).map_err(bad)?;
-        if let Some(Handle::File { fd, node, writable, .. }) = self.handles.remove(&fh) {
-            sys::close(fd);
-            if writable {
-                if let Some(count) = self.writers.get_mut(&node) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        self.writers.remove(&node);
+        if self.capture_batch(fh).is_err() {
+            let path = match self.handles.get(&fh) {
+                Some(Handle::File { batch: Some(batch), .. }) => batch.path.clone(),
+                _ => Vec::new(),
+            };
+            self.capture.gap(&[&path], "a file's last changes couldn't be recorded when it was closed");
+        }
+        self.close_handle(fh);
+        Ok(encode::finish(encode::begin(h.unique)))
+    }
+
+    fn close_handle(&mut self, fh: u64) {
+        match self.handles.remove(&fh) {
+            Some(Handle::File { fd, node, writable, .. }) => {
+                sys::close(fd);
+                if writable {
+                    if let Some(count) = self.writers.get_mut(&node) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            self.writers.remove(&node);
+                        }
                     }
                 }
             }
+            Some(Handle::Past { digest, .. }) => self.capture.unpin(&digest),
+            _ => {}
         }
-        Ok(encode::finish(encode::begin(h.unique)))
     }
 
     fn opendir(&mut self, h: &InHeader) -> Reply {
         let id = h.nodeid;
         let mut entries = vec![Entry { name: b".".to_vec(), kind: DT_DIR }, Entry { name: b"..".to_vec(), kind: DT_DIR }];
         if nodes::is_virtual(id) {
-            if !virt::exists(id) {
-                return Err(sys::ENOENT);
+            match self.history.resolve(id) {
+                Lookup::Dir => {}
+                Lookup::File(_) => return Err(sys::ENOTDIR),
+                Lookup::Missing => return Err(sys::ENOENT),
             }
-            for (name, _) in virt::children(id) {
-                entries.push(Entry { name, kind: DT_DIR });
+            for (name, _, is_dir) in self.history.list(id) {
+                entries.push(Entry { name, kind: if is_dir { DT_DIR } else { DT_REG } });
             }
         } else {
             let path = self.path_of(id)?;
@@ -747,8 +1128,8 @@ impl Fs {
 
     fn readdir(&mut self, h: &InHeader, body: &[u8]) -> Reply {
         let read = decode::parse_read(body).map_err(bad)?;
-        let entries = match self.handles.get(&read.fh) {
-            Some(Handle::Dir { entries }) => entries,
+        let names: Vec<(Vec<u8>, u32)> = match self.handles.get(&read.fh) {
+            Some(Handle::Dir { entries }) => entries.iter().map(|entry| (entry.name.clone(), entry.kind)).collect(),
             _ => return Err(sys::EBADF),
         };
         let parent_path = if nodes::is_virtual(h.nodeid) { None } else { self.nodes.get(&h.nodeid).map(|node| node.path.clone()) };
@@ -756,10 +1137,10 @@ impl Fs {
         let start = out.len();
         let limit = (read.size as usize).min(BUFFER_LEN);
         let mut index = read.offset as usize;
-        while index < entries.len() {
-            let entry = &entries[index];
-            let ino = self.entry_ino(h.nodeid, parent_path.as_deref(), &entry.name);
-            if !encode::push_dirent(&mut out, start, limit, ino, index as u64 + 1, entry.kind, &entry.name) {
+        while index < names.len() {
+            let (name, kind) = &names[index];
+            let ino = self.entry_ino(h.nodeid, parent_path.as_deref(), name);
+            if !encode::push_dirent(&mut out, start, limit, ino, index as u64 + 1, *kind, name) {
                 break;
             }
             index += 1;
@@ -769,22 +1150,25 @@ impl Fs {
 
     /// The `d_ino` of a listed name: its node's ID if it has one, and otherwise a placeholder. A host
     /// inode number is never shown.
-    fn entry_ino(&self, dir: u64, dir_path: Option<&[u8]>, name: &[u8]) -> u64 {
+    fn entry_ino(&mut self, dir: u64, dir_path: Option<&[u8]>, name: &[u8]) -> u64 {
         if name == b"." {
             return dir;
         }
+        if name == b".." {
+            return if nodes::is_virtual(dir) { self.history.parent(dir) } else { u64::MAX };
+        }
         if nodes::is_virtual(dir) || (dir == nodes::ROOT && name == names::RESERVED) {
-            return virt::lookup(dir, name).unwrap_or(if name == b".." { virt::parent(dir) } else { u64::MAX });
+            return self.history.lookup(dir, name).map(|(id, _)| id).unwrap_or(u64::MAX);
         }
         match dir_path {
-            Some(path) if name != b".." => self.by_path.get(&child_path(path, name)).copied().unwrap_or(u64::MAX),
-            _ => u64::MAX,
+            Some(path) => self.by_path.get(&child_path(path, name)).copied().unwrap_or(u64::MAX),
+            None => u64::MAX,
         }
     }
 
     fn releasedir(&mut self, h: &InHeader, body: &[u8]) -> Reply {
         let fh = decode::parse_release(body).map_err(bad)?;
-        self.handles.remove(&fh);
+        self.close_handle(fh);
         Ok(encode::finish(encode::begin(h.unique)))
     }
 
@@ -815,6 +1199,11 @@ impl Fs {
         );
         Ok(encode::finish(out))
     }
+}
+
+/// A revision to commit at `path`.
+fn revision(kind: Kind, path: &[u8], object: Option<Digest>, who: &Attribution, live: Option<bool>) -> NewRevision {
+    NewRevision { kind, path: path.to_vec(), source: None, object, comm: who.comm.clone(), pid: who.pid, live }
 }
 
 /// Splits a node's path into its parent's path and its own name.

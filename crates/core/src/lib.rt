@@ -4,8 +4,13 @@
 #![targets("x86_64-linux")]
 
 pub mod coalesce;
+pub mod gc;
 pub mod ignore;
 pub mod nodes;
 pub mod names;
 pub mod paths;
+pub mod procfs;
+pub mod retention;
 pub mod route;
+pub mod timefmt;
+pub mod views;

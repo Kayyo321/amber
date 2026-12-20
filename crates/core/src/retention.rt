@@ -1,0 +1,111 @@
+//! Tiered retention, as a pure plan over revisions. See section 8 of the spec.
+//!
+//! One evaluation time is sampled per run, and buckets have fixed UTC boundaries:
+//! every revision younger than 24 hours is kept; from 24 hours to 7 days, the newest in each hour;
+//! from 7 to 30 days, the newest in each day; and after that, the newest in each week. Buckets are per
+//! recorded path. Ties break by revision ID. A timestamp in the future counts as age 0, so it is kept
+//! until the clock catches up. Protected revisions are always kept.
+
+const HOUR: i64 = 3_600_000_000_000;
+const DAY: i64 = 24 * HOUR;
+const WEEK: i64 = 7 * DAY;
+
+/// A revision that retention may drop.
+#[derive(Drop)]
+pub struct Candidate {
+    pub id: u64,
+    /// The recorded path, as one byte string.
+    pub path: Vec<u8>,
+    pub time_ns: i64,
+}
+
+/// Which tier and bucket a revision falls in, or `None` if it is younger than 24 hours.
+fn bucket(time_ns: i64, now_ns: i64) -> Option<(u8, i64)> {
+    let age = if time_ns > now_ns { 0 } else { now_ns - time_ns };
+    if age < DAY {
+        None
+    } else if age < 7 * DAY {
+        Some((1, time_ns.div_euclid(HOUR)))
+    } else if age < 30 * DAY {
+        Some((2, time_ns.div_euclid(DAY)))
+    } else {
+        Some((3, time_ns.div_euclid(WEEK)))
+    }
+}
+
+/// The IDs of the revisions to keep, sorted. `protected` lists revisions that are kept whatever their
+/// age: the latest content of each tracked live path, those that pending recovery needs, and those
+/// whose objects an open handle pins.
+pub fn plan(candidates: &[Candidate], now_ns: i64, protected: &[u64]) -> Vec<u64> {
+    let mut keep: Vec<u64> = protected.to_vec();
+    // (path, tier, bucket, time, id) for those in a bucket.
+    let mut bucketed: Vec<(Vec<u8>, u8, i64, i64, u64)> = Vec::new();
+    for candidate in candidates {
+        match bucket(candidate.time_ns, now_ns) {
+            None => keep.push(candidate.id),
+            Some((tier, number)) => bucketed.push((candidate.path.clone(), tier, number, candidate.time_ns, candidate.id)),
+        }
+    }
+    bucketed.sort();
+    // After sorting, the newest of each bucket is the last of its run.
+    let mut i = 0;
+    while i < bucketed.len() {
+        let last_of_run = i + 1 == bucketed.len()
+            || bucketed[i + 1].0 != bucketed[i].0
+            || bucketed[i + 1].1 != bucketed[i].1
+            || bucketed[i + 1].2 != bucketed[i].2;
+        if last_of_run {
+            keep.push(bucketed[i].4);
+        }
+        i += 1;
+    }
+    keep.sort();
+    keep.dedup();
+    keep
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(id: u64, path: &[u8], time_ns: i64) -> Candidate {
+        Candidate { id, path: path.to_vec(), time_ns }
+    }
+
+    const NOW: i64 = 1_000 * WEEK;
+
+    #[test]
+    fn keeps_the_last_day() {
+        let kept = plan(&[at(1, b"a", NOW - HOUR), at(2, b"a", NOW - 2 * HOUR), at(3, b"a", NOW + DAY)], NOW, &[]);
+        assert!(kept == vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn keeps_the_newest_per_hour_then_day_then_week() {
+        let base = NOW - 2 * DAY;
+        let hour_start = base - base.rem_euclid(HOUR);
+        let kept = plan(
+            &[
+                at(1, b"a", hour_start + 10),
+                at(2, b"a", hour_start + 20),
+                at(3, b"b", hour_start + 5),
+                at(4, b"a", hour_start - 1),
+            ],
+            NOW,
+            &[],
+        );
+        assert!(kept == vec![2, 3, 4]);
+
+        let old = NOW - 60 * DAY;
+        let week_start = old - old.rem_euclid(WEEK);
+        let kept = plan(&[at(5, b"a", week_start + DAY), at(6, b"a", week_start + 2 * DAY)], NOW, &[]);
+        assert!(kept == vec![6]);
+    }
+
+    #[test]
+    fn breaks_ties_by_id_and_keeps_protected() {
+        let t = NOW - 10 * DAY;
+        let kept = plan(&[at(8, b"a", t), at(9, b"a", t), at(7, b"a", t - 1)], NOW, &[7]);
+        assert!(kept == vec![7, 9]);
+    }
+}

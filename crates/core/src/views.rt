@@ -1,0 +1,232 @@
+//! The four read-only history views under `.amber`, as a pure function of committed revisions. Each
+//! revision with retained bytes appears at fixed paths, and a path is a directory exactly when it is a
+//! proper prefix of some revision's path. See section 6 of the spec.
+//!
+//! | View | A revision's path |
+//! |---|---|
+//! | `by-time` | `by-time/YYYY/MM/DD/STAMP/recorded/path` |
+//! | `by-file` | `by-file/children/c1/children/c2/revisions/STAMP` |
+//! | `deleted` | as `by-file`, for deletions |
+//! | `by-proc` | `by-proc/KEY/YYYY/MM/DD/STAMP/recorded/path` |
+//!
+//! STAMP is `timefmt::stamp`, and KEY is `proc_key` of the process's name.
+
+use crate::timefmt;
+
+pub const BY_TIME: &[u8] = b"by-time";
+pub const BY_FILE: &[u8] = b"by-file";
+pub const DELETED: &[u8] = b"deleted";
+pub const BY_PROC: &[u8] = b"by-proc";
+
+/// The views, in the order a listing gives them.
+pub const VIEWS: [&[u8]; 4] = [BY_TIME, BY_FILE, DELETED, BY_PROC];
+
+const CHILDREN: &[u8] = b"children";
+const REVISIONS: &[u8] = b"revisions";
+
+/// What a revision records.
+#[derive(Clone, Copy)]
+pub enum EventKind {
+    /// Bytes that a path held: a capture, a preimage, or an arrival by rename.
+    Content,
+    /// The bytes that a path held when it was unlinked or replaced.
+    Deletion,
+}
+
+/// A committed revision whose bytes are retained.
+#[derive(Drop)]
+pub struct Event {
+    pub id: u64,
+    pub time_ns: i64,
+    /// The recorded path's components, from the backing root.
+    pub path: Vec<Vec<u8>>,
+    pub kind: EventKind,
+    /// The process's name as procfs gave it, or `None` if unknown.
+    pub comm: Option<Vec<u8>>,
+}
+
+/// What a path under `.amber` names.
+#[derive(Clone, Copy)]
+pub enum Lookup {
+    Dir,
+    /// The bytes of the revision with this ID.
+    File(u64),
+    Missing,
+}
+
+/// A process name as one directory name, with no two names alike: `n-` and the name if it is only
+/// letters, digits, `.`, `_` and `-`, otherwise `x-` and its bytes in hex. An unknown process is
+/// `unknown`, which neither form can be.
+pub fn proc_key(comm: &Option<Vec<u8>>) -> Vec<u8> {
+    let name = match comm {
+        None => return b"unknown".to_vec(),
+        Some(name) => name,
+    };
+    let plain = name.len() > 0
+        && name.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'.' || *byte == b'_' || *byte == b'-');
+    let mut out = Vec::new();
+    if plain {
+        out.extend_from_slice(b"n-");
+        out.extend_from_slice(name);
+    } else {
+        let digits = b"0123456789abcdef";
+        out.extend_from_slice(b"x-");
+        for &byte in name.iter() {
+            out.push(digits[(byte / 16) as usize]);
+            out.push(digits[(byte % 16) as usize]);
+        }
+    }
+    out
+}
+
+fn by_path(view: &[u8], event: &Event) -> Vec<Vec<u8>> {
+    let mut out = vec![view.to_vec()];
+    for component in &event.path {
+        out.push(CHILDREN.to_vec());
+        out.push(component.clone());
+    }
+    out.push(REVISIONS.to_vec());
+    out.push(timefmt::stamp(event.time_ns, event.id));
+    out
+}
+
+fn by_date(out: &mut Vec<Vec<u8>>, event: &Event) {
+    let [year, month, day] = timefmt::date_dirs(event.time_ns);
+    out.push(year);
+    out.push(month);
+    out.push(day);
+    out.push(timefmt::stamp(event.time_ns, event.id));
+    for component in &event.path {
+        out.push(component.clone());
+    }
+}
+
+/// Every path under `.amber` at which the event's bytes appear.
+pub fn event_paths(event: &Event) -> Vec<Vec<Vec<u8>>> {
+    match event.kind {
+        EventKind::Deletion => vec![by_path(DELETED, event)],
+        EventKind::Content => {
+            let mut time = vec![BY_TIME.to_vec()];
+            by_date(&mut time, event);
+            let mut process = vec![BY_PROC.to_vec(), proc_key(&event.comm)];
+            by_date(&mut process, event);
+            vec![time, by_path(BY_FILE, event), process]
+        }
+    }
+}
+
+fn starts_with(path: &[Vec<u8>], prefix: &[Vec<u8>]) -> bool {
+    path.len() >= prefix.len() && path.iter().zip(prefix.iter()).all(|(a, b)| a == b)
+}
+
+/// What `path`, below `.amber`, names. `.amber` itself and the four views are always directories.
+pub fn resolve(events: &[Event], path: &[Vec<u8>]) -> Lookup {
+    if path.len() == 0 {
+        return Lookup::Dir;
+    }
+    if path.len() == 1 && VIEWS.iter().any(|view| path[0].as_slice() == *view) {
+        return Lookup::Dir;
+    }
+    for event in events {
+        for full in event_paths(event) {
+            if full.len() == path.len() && starts_with(&full, path) {
+                return Lookup::File(event.id);
+            }
+            if full.len() > path.len() && starts_with(&full, path) {
+                return Lookup::Dir;
+            }
+        }
+    }
+    Lookup::Missing
+}
+
+/// The names in the directory `path`, below `.amber`, each with whether it is a directory, sorted by
+/// name with no repeats.
+pub fn list(events: &[Event], path: &[Vec<u8>]) -> Vec<(Vec<u8>, bool)> {
+    let mut out: Vec<(Vec<u8>, bool)> = Vec::new();
+    if path.len() == 0 {
+        for view in VIEWS {
+            out.push((view.to_vec(), true));
+        }
+        return out;
+    }
+    for event in events {
+        for full in event_paths(event) {
+            if full.len() > path.len() && starts_with(&full, path) {
+                let name = full[path.len()].clone();
+                let is_dir = full.len() > path.len() + 1;
+                if !out.iter().any(|(seen, _)| *seen == name) {
+                    out.push((name, is_dir));
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parts(text: &[u8]) -> Vec<Vec<u8>> {
+        text.split(|byte| *byte == b'/').map(|part| part.to_vec()).collect()
+    }
+
+    fn sample() -> Vec<Event> {
+        vec![
+            Event { id: 1, time_ns: 1_797_777_005_000_000_000, path: parts(b"src/main.rt"), kind: EventKind::Content, comm: Some(b"vim".to_vec()) },
+            Event { id: 2, time_ns: 1_797_777_005_000_000_000, path: parts(b"src/main.rt"), kind: EventKind::Content, comm: None },
+            Event { id: 3, time_ns: 1_797_777_100_000_000_000, path: parts(b"notes.txt"), kind: EventKind::Deletion, comm: Some(b"rm".to_vec()) },
+            // A file that later became a directory's name.
+            Event { id: 4, time_ns: 1_797_777_200_000_000_000, path: parts(b"src"), kind: EventKind::Content, comm: Some(b"a b".to_vec()) },
+        ]
+    }
+
+    #[test]
+    fn lists_by_time() {
+        let events = sample();
+        let names = list(&events, &parts(b"by-time/2026/12/20"));
+        assert!(names.len() == 3);
+        assert!(matches!(resolve(&events, &parts(b"by-time/2026/12/20/2026-12-20T14-30-05.000000000Z.1/src/main.rt")), Lookup::File(1)));
+        assert!(matches!(resolve(&events, &parts(b"by-time/2026/12/20/2026-12-20T14-30-05.000000000Z.2/src")), Lookup::Dir));
+        assert!(matches!(resolve(&events, &parts(b"by-time/2026/12/20/nothing")), Lookup::Missing));
+    }
+
+    #[test]
+    fn keeps_a_file_apart_from_a_later_directory() {
+        let events = sample();
+        assert!(matches!(resolve(&events, &parts(b"by-file/children/src/revisions/2026-12-20T14-33-20.000000000Z.4")), Lookup::File(4)));
+        assert!(matches!(resolve(&events, &parts(b"by-file/children/src/children/main.rt/revisions/2026-12-20T14-30-05.000000000Z.1")), Lookup::File(1)));
+        let names = list(&events, &parts(b"by-file/children/src"));
+        assert!(names.len() == 2 && names[0].0.as_slice() == b"children" && names[1].0.as_slice() == b"revisions");
+    }
+
+    #[test]
+    fn puts_deletions_only_under_deleted() {
+        let events = sample();
+        assert!(matches!(resolve(&events, &parts(b"deleted/children/notes.txt/revisions/2026-12-20T14-31-40.000000000Z.3")), Lookup::File(3)));
+        assert!(matches!(resolve(&events, &parts(b"by-file/children/notes.txt")), Lookup::Missing));
+        assert!(!list(&events, &parts(b"by-proc")).iter().any(|(name, _)| name.as_slice() == b"n-rm"));
+    }
+
+    #[test]
+    fn keys_processes_without_collisions() {
+        assert!(proc_key(&Some(b"vim".to_vec())).as_slice() == b"n-vim");
+        assert!(proc_key(&Some(b"a b".to_vec())).as_slice() == b"x-612062");
+        assert!(proc_key(&None).as_slice() == b"unknown");
+        assert!(proc_key(&Some(b"unknown".to_vec())).as_slice() == b"n-unknown");
+        assert!(proc_key(&Some(Vec::new())).as_slice() == b"x-");
+        let events = sample();
+        let names = list(&events, &parts(b"by-proc"));
+        assert!(names.len() == 3);
+    }
+
+    #[test]
+    fn always_has_the_views() {
+        let names = list(&[], &[]);
+        assert!(names.len() == 4);
+        assert!(matches!(resolve(&[], &parts(b"deleted")), Lookup::Dir));
+        assert!(matches!(resolve(&[], &parts(b"by-time/2026")), Lookup::Missing));
+    }
+}
