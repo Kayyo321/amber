@@ -1,0 +1,392 @@
+//! Line differences between two versions of a file, by Myers's algorithm, and their unified form.
+//!
+//! A line keeps its terminator, so joining the lines gives the file back byte for byte, and a missing
+//! final newline is a difference like any other. The search is bounded: past the bound, the part
+//! between the common start and end is one change. That is still a correct difference, only coarser,
+//! and a three-way merge built on it reports a conflict where a finer one might have merged.
+
+#![dialect(Rust)]
+
+use crate::text;
+
+/// The most edits that the search follows before it gives the coarse answer.
+pub const MAX_EDITS: usize = 2048;
+
+/// How many bytes of a file are checked for a NUL, which marks it as binary.
+const BINARY_PROBE: usize = 8192;
+
+/// The largest file that is compared line by line.
+pub const MAX_TEXT: usize = 8 << 20;
+
+/// Whether the bytes are shown and merged as lines.
+pub fn is_text(bytes: &[u8]) -> bool {
+    bytes.len() <= MAX_TEXT && !bytes[..bytes.len().min(BINARY_PROBE)].contains(&0)
+}
+
+/// The lines of a file, each with its `\n` if it has one.
+pub fn lines(bytes: &[u8]) -> Vec<&[u8]> {
+    let mut out: Vec<&[u8]> = Vec::new();
+    let mut start = 0;
+    for (at, byte) in bytes.iter().enumerate() {
+        if *byte == b'\n' {
+            out.push(&bytes[start..at + 1]);
+            start = at + 1;
+        }
+    }
+    if start < bytes.len() {
+        out.push(&bytes[start..]);
+    }
+    out
+}
+
+/// A run of lines that differs: `a_len` lines from `a` in the first version became `b_len` lines
+/// from `b` in the second. Either length may be 0, never both.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Hunk {
+    pub a: usize,
+    pub a_len: usize,
+    pub b: usize,
+    pub b_len: usize,
+}
+
+/// The pairs of equal lines on a shortest edit path, in order, or `None` past the bound.
+fn matches(a: &[&[u8]], b: &[&[u8]]) -> Option<Vec<(usize, usize)>> {
+    let n = a.len() as i64;
+    let m = b.len() as i64;
+    let max = (n + m) as usize;
+    let offset = max as i64 + 1;
+    let mut v: Vec<i64> = vec![0; 2 * max + 3];
+    let mut trace: Vec<Vec<i64>> = Vec::new();
+    let mut found = None;
+    let mut d: i64 = 0;
+    while (d as usize) <= max {
+        if d as usize > MAX_EDITS {
+            return None;
+        }
+        // What this round reads of the last one: the diagonals from -d to d, and one on each side.
+        trace.push(v[(offset - d - 1) as usize..=(offset + d + 1) as usize].to_vec());
+        let mut k = -d;
+        while k <= d {
+            let down = k == -d || (k != d && v[(offset + k - 1) as usize] < v[(offset + k + 1) as usize]);
+            let mut x = if down { v[(offset + k + 1) as usize] } else { v[(offset + k - 1) as usize] + 1 };
+            let mut y = x - k;
+            while x < n && y < m && a[x as usize] == b[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            v[(offset + k) as usize] = x;
+            if x >= n && y >= m {
+                found = Some(d);
+                break;
+            }
+            k += 2;
+        }
+        if found.is_some() {
+            break;
+        }
+        d += 1;
+    }
+    let last = found?;
+    // Walk back from the end, round by round.
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    let mut x = n;
+    let mut y = m;
+    let mut d = last;
+    while d >= 0 {
+        let saved = &trace[d as usize];
+        // `saved[i]` is the diagonal `i - d - 1`.
+        let at = |k: i64| saved[(k + d + 1) as usize];
+        let k = x - y;
+        let down = k == -d || (k != d && at(k - 1) < at(k + 1));
+        let prev_k = if down { k + 1 } else { k - 1 };
+        let prev_x = if d == 0 { 0 } else { at(prev_k) };
+        let prev_y = if d == 0 { 0 } else { prev_x - prev_k };
+        while x > prev_x && y > prev_y {
+            x -= 1;
+            y -= 1;
+            pairs.push((x as usize, y as usize));
+        }
+        if d == 0 {
+            break;
+        }
+        x = prev_x;
+        y = prev_y;
+        d -= 1;
+    }
+    pairs.reverse();
+    Some(pairs)
+}
+
+/// The runs that differ between `a` and `b`, in order. They never touch: at least one equal line
+/// lies between two of them.
+pub fn hunks(a: &[&[u8]], b: &[&[u8]]) -> Vec<Hunk> {
+    let mut start = 0;
+    while start < a.len() && start < b.len() && a[start] == b[start] {
+        start += 1;
+    }
+    let mut end = 0;
+    while end < a.len() - start && end < b.len() - start && a[a.len() - 1 - end] == b[b.len() - 1 - end] {
+        end += 1;
+    }
+    let a_mid = &a[start..a.len() - end];
+    let b_mid = &b[start..b.len() - end];
+    if a_mid.is_empty() && b_mid.is_empty() {
+        return Vec::new();
+    }
+    let whole = Hunk { a: start, a_len: a_mid.len(), b: start, b_len: b_mid.len() };
+    if a_mid.is_empty() || b_mid.is_empty() {
+        return vec![whole];
+    }
+    let pairs = match matches(a_mid, b_mid) {
+        Some(pairs) => pairs,
+        None => return vec![whole],
+    };
+    let mut out: Vec<Hunk> = Vec::new();
+    let mut at_a = 0;
+    let mut at_b = 0;
+    for &(x, y) in pairs.iter().chain([(a_mid.len(), b_mid.len())].iter()) {
+        if x > at_a || y > at_b {
+            out.push(Hunk { a: start + at_a, a_len: x - at_a, b: start + at_b, b_len: y - at_b });
+        }
+        at_a = x + 1;
+        at_b = y + 1;
+    }
+    out
+}
+
+/// How many lines a change adds and removes.
+pub fn count(hunks: &[Hunk]) -> (usize, usize) {
+    let mut added = 0;
+    let mut removed = 0;
+    for hunk in hunks {
+        added += hunk.b_len;
+        removed += hunk.a_len;
+    }
+    (added, removed)
+}
+
+fn push_range(out: &mut Vec<u8>, start: usize, len: usize) {
+    // A range of no lines is named by the line before it, as `diff -u` does.
+    let first = if len == 0 { start } else { start + 1 };
+    out.extend_from_slice(first.to_string().as_bytes());
+    if len != 1 {
+        out.push(b',');
+        out.extend_from_slice(len.to_string().as_bytes());
+    }
+}
+
+fn push_line(out: &mut Vec<u8>, sign: u8, line: &[u8], safe: bool) {
+    out.push(sign);
+    let (body, terminated) = match line.last() {
+        Some(b'\n') => (&line[..line.len() - 1], true),
+        _ => (line, false),
+    };
+    if safe {
+        out.extend_from_slice(text::display_line(body).as_bytes());
+    } else {
+        out.extend_from_slice(body);
+    }
+    out.push(b'\n');
+    if !terminated {
+        out.extend_from_slice(b"\\ No newline at end of file\n");
+    }
+}
+
+/// The unified difference of two versions, with `context` equal lines around each change and no file
+/// header. With `safe`, control characters in the lines are escaped, for a terminal; without it the
+/// lines are exact, for a patch.
+pub fn unified(a: &[&[u8]], b: &[&[u8]], hunks: &[Hunk], context: usize, safe: bool) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < hunks.len() {
+        // Changes whose context would touch or overlap share one block.
+        let mut j = i;
+        while j + 1 < hunks.len() && hunks[j + 1].a - (hunks[j].a + hunks[j].a_len) <= 2 * context {
+            j += 1;
+        }
+        let first = hunks[i];
+        let last = hunks[j];
+        let lead = first.a.min(context);
+        let a_start = first.a - lead;
+        let b_start = first.b - lead;
+        let a_end = (last.a + last.a_len + context).min(a.len());
+        let b_end = b_start + (a_end - a_start) + count(&hunks[i..=j]).0 - count(&hunks[i..=j]).1;
+        out.extend_from_slice(b"@@ -");
+        push_range(&mut out, a_start, a_end - a_start);
+        out.extend_from_slice(b" +");
+        push_range(&mut out, b_start, b_end - b_start);
+        out.extend_from_slice(b" @@\n");
+        let mut at = a_start;
+        for hunk in &hunks[i..=j] {
+            while at < hunk.a {
+                push_line(&mut out, b' ', a[at], safe);
+                at += 1;
+            }
+            for line in &a[hunk.a..hunk.a + hunk.a_len] {
+                push_line(&mut out, b'-', line, safe);
+            }
+            for line in &b[hunk.b..hunk.b + hunk.b_len] {
+                push_line(&mut out, b'+', line, safe);
+            }
+            at = hunk.a + hunk.a_len;
+        }
+        while at < a_end {
+            push_line(&mut out, b' ', a[at], safe);
+            at += 1;
+        }
+        i = j + 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Applies the hunks to `a`, which has to give `b`.
+    fn apply(a: &[&[u8]], b: &[&[u8]], hunks: &[Hunk]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        for hunk in hunks {
+            for line in &a[at..hunk.a] {
+                out.extend_from_slice(line);
+            }
+            for line in &b[hunk.b..hunk.b + hunk.b_len] {
+                out.extend_from_slice(line);
+            }
+            at = hunk.a + hunk.a_len;
+        }
+        for line in &a[at..] {
+            out.extend_from_slice(line);
+        }
+        out
+    }
+
+    fn check(a: &[u8], b: &[u8]) -> Vec<Hunk> {
+        let a_lines = lines(a);
+        let b_lines = lines(b);
+        let found = hunks(&a_lines, &b_lines);
+        assert!(apply(&a_lines, &b_lines, &found).as_slice() == b);
+        let mut end_a = 0;
+        let mut end_b = 0;
+        for (i, hunk) in found.iter().enumerate() {
+            assert!(hunk.a_len + hunk.b_len > 0);
+            // In order, and with an equal line between two changes.
+            assert!(i == 0 || (hunk.a > end_a && hunk.b > end_b));
+            assert!(hunk.a - end_a == hunk.b - end_b);
+            end_a = hunk.a + hunk.a_len;
+            end_b = hunk.b + hunk.b_len;
+        }
+        found
+    }
+
+    #[test]
+    fn splits_lines_and_keeps_every_byte() {
+        assert!(lines(b"").is_empty());
+        assert!(lines(b"a\nb\n").len() == 2);
+        assert!(lines(b"a\nb").len() == 2 && lines(b"a\nb")[1] == b"b");
+        assert!(lines(b"\n\n").len() == 2);
+        assert!(lines(b"a\r\nb\r\n")[0] == b"a\r\n");
+        for sample in [&b"a\nb"[..], b"\n", b"x", b"a\n\nb\n"] {
+            assert!(lines(sample).concat().as_slice() == sample);
+        }
+    }
+
+    #[test]
+    fn finds_small_changes() {
+        assert!(check(b"a\nb\nc\n", b"a\nb\nc\n").is_empty());
+        assert!(check(b"", b"").is_empty());
+        assert!(check(b"a\nb\nc\n", b"a\nx\nc\n") == vec![Hunk { a: 1, a_len: 1, b: 1, b_len: 1 }]);
+        assert!(check(b"a\nc\n", b"a\nb\nc\n") == vec![Hunk { a: 1, a_len: 0, b: 1, b_len: 1 }]);
+        assert!(check(b"a\nb\nc\n", b"a\nc\n") == vec![Hunk { a: 1, a_len: 1, b: 1, b_len: 0 }]);
+        assert!(check(b"", b"a\nb\n") == vec![Hunk { a: 0, a_len: 0, b: 0, b_len: 2 }]);
+        assert!(check(b"a\nb\n", b"") == vec![Hunk { a: 0, a_len: 2, b: 0, b_len: 0 }]);
+        // A final newline that went missing is a change of the last line.
+        assert!(check(b"a\nb\n", b"a\nb") == vec![Hunk { a: 1, a_len: 1, b: 1, b_len: 1 }]);
+        assert!(check(b"a\nb\nc\nd\ne\nf\ng\n", b"a\nB\nc\nd\ne\nF\ng\n").len() == 2);
+    }
+
+    #[test]
+    fn finds_a_shortest_edit() {
+        // The classic example: ABCABBA to CBABAC is five edits.
+        let found = check(b"A\nB\nC\nA\nB\nB\nA\n", b"C\nB\nA\nB\nA\nC\n");
+        let (added, removed) = count(&found);
+        assert!(added + removed == 5);
+    }
+
+    #[test]
+    fn handles_many_arrangements() {
+        // Every pair of short sequences over three letters, by a counter in base 4.
+        let letters: [&[u8]; 3] = [b"x\n", b"y\n", b"z\n"];
+        let build = |mut code: usize| -> Vec<u8> {
+            let mut out = Vec::new();
+            while code > 0 {
+                if code % 4 != 0 {
+                    out.extend_from_slice(letters[code % 4 - 1]);
+                }
+                code /= 4;
+            }
+            out
+        };
+        for i in 0..256 {
+            for j in 0..256 {
+                let a = build(i);
+                let b = build(j);
+                check(&a, &b);
+            }
+        }
+    }
+
+    #[test]
+    fn falls_back_past_the_bound() {
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        for i in 0..3000 {
+            a.extend_from_slice(format!("a{}\n", i).as_bytes());
+            b.extend_from_slice(format!("b{}\n", i).as_bytes());
+        }
+        let mut both_a = b"same\n".to_vec();
+        both_a.extend_from_slice(&a);
+        both_a.extend_from_slice(b"end\n");
+        let mut both_b = b"same\n".to_vec();
+        both_b.extend_from_slice(&b);
+        both_b.extend_from_slice(b"end\n");
+        assert!(check(&both_a, &both_b) == vec![Hunk { a: 1, a_len: 3000, b: 1, b_len: 3000 }]);
+    }
+
+    #[test]
+    fn writes_unified_blocks() {
+        let a = b"1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
+        let b = b"1\n2\n3\n4\nfive\n6\n7\n8\n9\n10\n";
+        let (la, lb) = (lines(a), lines(b));
+        let out = unified(&la, &lb, &hunks(&la, &lb), 3, false);
+        assert!(out.as_slice() == b"@@ -2,7 +2,7 @@\n 2\n 3\n 4\n-5\n+five\n 6\n 7\n 8\n");
+        // An added file, a removed one, and a missing final newline.
+        let (la, lb) = (lines(b""), lines(b"x\ny\n"));
+        assert!(unified(&la, &lb, &hunks(&la, &lb), 3, false).as_slice() == b"@@ -0,0 +1,2 @@\n+x\n+y\n");
+        let (la, lb) = (lines(b"x\n"), lines(b""));
+        assert!(unified(&la, &lb, &hunks(&la, &lb), 3, false).as_slice() == b"@@ -1 +0,0 @@\n-x\n");
+        let (la, lb) = (lines(b"x\n"), lines(b"x"));
+        assert!(unified(&la, &lb, &hunks(&la, &lb), 3, false).as_slice() == b"@@ -1 +1 @@\n-x\n+x\n\\ No newline at end of file\n");
+        // Two changes that are close share a block; far apart, they don't.
+        let (la, lb) = (lines(b"a\nb\nc\nd\n"), lines(b"A\nb\nc\nD\n"));
+        assert!(unified(&la, &lb, &hunks(&la, &lb), 3, false).iter().filter(|byte| **byte == b'@').count() == 4);
+        let (la, lb) = (lines(b"a\nb\nc\nd\n"), lines(b"A\nb\nc\nD\n"));
+        assert!(unified(&la, &lb, &hunks(&la, &lb), 0, false).iter().filter(|byte| **byte == b'@').count() == 8);
+    }
+
+    #[test]
+    fn escapes_for_a_terminal() {
+        let (la, lb) = (lines(b"x\n"), lines(b"\x1b[2Jy\n"));
+        let safe = unified(&la, &lb, &hunks(&la, &lb), 3, true);
+        assert!(!safe.contains(&0x1b));
+        let exact = unified(&la, &lb, &hunks(&la, &lb), 3, false);
+        assert!(exact.contains(&0x1b));
+    }
+
+    #[test]
+    fn tells_text_from_binary() {
+        assert!(is_text(b"") && is_text(b"plain\n") && is_text(&[0xff, 0xfe]));
+        assert!(!is_text(b"a\0b"));
+    }
+}

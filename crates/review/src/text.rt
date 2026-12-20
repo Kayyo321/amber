@@ -1,0 +1,331 @@
+//! Bytes as text: for a terminal, without letting a file name or a label drive it, and as one word of
+//! a line format.
+
+#![dialect(Rust)]
+
+/// Whether a character would change how a terminal shows what follows it: a control character,
+/// including ESC and the C1 range, or a bidirectional override.
+fn is_unsafe(code: u32) -> bool {
+    code < 0x20
+        || code == 0x7f
+        || (code >= 0x80 && code <= 0x9f)
+        || (code >= 0x202a && code <= 0x202e)
+        || (code >= 0x2066 && code <= 0x2069)
+        || code == 0xfffd
+}
+
+/// `bytes` for a terminal. Names and labels come from files and from other programs, so anything
+/// that isn't printable is written as `\u{..}`, and bytes that aren't UTF-8 as `\x..`.
+pub fn display(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let (code, len) = match decode(&bytes[at..]) {
+            Some(it) => it,
+            None => {
+                out.push_str(&format!("\\x{:02x}", bytes[at]));
+                at += 1;
+                continue;
+            }
+        };
+        match char::from_u32(code) {
+            Some(c) if !is_unsafe(code) => out.push(c),
+            _ => out.push_str(&format!("\\u{{{:x}}}", code)),
+        }
+        at += len;
+    }
+    out
+}
+
+/// A line of a file for a terminal: as `display`, but a tab stays a tab.
+pub fn display_line(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for (i, part) in bytes.split(|byte| *byte == b'\t').enumerate() {
+        if i > 0 {
+            out.push('\t');
+        }
+        out.push_str(&display(part));
+    }
+    out
+}
+
+/// The first UTF-8 character of `bytes` and its length, or `None` if they don't start with one.
+fn decode(bytes: &[u8]) -> Option<(u32, usize)> {
+    let first = *bytes.first()? as u32;
+    let (len, mut code, least) = if first < 0x80 {
+        return Some((first, 1));
+    } else if first & 0xe0 == 0xc0 {
+        (2, first & 0x1f, 0x80)
+    } else if first & 0xf0 == 0xe0 {
+        (3, first & 0x0f, 0x800)
+    } else if first & 0xf8 == 0xf0 {
+        (4, first & 0x07, 0x1_0000)
+    } else {
+        return None;
+    };
+    if bytes.len() < len {
+        return None;
+    }
+    for &byte in &bytes[1..len] {
+        if byte & 0xc0 != 0x80 {
+            return None;
+        }
+        code = code << 6 | (byte & 0x3f) as u32;
+    }
+    if code < least || code > 0x10_ffff || (code >= 0xd800 && code <= 0xdfff) {
+        return None;
+    }
+    Some((code, len))
+}
+
+/// How many columns a character takes: none for a combining mark, two for wide East Asian
+/// characters and emoji, and otherwise one.
+pub fn columns_of(c: char) -> usize {
+    let code = c as u32;
+    if (code >= 0x300 && code <= 0x36f) || code == 0x200b || code == 0x200d || (code >= 0xfe00 && code <= 0xfe0f) {
+        0
+    } else if (code >= 0x1100 && code <= 0x115f)
+        || (code >= 0x2e80 && code <= 0xa4cf)
+        || (code >= 0xac00 && code <= 0xd7a3)
+        || (code >= 0xf900 && code <= 0xfaff)
+        || (code >= 0xfe30 && code <= 0xfe4f)
+        || (code >= 0xff00 && code <= 0xff60)
+        || (code >= 0xffe0 && code <= 0xffe6)
+        || (code >= 0x1f300 && code <= 0x1faff)
+        || (code >= 0x2_0000 && code <= 0x3_fffd)
+    {
+        2
+    } else {
+        1
+    }
+}
+
+/// How many columns a string takes.
+pub fn columns(text: &str) -> usize {
+    text.chars().map(columns_of).sum()
+}
+
+/// `text` cut to at most `width` columns, ending with `…` if it was cut.
+pub fn fit(text: &str, width: usize) -> String {
+    if columns(text) <= width {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        let wide = columns_of(c);
+        if used + wide + 1 > width {
+            break;
+        }
+        out.push(c);
+        used += wide;
+    }
+    if width > 0 {
+        out.push('…');
+    }
+    out
+}
+
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+pub fn hex(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize]);
+        out.push(HEX[(byte & 15) as usize]);
+    }
+    out
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+/// The bytes that lowercase hex names, or `None` if it isn't hex of whole bytes.
+pub fn unhex(text: &[u8]) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < text.len() {
+        out.push(hex_digit(text[at])? * 16 + hex_digit(text[at + 1])?);
+        at += 2;
+    }
+    Some(out)
+}
+
+/// A 32-byte digest from its 64 hex characters.
+pub fn digest(text: &[u8]) -> Option<[u8; 32]> {
+    let bytes = unhex(text)?;
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    Some(out)
+}
+
+fn is_plain(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'/' | b'-' | b'+' | b':' | b'=' | b',' | b'@' | b'~')
+}
+
+/// `bytes` as one word with no space, newline or control byte: plain characters as they are, and
+/// every other byte as `%` and two hex digits. The empty string is `%e`, so a word is never empty.
+pub fn escape(bytes: &[u8]) -> Vec<u8> {
+    if bytes.is_empty() {
+        return b"%e".to_vec();
+    }
+    let mut out = Vec::new();
+    for &byte in bytes {
+        if is_plain(byte) {
+            out.push(byte);
+        } else {
+            out.push(b'%');
+            out.push(HEX[(byte >> 4) as usize]);
+            out.push(HEX[(byte & 15) as usize]);
+        }
+    }
+    out
+}
+
+/// The word that stands for no value at all.
+pub const NONE: &[u8] = b"%n";
+
+pub fn escape_option(bytes: Option<&[u8]>) -> Vec<u8> {
+    match bytes {
+        Some(bytes) => escape(bytes),
+        None => NONE.to_vec(),
+    }
+}
+
+/// The bytes of a word that `escape` wrote. Anything else is `None`.
+pub fn unescape(word: &[u8]) -> Option<Vec<u8>> {
+    if word == b"%e" {
+        return Some(Vec::new());
+    }
+    if word.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < word.len() {
+        let byte = word[at];
+        if byte == b'%' {
+            if at + 2 >= word.len() {
+                return None;
+            }
+            out.push(hex_digit(word[at + 1])? * 16 + hex_digit(word[at + 2])?);
+            at += 3;
+        } else if is_plain(byte) {
+            out.push(byte);
+            at += 1;
+        } else {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// The value of a word that `escape_option` wrote.
+pub fn unescape_option(word: &[u8]) -> Option<Option<Vec<u8>>> {
+    if word == NONE { Some(None) } else { unescape(word).map(Some) }
+}
+
+/// A decimal number with no sign, or `None` past `u64`.
+pub fn number(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() || bytes.len() > 20 {
+        return None;
+    }
+    let mut value: u64 = 0;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add((byte - b'0') as u64)?;
+    }
+    Some(value)
+}
+
+/// A decimal number with an optional `-`.
+pub fn signed(bytes: &[u8]) -> Option<i64> {
+    match bytes.first() {
+        Some(b'-') => {
+            let value = number(&bytes[1..])?;
+            if value > i64::MAX as u64 { None } else { Some(0 - value as i64) }
+        }
+        _ => {
+            let value = number(bytes)?;
+            if value > i64::MAX as u64 { None } else { Some(value as i64) }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shows_names_without_control_characters() {
+        assert!(display(b"src/main.rt") == "src/main.rt");
+        assert!(display(b"a\x1b[2Jb") == "a\\u{1b}[2Jb");
+        assert!(display(b"line\nbreak") == "line\\u{a}break");
+        assert!(display(&[b'a', 0xff, b'b']) == "a\\xffb");
+        assert!(display("caf\u{e9}".as_bytes()) == "caf\u{e9}");
+        assert!(display("\u{202e}evil".as_bytes()) == "\\u{202e}evil");
+        // A C1 control, and an overlong encoding of `/`.
+        assert!(display(&[0xc2, 0x9b]) == "\\u{9b}");
+        assert!(display(&[0xc0, 0xaf]) == "\\xc0\\xaf");
+        assert!(display(&[0xe2, 0x82]) == "\\xe2\\x82");
+    }
+
+    #[test]
+    fn measures_and_cuts() {
+        assert!(columns("abc") == 3);
+        assert!(columns("\u{65e5}\u{672c}") == 4);
+        assert!(columns("e\u{301}") == 1);
+        assert!(fit("abcdef", 6) == "abcdef");
+        assert!(fit("abcdef", 4) == "abc\u{2026}");
+        assert!(columns(&fit("\u{65e5}\u{672c}\u{8a9e}", 5)) <= 5);
+        assert!(fit("abc", 0) == "");
+    }
+
+    #[test]
+    fn words_round_trip() {
+        for bytes in [&b""[..], b"plain", b"two words", b"100%", b"a\nb", &[0, 255, b'%', b' '], b"%e", b"%n", b"-"] {
+            let word = escape(bytes);
+            assert!(!word.is_empty() && !word.contains(&b' ') && !word.contains(&b'\n'));
+            assert!(unescape(&word).unwrap().as_slice() == bytes);
+        }
+        assert!(unescape_option(&escape_option(None)) == Some(None));
+        assert!(unescape_option(&escape_option(Some(b"%n"))) == Some(Some(b"%n".to_vec())));
+    }
+
+    #[test]
+    fn refuses_bad_words() {
+        for word in [&b""[..], b"%", b"%4", b"%zz", b"a b", b"a\n", b"%4G", &[0xff]] {
+            assert!(unescape(word).is_none());
+        }
+    }
+
+    #[test]
+    fn hex_round_trips() {
+        assert!(hex(&[0, 0xab, 0xff]).as_slice() == b"00abff");
+        assert!(unhex(b"00abff") == Some(vec![0, 0xab, 0xff]));
+        assert!(unhex(b"0").is_none() && unhex(b"0G").is_none() && unhex(b"AB").is_none());
+        assert!(digest(&hex(&[7u8; 32])) == Some([7u8; 32]));
+        assert!(digest(b"00").is_none());
+    }
+
+    #[test]
+    fn reads_numbers() {
+        assert!(number(b"0") == Some(0) && number(b"18446744073709551615") == Some(u64::MAX));
+        assert!(number(b"18446744073709551616").is_none() && number(b"").is_none() && number(b"1a").is_none());
+        assert!(signed(b"-5") == Some(-5) && signed(b"5") == Some(5) && signed(b"-").is_none());
+        assert!(signed(b"9223372036854775808").is_none());
+    }
+}

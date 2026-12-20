@@ -1,0 +1,105 @@
+//! What Amber reads of a Git repository, straight from its files: the checked-out branch, and where
+//! a worktree keeps its Git directory. Amber never runs `git` and never writes Git's history.
+
+#![dialect(Rust)]
+
+/// What `HEAD` names.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Head {
+    /// A branch, by its name under `refs/heads/`.
+    Branch(Vec<u8>),
+    /// Another ref, by its whole name.
+    Ref(Vec<u8>),
+    /// A commit, by the start of its ID.
+    Detached(Vec<u8>),
+}
+
+fn trimmed(content: &[u8]) -> &[u8] {
+    let mut end = content.len();
+    while end > 0 && matches!(content[end - 1], b'\n' | b'\r' | b' ' | b'\t') {
+        end -= 1;
+    }
+    &content[..end]
+}
+
+/// Reads the contents of a `HEAD` file.
+pub fn parse_head(content: &[u8]) -> Option<Head> {
+    let line = trimmed(content);
+    if let Some(name) = line.strip_prefix(b"ref: ") {
+        let name = trimmed(name);
+        if name.is_empty() || name.contains(&b'\n') {
+            return None;
+        }
+        return Some(match name.strip_prefix(b"refs/heads/") {
+            Some(branch) if !branch.is_empty() => Head::Branch(branch.to_vec()),
+            _ => Head::Ref(name.to_vec()),
+        });
+    }
+    if (line.len() == 40 || line.len() == 64) && line.iter().all(|byte| byte.is_ascii_hexdigit()) {
+        return Some(Head::Detached(line[..12].to_vec()));
+    }
+    None
+}
+
+/// The path in a `.git` file of a worktree or a submodule: `gitdir: PATH`.
+pub fn parse_gitfile(content: &[u8]) -> Option<Vec<u8>> {
+    let line = trimmed(content);
+    let path = line.strip_prefix(b"gitdir: ")?;
+    if path.is_empty() || path.contains(&b'\n') || path.contains(&0) {
+        return None;
+    }
+    Some(path.to_vec())
+}
+
+/// `path` from `base`, unless it is absolute. Both are as Git wrote them.
+pub fn resolve(base: &[u8], path: &[u8]) -> Vec<u8> {
+    if path.first() == Some(&b'/') {
+        return path.to_vec();
+    }
+    let mut out = base.to_vec();
+    if out.last() != Some(&b'/') {
+        out.push(b'/');
+    }
+    out.extend_from_slice(path);
+    out
+}
+
+/// Whether an exclude file already has a line for `pattern`.
+pub fn excludes(file: &[u8], pattern: &[u8]) -> bool {
+    file.split(|byte| *byte == b'\n').any(|line| trimmed(line) == pattern)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_head() {
+        assert!(parse_head(b"ref: refs/heads/main\n") == Some(Head::Branch(b"main".to_vec())));
+        assert!(parse_head(b"ref: refs/heads/experiment/concurrent-gc\n") == Some(Head::Branch(b"experiment/concurrent-gc".to_vec())));
+        assert!(parse_head(b"ref: refs/remotes/origin/main\n") == Some(Head::Ref(b"refs/remotes/origin/main".to_vec())));
+        assert!(parse_head(b"0123456789abcdef0123456789abcdef01234567\n") == Some(Head::Detached(b"0123456789ab".to_vec())));
+        assert!(parse_head(b"").is_none());
+        assert!(parse_head(b"ref: \n").is_none());
+        assert!(parse_head(b"not a head").is_none());
+        assert!(parse_head(b"0123").is_none());
+    }
+
+    #[test]
+    fn reads_a_worktrees_gitfile() {
+        assert!(parse_gitfile(b"gitdir: /repo/.git/worktrees/exp\n") == Some(b"/repo/.git/worktrees/exp".to_vec()));
+        assert!(parse_gitfile(b"gitdir: ../.git/modules/x") == Some(b"../.git/modules/x".to_vec()));
+        assert!(parse_gitfile(b"gitdir: ").is_none());
+        assert!(parse_gitfile(b"something else").is_none());
+        assert!(resolve(b"/repo", b"../common").as_slice() == b"/repo/../common");
+        assert!(resolve(b"/repo/", b"/abs").as_slice() == b"/abs");
+    }
+
+    #[test]
+    fn finds_an_exclude_line() {
+        assert!(excludes(b"# comment\n/.amber/\n", b"/.amber/"));
+        assert!(excludes(b"/.amber/  \r\n", b"/.amber/"));
+        assert!(!excludes(b"/.amber/x\n", b"/.amber/"));
+        assert!(!excludes(b"", b"/.amber/"));
+    }
+}

@@ -1,0 +1,699 @@
+//! Activity: the recorded changes of a workspace, grouped for review, and what each group did to
+//! each file.
+//!
+//! A change is one revision of the index. Grouping is presentation: it decides what is shown together
+//! and under which name, and it never decides what may be restored. That comes from a file's recorded
+//! states and from `amber_plan`, which gets a group's evidence only as a `Confidence`.
+
+#![dialect(Rust)]
+
+use amber_plan::evidence::{self, Confidence, Evidence};
+use amber_plan::restore::{self, Current, Decision, Merge};
+
+pub type Digest = [u8; 32];
+
+/// A pause in one actor's changes that starts a new group, in nanoseconds: five minutes.
+pub const GROUP_GAP_NS: i64 = 300 * 1_000_000_000;
+
+/// The longest that one automatic group runs: two hours.
+pub const GROUP_MAX_NS: i64 = 7200 * 1_000_000_000;
+
+/// Changes of one file closer than this are one burst of saves: thirty seconds.
+pub const BURST_NS: i64 = 30 * 1_000_000_000;
+
+/// What a path holds at some moment, as far as history knows.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum State {
+    /// History doesn't say.
+    Unknown,
+    /// No file.
+    Absent,
+    /// A file with these bytes.
+    Present(Digest),
+}
+
+/// What a revision records. The numbers are those of the index.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum What {
+    Captured = 1,
+    Preimaged = 2,
+    Deleted = 3,
+    Departed = 4,
+    Arrived = 5,
+    Overwritten = 6,
+    Truncated = 7,
+}
+
+impl What {
+    pub fn from_number(number: i64) -> What {
+        match number {
+            1 => What::Captured,
+            2 => What::Preimaged,
+            3 => What::Deleted,
+            4 => What::Departed,
+            5 => What::Arrived,
+            6 => What::Overwritten,
+            _ => What::Truncated,
+        }
+    }
+
+    /// Whether the revision's own object is what the path held before it.
+    pub fn holds_before(self) -> bool {
+        matches!(self, What::Preimaged | What::Deleted | What::Departed | What::Overwritten)
+    }
+}
+
+/// One revision.
+#[derive(Clone)]
+pub struct Change {
+    pub id: u64,
+    pub operation: u64,
+    pub what: What,
+    pub path: Vec<u8>,
+    pub time_ns: i64,
+    pub object: Option<Digest>,
+    /// The writer's process name, as procfs gave it. An observation.
+    pub comm: Option<Vec<u8>>,
+    pub pid: Option<u32>,
+    /// For an arrival, the path that the file was renamed from.
+    pub source: Option<Vec<u8>>,
+    /// What the daemon recorded that the path held before this revision. `Unknown` for a revision
+    /// from before Amber recorded it.
+    pub prior: State,
+    /// The registered session whose process tree the writer was in, if the daemon found one.
+    pub session: Option<u64>,
+    /// The restoration that made this change, if one did.
+    pub restore: Option<u64>,
+}
+
+/// What the path held right after the change.
+pub fn after(change: &Change) -> State {
+    match change.what {
+        What::Deleted | What::Departed => State::Absent,
+        _ => match change.object {
+            Some(digest) => State::Present(digest),
+            None => State::Unknown,
+        },
+    }
+}
+
+/// What the path held right before the change. A revision that keeps the earlier bytes says so
+/// itself; any other needs the state that the daemon recorded with it. An earlier revision is no
+/// substitute, since retention may have dropped the ones in between.
+pub fn before(change: &Change) -> State {
+    match change.prior {
+        State::Unknown if change.what.holds_before() => match change.object {
+            Some(digest) => State::Present(digest),
+            None => State::Unknown,
+        },
+        known => known,
+    }
+}
+
+/// A state as the bytes that `amber_plan::restore::relate` compares: none for an absent file, and
+/// otherwise the digest.
+pub fn state_bytes(state: State) -> Vec<u8> {
+    match state {
+        State::Present(digest) => digest.to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+/// Who a group's changes are shown under.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Actor {
+    /// A restoration that Amber applied.
+    Restoration(u64),
+    /// A session that an integration registered, by its number.
+    Registered(u64),
+    /// A process name that procfs gave.
+    Process(Vec<u8>),
+    /// No process was observed.
+    Nobody,
+}
+
+pub fn actor(change: &Change) -> Actor {
+    if let Some(id) = change.restore {
+        return Actor::Restoration(id);
+    }
+    if let Some(id) = change.session {
+        return Actor::Registered(id);
+    }
+    match &change.comm {
+        Some(comm) => Actor::Process(comm.clone()),
+        None => Actor::Nobody,
+    }
+}
+
+/// Changes shown together.
+#[derive(Clone)]
+pub struct Group {
+    pub actor: Actor,
+    /// Indexes into the changes, in order.
+    pub members: Vec<usize>,
+    pub first_ns: i64,
+    pub last_ns: i64,
+}
+
+impl Group {
+    /// The ID of the group's first revision, which names an automatic group.
+    pub fn first_id(&self, changes: &[Change]) -> u64 {
+        changes[self.members[0]].id
+    }
+}
+
+/// Groups changes by actor and time: an actor's changes stay in one group until it pauses for
+/// `gap_ns` or the group has run for `max_ns`. `changes` are in ID order. `skip` marks changes that
+/// are shown elsewhere, such as those of a named session.
+pub fn groups(changes: &[Change], skip: &[bool], gap_ns: i64, max_ns: i64) -> Vec<Group> {
+    let mut out: Vec<Group> = Vec::new();
+    // The open group of each actor, as an index into `out`.
+    let mut open: Vec<(Actor, usize)> = Vec::new();
+    for (index, change) in changes.iter().enumerate() {
+        if skip.get(index).copied().unwrap_or(false) {
+            continue;
+        }
+        let who = actor(change);
+        let slot = open.iter().position(|(it, _)| *it == who);
+        let joined = match slot {
+            Some(slot) => {
+                let group = &mut out[open[slot].1];
+                // A clock that went backwards doesn't split a group.
+                let pause = change.time_ns.saturating_sub(group.last_ns);
+                let length = change.time_ns.saturating_sub(group.first_ns);
+                if pause <= gap_ns && length <= max_ns {
+                    group.members.push(index);
+                    if change.time_ns > group.last_ns {
+                        group.last_ns = change.time_ns;
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            None => false,
+        };
+        if !joined {
+            out.push(Group { actor: who.clone(), members: vec![index], first_ns: change.time_ns, last_ns: change.time_ns });
+            let at = out.len() - 1;
+            match slot {
+                Some(slot) => open[slot].1 = at,
+                None => open.push((who, at)),
+            }
+        }
+    }
+    out
+}
+
+/// Which changes a session covers.
+#[derive(Clone)]
+pub struct Window {
+    pub from_ns: i64,
+    /// The last moment, inclusive. An open session's is the largest time.
+    pub to_ns: i64,
+    /// Only this process name's changes, if set.
+    pub comm: Option<Vec<u8>>,
+    /// Only the changes that the daemon tied to this registered session, if set.
+    pub session: Option<u64>,
+}
+
+/// The indexes of the changes that a window covers.
+pub fn members(changes: &[Change], window: &Window) -> Vec<usize> {
+    let mut out = Vec::new();
+    for (index, change) in changes.iter().enumerate() {
+        if let Some(session) = window.session {
+            // A registered session's changes are its own wherever its clock says they fall.
+            if change.session == Some(session) {
+                out.push(index);
+            }
+            continue;
+        }
+        if change.time_ns < window.from_ns || change.time_ns > window.to_ns {
+            continue;
+        }
+        // A restoration isn't part of the work that a time window names.
+        if change.restore.is_some() {
+            continue;
+        }
+        if let Some(comm) = &window.comm {
+            if change.comm.as_ref() != Some(comm) {
+                continue;
+            }
+        }
+        out.push(index);
+    }
+    out
+}
+
+/// What a group did to one file.
+#[derive(Clone)]
+pub struct FileChange {
+    pub path: Vec<u8>,
+    /// What the path held before the group's first change to it.
+    pub before: State,
+    /// What it held after the group's last change to it.
+    pub after: State,
+    /// How many of the group's revisions are of this path.
+    pub revisions: usize,
+    /// How many bursts of saves those are.
+    pub bursts: usize,
+    pub first_ns: i64,
+    pub last_ns: i64,
+    /// Whether a change from outside the group lies between the group's first and last change to
+    /// the path, so the group's two ends span someone else's work.
+    pub interleaved: bool,
+    /// How many changes from outside the group follow the group's last change to the path.
+    pub later: usize,
+    /// Where the file came from, if the group moved it here.
+    pub moved_from: Option<Vec<u8>>,
+    /// The group's revisions of this path, as indexes into the changes.
+    pub members: Vec<usize>,
+}
+
+impl FileChange {
+    /// Whether the group left the file as it found it.
+    pub fn is_unchanged(&self) -> bool {
+        self.before != State::Unknown && self.before == self.after
+    }
+}
+
+/// What the members did to each path, in path order. `changes` are all the workspace's changes in ID
+/// order, and `members` indexes into them, ascending.
+pub fn files(changes: &[Change], members: &[usize]) -> Vec<FileChange> {
+    let mut is_member = vec![false; changes.len()];
+    for &index in members {
+        is_member[index] = true;
+    }
+    let mut out: Vec<FileChange> = Vec::new();
+    let mut order: Vec<usize> = members.to_vec();
+    order.sort_by(|x, y| changes[*x].path.cmp(&changes[*y].path).then(x.cmp(y)));
+    let mut at = 0;
+    while at < order.len() {
+        let path = &changes[order[at]].path;
+        let mut end = at;
+        while end < order.len() && changes[order[end]].path == *path {
+            end += 1;
+        }
+        let own = &order[at..end];
+        let first = own[0];
+        let last = own[own.len() - 1];
+        let mut interleaved = false;
+        let mut later = 0;
+        for (index, change) in changes.iter().enumerate().skip(first) {
+            if change.path != *path || is_member[index] {
+                continue;
+            }
+            if index < last {
+                interleaved = true;
+            } else {
+                later += 1;
+            }
+        }
+        let mut bursts = 0;
+        let mut previous: Option<i64> = None;
+        for &index in own {
+            let time = changes[index].time_ns;
+            if previous.map(|it| time.saturating_sub(it) > BURST_NS).unwrap_or(true) {
+                bursts += 1;
+            }
+            previous = Some(time);
+        }
+        let moved_from = own.iter().find_map(|index| changes[*index].source.clone());
+        out.push(FileChange {
+            path: path.clone(),
+            before: before(&changes[first]),
+            after: after(&changes[last]),
+            revisions: own.len(),
+            bursts,
+            first_ns: changes[first].time_ns,
+            last_ns: changes[last].time_ns,
+            interleaved,
+            later,
+            moved_from,
+            members: own.to_vec(),
+        });
+        at = end;
+    }
+    out
+}
+
+/// What ties a group's changes to one participant.
+#[derive(Clone)]
+pub enum Basis {
+    /// The workspace is an experiment's, made for this work: every change in it belongs to it.
+    Dedicated,
+    /// An integration registered the session. `connected` and `verified` are what the session's
+    /// record says of the adapter and of its peer.
+    Registration { session: u64, connected: bool, verified: bool },
+    /// A process name that the changes carry.
+    Named(Vec<u8>),
+    /// Only a time window.
+    Timed,
+}
+
+fn evidence_of(change: &Change, basis: &Basis) -> (Evidence, bool, bool, bool) {
+    // The evidence, and then: adapter connected, registration verified, name matches.
+    match basis {
+        Basis::Dedicated => (Evidence::DedicatedWorkspace, false, false, false),
+        Basis::Registration { session, connected, verified } => {
+            if change.session == Some(*session) {
+                (Evidence::AuthenticatedSession, *connected, *verified, false)
+            } else {
+                (Evidence::Temporal, false, false, false)
+            }
+        }
+        Basis::Named(comm) => {
+            if change.comm.as_ref() == Some(comm) {
+                (Evidence::ProcessObserved, false, false, true)
+            } else {
+                (Evidence::Temporal, false, false, false)
+            }
+        }
+        Basis::Timed => (Evidence::Temporal, false, false, false),
+    }
+}
+
+/// The confidence that the given changes support, taken together. `apart` says that something else
+/// is known to separate them, such as another writer's change between them.
+pub fn confidence(changes: &[Change], members: &[usize], basis: &Basis, apart: bool) -> Confidence {
+    let mut each: Vec<Confidence> = Vec::new();
+    let mut one = !apart;
+    let mut first: Option<Actor> = None;
+    for &index in members {
+        let change = &changes[index];
+        let (found, connected, verified, named) = evidence_of(change, basis);
+        each.push(evidence::classify(found, connected, verified, false, named, false));
+        // A dedicated workspace's changes are its own whoever wrote them. Otherwise one participant
+        // means one actor.
+        if !matches!(basis, Basis::Dedicated) {
+            let who = match (basis, &change.comm) {
+                // A session by name takes one name as one participant.
+                (Basis::Named(_), Some(comm)) => Actor::Process(comm.clone()),
+                (Basis::Named(_), None) => Actor::Nobody,
+                _ => actor(change),
+            };
+            match &first {
+                Some(it) if *it != who => one = false,
+                Some(_) => {}
+                None => first = Some(who),
+            }
+        }
+    }
+    evidence::group(&each, one)
+}
+
+/// What Amber offers for one file of a group, given what the file holds now and what a merge of the
+/// inverse change gave. See `amber_plan::restore::decide`.
+pub fn decide(
+    file: &FileChange,
+    confidence: Confidence,
+    current: State,
+    same_workspace: bool,
+    coverage_complete: bool,
+    changed_outside: bool,
+    merge: Merge,
+) -> Decision {
+    let before_known = file.before != State::Unknown && file.after != State::Unknown && current != State::Unknown;
+    let related = if before_known {
+        restore::relate(&state_bytes(current), &state_bytes(file.before), &state_bytes(file.after))
+    } else {
+        Current::Differs
+    };
+    restore::decide(confidence, same_workspace, before_known, coverage_complete, changed_outside, related, merge)
+}
+
+/// The parent's PID from `/proc/PID/stat`, field 4. As for the start time, the fields are counted
+/// from the last `)`, since the name may hold spaces and parentheses.
+pub fn parent_pid(stat: &[u8]) -> Option<u32> {
+    let close = stat.iter().rposition(|byte| *byte == b')')?;
+    let field = stat[close + 1..].split(|byte| *byte == b' ').filter(|part| !part.is_empty()).nth(1)?;
+    let value = crate::text::number(field)?;
+    if value > u32::MAX as u64 { None } else { Some(value as u32) }
+}
+
+/// How a process name is shown. A profile is a label for a name that procfs gave: it identifies no
+/// application, and a process can take any name.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Profile {
+    /// A command-line coding agent's usual process name.
+    AgentName,
+    /// An interactive editor's.
+    EditorName,
+    /// A build tool's, a formatter's or a version-control client's.
+    ToolName,
+    /// Anything else.
+    OtherName,
+}
+
+pub fn profile(comm: &[u8]) -> Profile {
+    const AGENTS: [&[u8]; 10] = [b"codex", b"claude", b"aider", b"gemini", b"goose", b"opencode", b"cursor-agent", b"amp", b"copilot", b"crush"];
+    const EDITORS: [&[u8]; 14] =
+        [b"vim", b"nvim", b"vi", b"nano", b"emacs", b"code", b"hx", b"helix", b"kate", b"gedit", b"subl", b"zed", b"micro", b"kak"];
+    const TOOLS: [&[u8]; 16] = [
+        b"git", b"cargo", b"rustfmt", b"prettier", b"make", b"bazel", b"npm", b"node", b"python", b"python3", b"go", b"gofmt", b"sed", b"patch", b"cp",
+        b"rsync",
+    ];
+    if AGENTS.contains(&comm) {
+        Profile::AgentName
+    } else if EDITORS.contains(&comm) {
+        Profile::EditorName
+    } else if TOOLS.contains(&comm) {
+        Profile::ToolName
+    } else {
+        Profile::OtherName
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECOND: i64 = 1_000_000_000;
+
+    fn digest(byte: u8) -> Digest {
+        [byte; 32]
+    }
+
+    fn change(id: u64, what: What, path: &[u8], seconds: i64, object: u8, comm: Option<&[u8]>, prior: State) -> Change {
+        Change {
+            id,
+            operation: id,
+            what,
+            path: path.to_vec(),
+            time_ns: seconds * SECOND,
+            object: Some(digest(object)),
+            comm: comm.map(|it| it.to_vec()),
+            pid: Some(100),
+            source: None,
+            prior,
+            session: None,
+            restore: None,
+        }
+    }
+
+    fn all(changes: &[Change]) -> Vec<Group> {
+        groups(changes, &[], GROUP_GAP_NS, GROUP_MAX_NS)
+    }
+
+    #[test]
+    fn reads_states_from_revisions() {
+        let created = change(1, What::Captured, b"a", 0, 1, None, State::Absent);
+        assert!(before(&created) == State::Absent && after(&created) == State::Present(digest(1)));
+        let deleted = change(2, What::Deleted, b"a", 0, 1, None, State::Present(digest(1)));
+        assert!(before(&deleted) == State::Present(digest(1)) && after(&deleted) == State::Absent);
+        // A revision from before Amber recorded prior states: a preimage still says what it held, and
+        // a capture doesn't.
+        let old_preimage = change(3, What::Preimaged, b"a", 0, 2, None, State::Unknown);
+        assert!(before(&old_preimage) == State::Present(digest(2)));
+        let old_capture = change(4, What::Captured, b"a", 0, 3, None, State::Unknown);
+        assert!(before(&old_capture) == State::Unknown);
+        assert!(state_bytes(State::Absent).is_empty() && state_bytes(State::Present(digest(7))).len() == 32);
+    }
+
+    #[test]
+    fn groups_by_actor_and_pause() {
+        let changes = vec![
+            change(1, What::Captured, b"a", 0, 1, Some(b"codex"), State::Absent),
+            change(2, What::Captured, b"b", 10, 2, Some(b"vim"), State::Absent),
+            change(3, What::Captured, b"a", 200, 3, Some(b"codex"), State::Present(digest(1))),
+            // Five minutes and a second after codex's last change.
+            change(4, What::Captured, b"a", 501, 4, Some(b"codex"), State::Present(digest(3))),
+            change(5, What::Captured, b"c", 502, 5, None, State::Absent),
+        ];
+        let found = all(&changes);
+        assert!(found.len() == 4);
+        assert!(found[0].actor == Actor::Process(b"codex".to_vec()) && found[0].members == vec![0, 2]);
+        assert!(found[1].actor == Actor::Process(b"vim".to_vec()) && found[1].members == vec![1]);
+        assert!(found[2].members == vec![3] && found[2].first_id(&changes) == 4);
+        assert!(found[3].actor == Actor::Nobody);
+        // Exactly five minutes is still the same group.
+        let edge = vec![
+            change(1, What::Captured, b"a", 0, 1, Some(b"x"), State::Absent),
+            change(2, What::Captured, b"a", 300, 2, Some(b"x"), State::Present(digest(1))),
+        ];
+        assert!(all(&edge).len() == 1);
+    }
+
+    #[test]
+    fn ends_a_group_after_two_hours() {
+        let mut changes = Vec::new();
+        for i in 0..40u64 {
+            changes.push(change(i + 1, What::Captured, b"a", i as i64 * 240, i as u8, Some(b"x"), State::Absent));
+        }
+        // Every four minutes for 156 minutes: one group to two hours, then another.
+        let found = all(&changes);
+        assert!(found.len() == 2);
+        assert!(found[0].last_ns - found[0].first_ns <= GROUP_MAX_NS);
+        assert!(found[0].members.len() + found[1].members.len() == 40);
+    }
+
+    #[test]
+    fn keeps_restorations_and_sessions_apart() {
+        let mut restored = change(2, What::Captured, b"a", 5, 1, Some(b"amber"), State::Present(digest(2)));
+        restored.restore = Some(9);
+        let mut registered = change(3, What::Captured, b"b", 6, 3, Some(b"amber"), State::Absent);
+        registered.session = Some(4);
+        let changes = vec![change(1, What::Captured, b"a", 0, 2, Some(b"amber"), State::Absent), restored, registered];
+        let found = all(&changes);
+        assert!(found.len() == 3);
+        assert!(found[1].actor == Actor::Restoration(9) && found[2].actor == Actor::Registered(4));
+        // Changes that a session shows are left out.
+        assert!(groups(&changes, &[true, false, true], GROUP_GAP_NS, GROUP_MAX_NS).len() == 1);
+        // A clock that steps back doesn't panic or split.
+        let back = vec![
+            change(1, What::Captured, b"a", 100, 1, Some(b"x"), State::Absent),
+            change(2, What::Captured, b"a", 50, 2, Some(b"x"), State::Present(digest(1))),
+        ];
+        let found = all(&back);
+        assert!(found.len() == 1 && found[0].last_ns == 100 * SECOND);
+    }
+
+    #[test]
+    fn selects_a_windows_changes() {
+        let mut tied = change(4, What::Captured, b"d", 999, 4, Some(b"node"), State::Absent);
+        tied.session = Some(7);
+        let mut restored = change(5, What::Captured, b"a", 20, 1, Some(b"amber"), State::Absent);
+        restored.restore = Some(1);
+        let changes = vec![
+            change(1, What::Captured, b"a", 10, 1, Some(b"codex"), State::Absent),
+            change(2, What::Captured, b"b", 20, 2, Some(b"vim"), State::Absent),
+            change(3, What::Captured, b"c", 30, 3, Some(b"codex"), State::Absent),
+            tied,
+            restored,
+        ];
+        let window = |from: i64, to: i64, comm: Option<&[u8]>, session| Window {
+            from_ns: from * SECOND,
+            to_ns: to * SECOND,
+            comm: comm.map(|it| it.to_vec()),
+            session,
+        };
+        assert!(members(&changes, &window(10, 30, None, None)) == vec![0, 1, 2]);
+        assert!(members(&changes, &window(11, 29, None, None)) == vec![1]);
+        assert!(members(&changes, &window(0, 100, Some(b"codex"), None)) == vec![0, 2]);
+        assert!(members(&changes, &window(0, 0, None, Some(7))) == vec![3]);
+        assert!(members(&changes, &window(40, 50, None, None)).is_empty());
+    }
+
+    #[test]
+    fn sums_a_groups_changes_per_file() {
+        let changes = vec![
+            change(1, What::Preimaged, b"src/a", 0, 1, Some(b"codex"), State::Present(digest(1))),
+            change(2, What::Captured, b"src/a", 1, 2, Some(b"codex"), State::Present(digest(1))),
+            change(3, What::Captured, b"src/b", 2, 3, Some(b"codex"), State::Absent),
+            change(4, What::Captured, b"src/a", 3, 4, Some(b"vim"), State::Present(digest(2))),
+            change(5, What::Captured, b"src/a", 100, 5, Some(b"codex"), State::Present(digest(4))),
+            change(6, What::Deleted, b"src/b", 101, 3, Some(b"codex"), State::Present(digest(3))),
+            change(7, What::Captured, b"src/a", 200, 6, Some(b"vim"), State::Present(digest(5))),
+        ];
+        let codex = members(&changes, &Window { from_ns: 0, to_ns: i64::MAX, comm: Some(b"codex".to_vec()), session: None });
+        let found = files(&changes, &codex);
+        assert!(found.len() == 2);
+        let a = &found[0];
+        assert!(a.path.as_slice() == b"src/a" && a.revisions == 3 && a.bursts == 2);
+        assert!(a.before == State::Present(digest(1)) && a.after == State::Present(digest(5)));
+        // vim's change at 3 lies between codex's, and the one at 200 follows them.
+        assert!(a.interleaved && a.later == 1);
+        let b = &found[1];
+        // Created and then deleted: the group left it as it found it.
+        assert!(b.before == State::Absent && b.after == State::Absent && b.is_unchanged());
+        assert!(!b.interleaved && b.later == 0);
+        assert!(files(&changes, &[]).is_empty());
+    }
+
+    #[test]
+    fn confirms_only_what_the_evidence_supports() {
+        let mut tied = change(1, What::Captured, b"a", 0, 1, Some(b"node"), State::Absent);
+        tied.session = Some(3);
+        let mut tied_too = change(2, What::Captured, b"b", 1, 2, Some(b"node"), State::Absent);
+        tied_too.session = Some(3);
+        let untied = change(3, What::Captured, b"c", 2, 3, Some(b"node"), State::Absent);
+        let changes = vec![tied, tied_too, untied];
+        let registered = Basis::Registration { session: 3, connected: true, verified: true };
+        assert!(matches!(confidence(&changes, &[0, 1], &registered, false), Confidence::Confirmed));
+        // A change that the daemon didn't tie to the session isn't confirmed by being near it.
+        assert!(!matches!(confidence(&changes, &[0, 1, 2], &registered, false), Confidence::Confirmed));
+        // Nor is anything, once the adapter's peer wasn't verified, or another writer came between.
+        let unverified = Basis::Registration { session: 3, connected: true, verified: false };
+        assert!(matches!(confidence(&changes, &[0, 1], &unverified, false), Confidence::Observed));
+        assert!(matches!(confidence(&changes, &[0, 1], &registered, true), Confidence::Mixed));
+        // A name is an observation, and a time window alone is nothing.
+        assert!(matches!(confidence(&changes, &[0, 1, 2], &Basis::Named(b"node".to_vec()), false), Confidence::Observed));
+        assert!(matches!(confidence(&changes, &[0, 1, 2], &Basis::Named(b"codex".to_vec()), false), Confidence::Unattributed));
+        assert!(matches!(confidence(&changes, &[0, 1, 2], &Basis::Timed, false), Confidence::Unattributed));
+        assert!(matches!(confidence(&changes, &[], &registered, false), Confidence::Unattributed));
+        // A dedicated workspace confirms its changes whoever wrote them.
+        assert!(matches!(confidence(&changes, &[0, 1, 2], &Basis::Dedicated, false), Confidence::Confirmed));
+    }
+
+    #[test]
+    fn decides_per_file() {
+        let file = FileChange {
+            path: b"a".to_vec(),
+            before: State::Present(digest(1)),
+            after: State::Present(digest(2)),
+            revisions: 1,
+            bursts: 1,
+            first_ns: 0,
+            last_ns: 0,
+            interleaved: false,
+            later: 0,
+            moved_from: None,
+            members: vec![0],
+        };
+        let ask = |confidence, current, merge| decide(&file, confidence, current, true, true, false, merge);
+        assert!(matches!(ask(Confidence::Confirmed, State::Present(digest(2)), Merge::Unmergeable), Decision::Exact));
+        assert!(matches!(ask(Confidence::Observed, State::Present(digest(2)), Merge::Unmergeable), Decision::Review));
+        assert!(matches!(ask(Confidence::Confirmed, State::Present(digest(1)), Merge::Unmergeable), Decision::AlreadyRestored));
+        assert!(matches!(ask(Confidence::Confirmed, State::Present(digest(9)), Merge::Clean), Decision::Merged));
+        assert!(matches!(ask(Confidence::Confirmed, State::Present(digest(9)), Merge::Overlapping), Decision::Conflict));
+        assert!(matches!(ask(Confidence::Confirmed, State::Absent, Merge::Unmergeable), Decision::Conflict));
+        assert!(matches!(ask(Confidence::Confirmed, State::Unknown, Merge::Clean), Decision::MissingHistory));
+        let mut unknown = file.clone();
+        unknown.before = State::Unknown;
+        assert!(matches!(decide(&unknown, Confidence::Confirmed, State::Present(digest(2)), true, true, false, Merge::Clean), Decision::MissingHistory));
+        assert!(matches!(decide(&file, Confidence::Confirmed, State::Present(digest(2)), false, true, false, Merge::Clean), Decision::OtherWorkspace));
+        assert!(matches!(decide(&file, Confidence::Confirmed, State::Present(digest(2)), true, false, false, Merge::Clean), Decision::Review));
+        assert!(matches!(decide(&file, Confidence::Confirmed, State::Present(digest(2)), true, true, true, Merge::Clean), Decision::Review));
+        // A file that the group created, and that is still as the group left it.
+        let mut created = file.clone();
+        created.before = State::Absent;
+        assert!(matches!(decide(&created, Confidence::Confirmed, State::Present(digest(2)), true, true, false, Merge::Unmergeable), Decision::Exact));
+        assert!(matches!(decide(&created, Confidence::Confirmed, State::Absent, true, true, false, Merge::Unmergeable), Decision::AlreadyRestored));
+    }
+
+    #[test]
+    fn reads_a_parent_pid() {
+        assert!(parent_pid(b"1234 (a) b (c) S 77 1234 1234 0") == Some(77));
+        assert!(parent_pid(b"1 (init) S 0 1 1") == Some(0));
+        assert!(parent_pid(b"12 (x)").is_none());
+        assert!(parent_pid(b"12 (x) S -1 0").is_none());
+        assert!(parent_pid(b"nothing").is_none());
+    }
+
+    #[test]
+    fn labels_names_without_trusting_them() {
+        assert!(profile(b"codex") == Profile::AgentName && profile(b"nvim") == Profile::EditorName);
+        assert!(profile(b"git") == Profile::ToolName && profile(b"Codex") == Profile::OtherName);
+        assert!(profile(b"") == Profile::OtherName);
+    }
+}
