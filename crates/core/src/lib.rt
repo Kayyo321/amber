@@ -1,0 +1,20 @@
+//! Amber's pure planners. Nothing in this crate makes a system call, so each function is a plain
+//! computation over bytes and numbers. The daemon decides what to do by asking these functions. `control`
+//! and `mountinfo` are formats: the control socket's lines, and the kernel's mount table.
+
+#![targets("x86_64-linux")]
+
+pub mod coalesce;
+pub mod control;
+pub mod filesystems;
+pub mod gc;
+pub mod ignore;
+pub mod mountinfo;
+pub mod names;
+pub mod nodes;
+pub mod paths;
+pub mod procfs;
+pub mod retention;
+pub mod route;
+pub mod timefmt;
+pub mod views;

@@ -1,0 +1,87 @@
+//! Reading `/proc/self/mountinfo`, so `amber unmount --mountpoint DIR` can find the daemon serving DIR.
+//! An Amber mount's source is its state directory, so the control socket is `SOURCE/control`.
+//!
+//! Each line is `ID PARENT MAJ:MIN ROOT MOUNTPOINT OPTIONS [OPTIONAL...] - FSTYPE SOURCE SUPER`. The
+//! kernel writes a space, tab, newline or backslash in a field as `\` and three octal digits.
+
+/// Amber's filesystem type, as the kernel lists it.
+pub const FSTYPE: &[u8] = b"fuse.amber";
+
+/// A field with its octal escapes decoded. A `\` that isn't followed by three octal digits stays.
+pub fn unescape(field: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < field.len() {
+        if field[i] == b'\\' && i + 3 < field.len() {
+            let a = field[i + 1];
+            let b = field[i + 2];
+            let c = field[i + 3];
+            if a >= b'0' && a <= b'3' && b >= b'0' && b <= b'7' && c >= b'0' && c <= b'7' {
+                out.push((a - b'0') * 64 + (b - b'0') * 8 + (c - b'0'));
+                i += 4;
+                continue;
+            }
+        }
+        out.push(field[i]);
+        i += 1;
+    }
+    out
+}
+
+/// The source of the last mount at `mountpoint` whose type is `fstype`. A later line is a later
+/// mount, which hides the ones before it at the same place.
+pub fn find_source(table: &[u8], mountpoint: &[u8], fstype: &[u8]) -> Option<Vec<u8>> {
+    let mut found = None;
+    for line in table.split(|byte| *byte == b'\n') {
+        let fields: Vec<&[u8]> = line.split(|byte| *byte == b' ').collect();
+        if fields.len() < 10 {
+            continue;
+        }
+        let separator = match fields.iter().skip(6).position(|field| *field == b"-") {
+            Some(it) => it + 6,
+            None => continue,
+        };
+        if separator + 2 >= fields.len() {
+            continue;
+        }
+        if unescape(fields[4]) == mountpoint {
+            found = if fields[separator + 1] == fstype {
+                Some(unescape(fields[separator + 2]))
+            } else {
+                None
+            };
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_escapes() {
+        assert!(unescape(b"/a\\040b\\134c") == b"/a b\\c".to_vec());
+        assert!(unescape(b"/a\\04") == b"/a\\04".to_vec());
+        assert!(unescape(b"/a\\9xx") == b"/a\\9xx".to_vec());
+        assert!(unescape(b"\\") == b"\\".to_vec());
+    }
+
+    #[test]
+    fn a_different_mount_can_hide_amber() {
+        let table = b"22 1 0:60 / /mnt rw - fuse.amber /state rw\n23 22 0:61 / /mnt rw - tmpfs tmpfs rw\n";
+        assert!(find_source(table, b"/mnt", FSTYPE).is_none());
+    }
+
+    #[test]
+    fn finds_the_last_amber_mount() {
+        let table = b"22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n\
+40 22 0:50 / /mnt/my\\040src rw,nosuid,nodev,noexec shared:30 - fuse.amber /home/u/.local/state/amber/old rw,user_id=0\n\
+41 40 0:51 / /mnt/my\\040src rw,nosuid - fuse.amber /home/u/.local/state/amber/new rw,user_id=0\n\
+42 22 0:52 / /mnt/other rw - fuse.sshfs host:/ rw\n";
+        assert!(find_source(table, b"/mnt/my src", FSTYPE) == Some(b"/home/u/.local/state/amber/new".to_vec()));
+        assert!(find_source(table, b"/mnt/other", FSTYPE) == None);
+        assert!(find_source(table, b"/mnt/none", FSTYPE) == None);
+        assert!(find_source(b"short line\n", b"/", FSTYPE) == None);
+    }
+}

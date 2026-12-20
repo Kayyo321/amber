@@ -1,0 +1,14 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# The FUSE wire format on /dev/fuse: bounded decoding of requests and encoding of replies.
+# No libfuse3: Amber reads and writes the kernel's frames itself.
+rattle_library(
+    name = "amber_wire",
+    visibility = ["//visibility:public"],
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "amber_wire_test",
+    crate = ":amber_wire",
+)

@@ -1,0 +1,25 @@
+//! The FUSE kernel protocol, as Linux defines it in `include/uapi/linux/fuse.h`. Each request that the
+//! daemon reads from `/dev/fuse` is one frame: a 40-byte header and a body. Decoding checks every length
+//! against the frame, so a malformed frame gives an error and never reads past its end.
+
+#![targets("x86_64-linux")]
+
+pub mod decode;
+pub mod encode;
+pub mod opcode;
+
+/// The protocol's major version.
+pub const MAJOR: u32 = 7;
+/// The oldest minor version that Amber accepts, and the one that it speaks.
+pub const MINOR: u32 = 31;
+
+/// The size of a request's header.
+pub const IN_HEADER_LEN: usize = 40;
+/// The size of a reply's header.
+pub const OUT_HEADER_LEN: usize = 16;
+
+/// The largest write that Amber accepts, which it tells the kernel at INIT.
+pub const MAX_WRITE: u32 = 0x2_0000;
+/// The size of the buffer for reading one request. The kernel wants room for the largest write and a
+/// page more.
+pub const BUFFER_LEN: usize = 0x2_1000;

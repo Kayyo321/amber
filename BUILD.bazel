@@ -1,0 +1,5 @@
+alias(
+    name = "amber",
+    actual = "//crates/daemon:amber",
+    visibility = ["//visibility:public"],
+)

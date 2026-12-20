@@ -1,0 +1,125 @@
+//! Absolute paths, as byte strings, for checking that the backing tree, the state directory and the
+//! mountpoint don't overlap. This is lexical only. The daemon first resolves each path through the
+//! kernel, so these are canonical paths, and lexical checks of them are not a confinement proof.
+
+use crate::names;
+
+/// Splits an absolute path into its components. It refuses a path that isn't absolute, has an empty
+/// component other than a trailing one, or has a `.` or `..` component. `/` has no components.
+#[total]
+pub fn components(path: &[u8]) -> Option<Vec<Vec<u8>>>
+    ensures { result ≡ specs.split path.now }
+{
+    let rest = match path {
+        [b'/', rest @ ..] => rest,
+        _ => return None,
+    };
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    let mut part: Vec<u8> = Vec::new();
+    for &byte in rest {
+        if byte == b'/' {
+            if !names::is_valid_name(&part) {
+                return None;
+            }
+            parts.push(part);
+            part = Vec::new();
+        } else {
+            part.push(byte);
+        }
+    }
+    if part.len() > 0 {
+        if !names::is_valid_name(&part) {
+            return None;
+        }
+        parts.push(part);
+    }
+    Some(parts)
+}
+
+/// Whether the components `outer` are a prefix of `inner`, so that `inner` is `outer` or below it.
+#[total]
+pub fn contains(outer: &[Vec<u8>], inner: &[Vec<u8>]) -> bool
+    ensures { result ≡ specs.is_prefix outer.now inner.now }
+{
+    inner.starts_with(outer)
+}
+
+/// Whether two paths are the same or one is below the other.
+#[total]
+pub fn overlaps(a: &[Vec<u8>], b: &[Vec<u8>]) -> bool
+    ensures { result ≡ (specs.is_prefix a.now b.now || specs.is_prefix b.now a.now) }
+{
+    contains(a, b) || contains(b, a)
+}
+
+/// Why three locations can't be used together.
+#[derive(Clone, Copy)]
+pub enum LayoutError {
+    NotAbsolute,
+    BackingAndState,
+    BackingAndMountpoint,
+    StateAndMountpoint,
+}
+
+/// Checks that the backing tree, the state directory and the mountpoint are three distinct absolute
+/// paths, none inside another.
+pub fn check_layout(backing: &[u8], state: &[u8], mountpoint: &[u8]) -> Result<(), LayoutError>
+    ensures {
+        result ≡ Ok tt
+        → (b s m : List (List ℕ))
+        → specs.split backing.now ≡ Some b → specs.split state.now ≡ Some s → specs.split mountpoint.now ≡ Some m
+        → (specs.is_prefix b s ≡ false) × (specs.is_prefix s b ≡ false)
+          × (specs.is_prefix b m ≡ false) × (specs.is_prefix m b ≡ false)
+          × (specs.is_prefix s m ≡ false) × (specs.is_prefix m s ≡ false)
+    }
+{
+    let backing = match components(backing) {
+        Some(it) => it,
+        None => return Err(LayoutError::NotAbsolute),
+    };
+    let state = match components(state) {
+        Some(it) => it,
+        None => return Err(LayoutError::NotAbsolute),
+    };
+    let mountpoint = match components(mountpoint) {
+        Some(it) => it,
+        None => return Err(LayoutError::NotAbsolute),
+    };
+    if overlaps(&backing, &state) {
+        return Err(LayoutError::BackingAndState);
+    }
+    if overlaps(&backing, &mountpoint) {
+        return Err(LayoutError::BackingAndMountpoint);
+    }
+    if overlaps(&state, &mountpoint) {
+        return Err(LayoutError::StateAndMountpoint);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_absolute_paths() {
+        assert!(matches!(components(b"/"), Some(ref parts) if parts.len() == 0));
+        assert!(matches!(components(b"/a/b"), Some(ref parts) if parts.len() == 2));
+        assert!(matches!(components(b"/a/b/"), Some(ref parts) if parts.len() == 2));
+        assert!(components(b"a/b").is_none());
+        assert!(components(b"").is_none());
+        assert!(components(b"/a//b").is_none());
+        assert!(components(b"/a/../b").is_none());
+        assert!(components(b"/a/./b").is_none());
+    }
+
+    #[test]
+    fn finds_overlaps_by_component() {
+        assert!(check_layout(b"/home/u/src", b"/home/u/.local/state/amber/1", b"/mnt/src").is_ok());
+        assert!(matches!(check_layout(b"/home/u/src", b"/home/u/src/.state", b"/mnt"), Err(LayoutError::BackingAndState)));
+        assert!(matches!(check_layout(b"/home/u/src", b"/var/a", b"/home/u"), Err(LayoutError::BackingAndMountpoint)));
+        assert!(matches!(check_layout(b"/a", b"/b", b"/b"), Err(LayoutError::StateAndMountpoint)));
+        assert!(check_layout(b"/home/u/src", b"/home/u/src2", b"/home/u/sr").is_ok());
+        assert!(matches!(check_layout(b"relative", b"/b", b"/c"), Err(LayoutError::NotAbsolute)));
+    }
+}

@@ -1,0 +1,6 @@
+pub use Rattle.std.specs.System.Linux as linux
+from RattleLinuxSignatures.Signatures use first_word as read_word
+from RattleGenerated.Prelude use List, [], ℕ, ◌∷◌
+
+abbrev pub first_word : List ℕ → ℕ
+first_word bytes = read_word [ bytes ] 0

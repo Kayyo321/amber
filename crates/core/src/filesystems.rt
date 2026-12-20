@@ -1,0 +1,106 @@
+//! Where the backing tree and the state directory may live, and whether a state directory belongs to
+//! the backing tree being mounted. Section 1 of the spec asks for local filesystems with the rename,
+//! locking and sync semantics that capture relies on. A network filesystem can't promise them, and a
+//! FUSE filesystem can be Amber itself, so both are refused by their `statfs` magic numbers.
+
+pub const NFS: u64 = 0x6969;
+pub const SMB: u64 = 0x517b;
+pub const CIFS: u64 = 0xff53_4d42;
+pub const SMB2: u64 = 0xfe53_4d42;
+pub const CEPH: u64 = 0x00c3_6400;
+pub const AFS: u64 = 0x5346_414f;
+pub const KAFS: u64 = 0x6b41_4653;
+pub const CODA: u64 = 0x7375_7245;
+pub const V9FS: u64 = 0x0102_1997;
+pub const NCP: u64 = 0x564c;
+pub const OCFS2: u64 = 0x7461_636f;
+pub const GFS2: u64 = 0x0116_1970;
+pub const LUSTRE: u64 = 0x0bd0_0bd0;
+pub const FUSE: u64 = 0x6573_5546;
+
+const NETWORK: [u64; 12] = [SMB, CIFS, SMB2, CEPH, AFS, KAFS, CODA, V9FS, NCP, OCFS2, GFS2, LUSTRE];
+
+#[derive(Clone, Copy)]
+pub enum Refusal {
+    /// A network or cluster filesystem.
+    Network,
+    /// A FUSE filesystem, which may be another Amber mount.
+    Fuse,
+}
+
+/// Why a filesystem with `statfs` type `magic` can't hold the backing tree or the state, if it can't.
+#[total]
+pub fn refusal(magic: u64) -> Option<Refusal>
+    ensures { result ≡ None → (magic ≢ types.filesystems-FUSE) × (magic ≢ types.filesystems-NFS) }
+{
+    if magic == FUSE {
+        return Some(Refusal::Fuse);
+    }
+    if magic == NFS {
+        return Some(Refusal::Network);
+    }
+    for kind in NETWORK {
+        if kind == magic {
+            return Some(Refusal::Network);
+        }
+    }
+    None
+}
+
+/// A directory's identity: its filesystem's ID from `statfs` and its inode number. The filesystem ID
+/// stays the same across reboots on local filesystems, where a device number may not.
+#[derive(Clone, Copy)]
+pub struct Identity {
+    pub fsid: u64,
+    pub ino: u64,
+}
+
+#[derive(Clone, Copy)]
+pub enum Belonging {
+    /// Nothing is recorded yet: this is the state directory's first mount.
+    First,
+    Same,
+    /// The same directory, reached by another path. It was moved or renamed.
+    Moved,
+    /// Another directory. Mounting it would mix two trees' histories.
+    Other,
+}
+
+/// Whether the state directory, which recorded `stored`, belongs to the backing tree `now` at `path`.
+#[total]
+pub fn belongs(stored: Option<(Identity, &[u8])>, now: Identity, path: &[u8]) -> Belonging
+    ensures { (stored ≡ None) ↔ (result ≡ types.filesystems-Belonging.First) }
+{
+    match stored {
+        None => Belonging::First,
+        Some((identity, _)) if identity.fsid != now.fsid || identity.ino != now.ino => Belonging::Other,
+        Some((_, recorded)) if recorded == path => Belonging::Same,
+        Some(_) => Belonging::Moved,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_network_and_fuse() {
+        assert!(matches!(refusal(NFS), Some(Refusal::Network)));
+        assert!(matches!(refusal(CIFS), Some(Refusal::Network)));
+        assert!(matches!(refusal(FUSE), Some(Refusal::Fuse)));
+        // ext4, btrfs, xfs and tmpfs.
+        for local in [0xef53, 0x9123_683e, 0x5846_5342, 0x0102_1994] {
+            assert!(refusal(local).is_none());
+        }
+    }
+
+    #[test]
+    fn knows_its_backing_tree() {
+        let here = Identity { fsid: 7, ino: 42 };
+        assert!(matches!(belongs(None, here, b"/src"), Belonging::First));
+        assert!(matches!(belongs(Some((here, b"/src")), here, b"/src"), Belonging::Same));
+        assert!(matches!(belongs(Some((here, b"/old")), here, b"/src"), Belonging::Moved));
+        assert!(matches!(belongs(Some((Identity { fsid: 7, ino: 43 }, b"/src")), here, b"/src"), Belonging::Other));
+        assert!(matches!(belongs(Some((Identity { fsid: 8, ino: 42 }, b"/src")), here, b"/src"), Belonging::Other));
+    }
+}

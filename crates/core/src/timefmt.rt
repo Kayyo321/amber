@@ -1,0 +1,133 @@
+//! UTC calendar names for timestamps, for the history views' directories. Times are nanoseconds since
+//! the Unix epoch, as signed numbers, so a clock before 1970 still has a name.
+
+const NANOS_PER_SECOND: i64 = 1_000_000_000;
+const SECONDS_PER_DAY: i64 = 86_400;
+
+/// A UTC date and time.
+#[derive(Clone, Copy)]
+pub struct Civil {
+    pub year: i64,
+    pub month: u32,
+    pub day: u32,
+    pub hour: u32,
+    pub minute: u32,
+    pub second: u32,
+    pub nanos: u32,
+}
+
+/// The UTC date and time of `ns` nanoseconds after the epoch, by Howard Hinnant's `civil_from_days`.
+pub fn civil(ns: i64) -> Civil {
+    let seconds = ns.div_euclid(NANOS_PER_SECOND);
+    let nanos = ns.rem_euclid(NANOS_PER_SECOND) as u32;
+    let days = seconds.div_euclid(SECONDS_PER_DAY);
+    let of_day = seconds.rem_euclid(SECONDS_PER_DAY);
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
+
+    Civil {
+        year,
+        month,
+        day,
+        hour: (of_day / 3600) as u32,
+        minute: (of_day % 3600 / 60) as u32,
+        second: (of_day % 60) as u32,
+        nanos,
+    }
+}
+
+/// Appends `value` in decimal, with zeros in front to at least `width` digits.
+pub fn push_padded(out: &mut Vec<u8>, value: u64, width: usize) {
+    let mut digits = Vec::new();
+    let mut rest = value;
+    loop {
+        digits.push(b'0' + (rest % 10) as u8);
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    while digits.len() < width {
+        digits.push(b'0');
+    }
+    while let Some(digit) = digits.pop() {
+        out.push(digit);
+    }
+}
+
+fn year_name(year: i64) -> Vec<u8> {
+    let mut out = Vec::new();
+    if year < 0 {
+        out.push(b'-');
+    }
+    push_padded(&mut out, year.unsigned_abs(), 4);
+    out
+}
+
+/// The three directory names of a time's UTC date: year, month and day, as `2026`, `12`, `20`.
+pub fn date_dirs(ns: i64) -> [Vec<u8>; 3] {
+    let it = civil(ns);
+    let mut month = Vec::new();
+    push_padded(&mut month, it.month as u64, 2);
+    let mut day = Vec::new();
+    push_padded(&mut day, it.day as u64, 2);
+    [year_name(it.year), month, day]
+}
+
+/// A revision's name in the views: its UTC time with nanoseconds, then `.` and its revision ID, as
+/// `2026-12-20T14-30-05.123456789Z.42`. Every revision gets the ID, so names never change as history
+/// grows, and equal times stay apart.
+pub fn stamp(ns: i64, id: u64) -> Vec<u8> {
+    let it = civil(ns);
+    let mut out = year_name(it.year);
+    out.push(b'-');
+    push_padded(&mut out, it.month as u64, 2);
+    out.push(b'-');
+    push_padded(&mut out, it.day as u64, 2);
+    out.push(b'T');
+    push_padded(&mut out, it.hour as u64, 2);
+    out.push(b'-');
+    push_padded(&mut out, it.minute as u64, 2);
+    out.push(b'-');
+    push_padded(&mut out, it.second as u64, 2);
+    out.push(b'.');
+    push_padded(&mut out, it.nanos as u64, 9);
+    out.extend_from_slice(b"Z.");
+    push_padded(&mut out, id, 1);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_the_epoch() {
+        assert!(stamp(0, 1).as_slice() == b"1970-01-01T00-00-00.000000000Z.1");
+    }
+
+    #[test]
+    fn names_a_recent_time() {
+        // 2026-12-20T14:30:05.123456789Z
+        let ns = 1_797_777_005_123_456_789;
+        assert!(stamp(ns, 42).as_slice() == b"2026-12-20T14-30-05.123456789Z.42");
+        let [year, month, day] = date_dirs(ns);
+        assert!(year.as_slice() == b"2026" && month.as_slice() == b"12" && day.as_slice() == b"20");
+    }
+
+    #[test]
+    fn names_leap_days_and_times_before_1970() {
+        // 2024-02-29T00:00:00Z
+        assert!(stamp(1_709_164_800_000_000_000, 7).as_slice() == b"2024-02-29T00-00-00.000000000Z.7");
+        // One nanosecond before the epoch.
+        assert!(stamp(-1, 3).as_slice() == b"1969-12-31T23-59-59.999999999Z.3");
+    }
+}

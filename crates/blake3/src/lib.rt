@@ -1,0 +1,382 @@
+//! BLAKE3, as in its reference implementation: unkeyed hashing with a 32-byte digest. Amber names each
+//! CAS object by the digest of its uncompressed bytes.
+
+#![targets("x86_64-linux")]
+
+/// The digest's size in bytes.
+pub const OUT_LEN: usize = 32;
+
+const BLOCK_LEN: usize = 64;
+const CHUNK_LEN: usize = 1024;
+
+const CHUNK_START: u32 = 1;
+const CHUNK_END: u32 = 2;
+const PARENT: u32 = 4;
+const ROOT: u32 = 8;
+
+const IV: [u32; 8] = [
+    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+];
+
+const MSG_PERMUTATION: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+
+#[total]
+fn g(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32)
+    requires { a < 16 × b < 16 × c < 16 × d < 16 }
+{
+    state[a] = state[a].wrapping_add(state[b]).wrapping_add(mx);
+    state[d] = (state[d] ^ state[a]).rotate_right(16);
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] = (state[b] ^ state[c]).rotate_right(12);
+    state[a] = state[a].wrapping_add(state[b]).wrapping_add(my);
+    state[d] = (state[d] ^ state[a]).rotate_right(8);
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] = (state[b] ^ state[c]).rotate_right(7);
+}
+
+#[total]
+fn round(state: &mut [u32; 16], m: &[u32; 16]) {
+    g(state, 0, 4, 8, 12, m[0], m[1]);
+    g(state, 1, 5, 9, 13, m[2], m[3]);
+    g(state, 2, 6, 10, 14, m[4], m[5]);
+    g(state, 3, 7, 11, 15, m[6], m[7]);
+    g(state, 0, 5, 10, 15, m[8], m[9]);
+    g(state, 1, 6, 11, 12, m[10], m[11]);
+    g(state, 2, 7, 8, 13, m[12], m[13]);
+    g(state, 3, 4, 9, 14, m[14], m[15]);
+}
+
+#[total]
+fn permute(m: &mut [u32; 16]) {
+    let mut permuted = [0; 16];
+    for i in 0..16 {
+        permuted[i] = m[MSG_PERMUTATION[i]];
+    }
+    *m = permuted;
+}
+
+#[total]
+fn compress(chaining_value: &[u32; 8], block_words: &[u32; 16], counter: u64, block_len: u32, flags: u32) -> [u32; 16] {
+    let mut state = [
+        chaining_value[0],
+        chaining_value[1],
+        chaining_value[2],
+        chaining_value[3],
+        chaining_value[4],
+        chaining_value[5],
+        chaining_value[6],
+        chaining_value[7],
+        IV[0],
+        IV[1],
+        IV[2],
+        IV[3],
+        (counter % 0x1_0000_0000) as u32,
+        (counter / 0x1_0000_0000) as u32,
+        block_len,
+        flags,
+    ];
+    let mut block = *block_words;
+    round(&mut state, &block);
+    for _ in 0..6 {
+        permute(&mut block);
+        round(&mut state, &block);
+    }
+    for i in 0..8 {
+        state[i] ^= state[i + 8];
+        state[i + 8] ^= chaining_value[i];
+    }
+    state
+}
+
+#[total]
+fn first_8_words(compression_output: [u32; 16]) -> [u32; 8] {
+    let mut words = [0; 8];
+    for i in 0..8 {
+        words[i] = compression_output[i];
+    }
+    words
+}
+
+#[total]
+fn words_from_le_bytes(bytes: &[u8; 64]) -> [u32; 16] {
+    let mut words = [0; 16];
+    for i in 0..16 {
+        words[i] = u32::from_le_bytes([bytes[4 * i], bytes[4 * i + 1], bytes[4 * i + 2], bytes[4 * i + 3]]);
+    }
+    words
+}
+
+#[derive(Clone, Copy)]
+struct Output {
+    input_chaining_value: [u32; 8],
+    block_words: [u32; 16],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+}
+
+impl Output {
+    #[total]
+    fn chaining_value(&self) -> [u32; 8] {
+        first_8_words(compress(&self.input_chaining_value, &self.block_words, self.counter, self.block_len, self.flags))
+    }
+
+    #[total]
+    fn root_hash(&self) -> [u8; OUT_LEN] {
+        let words = compress(&self.input_chaining_value, &self.block_words, 0, self.block_len, self.flags | ROOT);
+        let mut out = [0; OUT_LEN];
+        for i in 0..8 {
+            let bytes = words[i].to_le_bytes();
+            out[4 * i] = bytes[0];
+            out[4 * i + 1] = bytes[1];
+            out[4 * i + 2] = bytes[2];
+            out[4 * i + 3] = bytes[3];
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ChunkState {
+    chaining_value: [u32; 8],
+    chunk_counter: u64,
+    block: [u8; BLOCK_LEN],
+    block_len: u8,
+    blocks_compressed: u8,
+    flags: u32,
+}
+
+impl ChunkState {
+    #[total]
+    fn new(key_words: [u32; 8], chunk_counter: u64, flags: u32) -> ChunkState {
+        ChunkState {
+            chaining_value: key_words,
+            chunk_counter,
+            block: [0; BLOCK_LEN],
+            block_len: 0,
+            blocks_compressed: 0,
+            flags,
+        }
+    }
+
+    fn len(&self) -> usize {
+        BLOCK_LEN * self.blocks_compressed as usize + self.block_len as usize
+    }
+
+    fn start_flag(&self) -> u32 {
+        if self.blocks_compressed == 0 { CHUNK_START } else { 0 }
+    }
+
+    /// Takes at most what is left of the chunk.
+    fn update(&mut self, mut input: &[u8]) {
+        while input.len() > 0 {
+            if self.block_len as usize == BLOCK_LEN {
+                let block_words = words_from_le_bytes(&self.block);
+                self.chaining_value = first_8_words(compress(
+                    &self.chaining_value,
+                    &block_words,
+                    self.chunk_counter,
+                    BLOCK_LEN as u32,
+                    self.flags | self.start_flag(),
+                ));
+                self.blocks_compressed = self.blocks_compressed.checked_add(1).unwrap();
+                self.block = [0; BLOCK_LEN];
+                self.block_len = 0;
+            }
+            let start = self.block_len as usize;
+            assert!(start < BLOCK_LEN);
+            let want = BLOCK_LEN - start;
+            let take = if want < input.len() { want } else { input.len() };
+            let (now, rest) = input.split_at(take);
+            let mut i = 0;
+            while i < take {
+                self.block[start + i] = now[i];
+                i += 1;
+            }
+            self.block_len = (start + take) as u8;
+            input = rest;
+        }
+    }
+
+    fn output(&self) -> Output {
+        Output {
+            input_chaining_value: self.chaining_value,
+            block_words: words_from_le_bytes(&self.block),
+            counter: self.chunk_counter,
+            block_len: self.block_len as u32,
+            flags: self.flags | self.start_flag() | CHUNK_END,
+        }
+    }
+}
+
+#[total]
+fn parent_output(left_child_cv: [u32; 8], right_child_cv: [u32; 8], key_words: [u32; 8], flags: u32) -> Output {
+    let mut block_words = [0; 16];
+    for i in 0..8 {
+        block_words[i] = left_child_cv[i];
+        block_words[i + 8] = right_child_cv[i];
+    }
+    Output {
+        input_chaining_value: key_words,
+        block_words,
+        counter: 0,
+        block_len: BLOCK_LEN as u32,
+        flags: PARENT | flags,
+    }
+}
+
+/// An incremental hasher: feed it bytes with `update`, then take the digest with `finalize`.
+#[derive(Drop)]
+pub struct Hasher {
+    chunk_state: ChunkState,
+    key_words: [u32; 8],
+    cv_stack: Vec<[u32; 8]>,
+    flags: u32,
+}
+
+impl Hasher {
+    pub fn new() -> Hasher {
+        Hasher { chunk_state: ChunkState::new(IV, 0, 0), key_words: IV, cv_stack: Vec::new(), flags: 0 }
+    }
+
+    /// Merges finished subtrees, as many as the count of chunks so far has trailing zero bits.
+    fn add_chunk_chaining_value(&mut self, mut new_cv: [u32; 8], mut total_chunks: u64) {
+        while total_chunks % 2 == 0 {
+            match self.cv_stack.pop() {
+                Some(left) => new_cv = parent_output(left, new_cv, self.key_words, self.flags).chaining_value(),
+                None => break,
+            }
+            total_chunks /= 2;
+        }
+        self.cv_stack.push(new_cv);
+    }
+
+    pub fn update(&mut self, mut input: &[u8]) {
+        while input.len() > 0 {
+            if self.chunk_state.len() == CHUNK_LEN {
+                let chunk_cv = self.chunk_state.output().chaining_value();
+                let total_chunks = self.chunk_state.chunk_counter.checked_add(1).unwrap();
+                self.add_chunk_chaining_value(chunk_cv, total_chunks);
+                self.chunk_state = ChunkState::new(self.key_words, total_chunks, self.flags);
+            }
+            let used = self.chunk_state.len();
+            assert!(used < CHUNK_LEN);
+            let want = CHUNK_LEN - used;
+            let take = if want < input.len() { want } else { input.len() };
+            let (now, rest) = input.split_at(take);
+            self.chunk_state.update(now);
+            input = rest;
+        }
+    }
+
+    pub fn finalize(&self) -> [u8; OUT_LEN] {
+        let mut output = self.chunk_state.output();
+        for &left in self.cv_stack.iter().rev() {
+            output = parent_output(left, output.chaining_value(), self.key_words, self.flags);
+        }
+        output.root_hash()
+    }
+}
+
+/// The digest of `input`.
+pub fn hash(input: &[u8]) -> [u8; OUT_LEN] {
+    let mut hasher = Hasher::new();
+    hasher.update(input);
+    hasher.finalize()
+}
+
+#[total]
+fn hex_digit(n: u8) -> u8
+    requires { n < 16 }
+    ensures { specs.is_hex_digit result ≡ true }
+{
+    if n < 10 { b'0' + n } else { b'a' + (n - 10) }
+}
+
+/// The digest as 64 lowercase hex characters, as CAS object names use it.
+#[total]
+pub fn to_hex(digest: &[u8; OUT_LEN]) -> [u8; 2 * OUT_LEN]
+    ensures { specs.HexPrefix result 64 }
+{
+    let mut out = [0; 2 * OUT_LEN];
+    for i in 0..OUT_LEN {
+        out[2 * i] = hex_digit(digest[i] / 16);
+        out[2 * i + 1] = hex_digit(digest[i] % 16);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The input pattern of BLAKE3's published test vectors: byte i is i mod 251.
+    fn pattern(length: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut i = 0;
+        while i < length {
+            bytes.push((i % 251) as u8);
+            i += 1;
+        }
+        bytes
+    }
+
+    const VECTORS: [(usize, &[u8]); 29] = [
+        (0, b"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"),
+        (1, b"2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213"),
+        (2, b"7b7015bb92cf0b318037702a6cdd81dee41224f734684c2c122cd6359cb1ee63"),
+        (63, b"e9bc37a594daad83be9470df7f7b3798297c3d834ce80ba85d6e207627b7db7b"),
+        (64, b"4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98"),
+        (65, b"de1e5fa0be70df6d2be8fffd0e99ceaa8eb6e8c93a63f2d8d1c30ecb6b263dee"),
+        (127, b"d81293fda863f008c09e92fc382a81f5a0b4a1251cba1634016a0f86a6bd640d"),
+        (128, b"f17e570564b26578c33bb7f44643f539624b05df1a76c81f30acd548c44b45ef"),
+        (129, b"683aaae9f3c5ba37eaaf072aed0f9e30bac0865137bae68b1fde4ca2aebdcb12"),
+        (1023, b"10108970eeda3eb932baac1428c7a2163b0e924c9a9e25b35bba72b28f70bd11"),
+        (1024, b"42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7"),
+        (1025, b"d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444"),
+        (2048, b"e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a"),
+        (2049, b"5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030"),
+        (3072, b"b98cb0ff3623be03326b373de6b9095218513e64f1ee2edd2525c7ad1e5cffd2"),
+        (3073, b"7124b49501012f81cc7f11ca069ec9226cecb8a2c850cfe644e327d22d3e1cd3"),
+        (4096, b"015094013f57a5277b59d8475c0501042c0b642e531b0a1c8f58d2163229e969"),
+        (4097, b"9b4052b38f1c5fc8b1f9ff7ac7b27cd242487b3d890d15c96a1c25b8aa0fb995"),
+        (5120, b"9cadc15fed8b5d854562b26a9536d9707cadeda9b143978f319ab34230535833"),
+        (5121, b"628bd2cb2004694adaab7bbd778a25df25c47b9d4155a55f8fbd79f2fe154cff"),
+        (6144, b"3e2e5b74e048f3add6d21faab3f83aa44d3b2278afb83b80b3c35164ebeca205"),
+        (6145, b"f1323a8631446cc50536a9f705ee5cb619424d46887f3c376c695b70e0f0507f"),
+        (7168, b"61da957ec2499a95d6b8023e2b0e604ec7f6b50e80a9678b89d2628e99ada77a"),
+        (7169, b"a003fc7a51754a9b3c7fae0367ab3d782dccf28855a03d435f8cfe74605e7817"),
+        (8192, b"aae792484c8efe4f19e2ca7d371d8c467ffb10748d8a5a1ae579948f718a2a63"),
+        (8193, b"bab6c09cb8ce8cf459261398d2e7aef35700bf488116ceb94a36d0f5f1b7bc3b"),
+        (16384, b"f875d6646de28985646f34ee13be9a576fd515f76b5b0a26bb324735041ddde4"),
+        (31744, b"62b6960e1a44bcc1eb1a611a8d6235b6b4b78f32e7abc4fb4c6cdcce94895c47"),
+        (102400, b"bc3e3d41a1146b069abffad3c0d44860cf664390afce4d9661f7902e7943e085"),
+    ];
+
+    #[test]
+    fn matches_the_test_vectors() {
+        for (length, expected) in VECTORS {
+            let input = pattern(length);
+            assert!(to_hex(&hash(&input)).as_slice() == expected);
+        }
+    }
+
+    #[test]
+    fn hashes_abc() {
+        assert!(to_hex(&hash(b"abc")).as_slice() == b"6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85");
+    }
+
+    #[test]
+    fn splits_updates_anywhere() {
+        let input = pattern(5121);
+        let whole = hash(&input);
+        for cut in [0, 1, 63, 64, 1023, 1024, 1025, 4096, 5121] {
+            assert!(cut <= input.len());
+            let (left, right) = input.split_at(cut);
+            let mut hasher = Hasher::new();
+            hasher.update(left);
+            hasher.update(right);
+            assert!(hasher.finalize() == whole);
+        }
+    }
+}

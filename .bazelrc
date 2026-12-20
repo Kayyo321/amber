@@ -1,0 +1,4 @@
+test --test_output=errors
+
+# Your machine's settings, such as where the Rattle checkout is. See README.md.
+try-import %workspace%/user.bazelrc

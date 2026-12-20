@@ -1,0 +1,25 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.amber_core.crate.given use names-has_separator_or_nul-given, paths-components-given, gc-unreferenced-given
+from Rattle.amber_core.specs use has_bad_byte, split, split_parts, has_digest
+from RattleGenerated.Prelude use Bool, List, false, length, take, true, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+
+-- No byte before the ones left was bad.
+abbrev pub names-has_separator_or_nul {𝓁} : names-has_separator_or_nul-given {𝓁, _}
+names-has_separator_or_nul = record {
+  loop-byte = λ now. has_bad_byte now.name.now ≡ has_bad_byte now.byte-iterator;
+}
+
+-- At each step, finishing the outstanding component and suffix gives the original split.
+
+abbrev pub paths-components {𝓁} : paths-components-given {𝓁, _}
+paths-components = record {
+  loop-byte = λ now. split_parts now.parts now.part now.byte-iterator ≡ split now.path.now;
+}
+
+-- Every digest selected so far is absent from the original roots.
+abbrev pub gc-unreferenced {𝓁} : gc-unreferenced-given {𝓁, _}
+gc-unreferenced = record {
+  loop-object = λ now. (digest : List ℕ) → has_digest digest now.out ≡ true → has_digest digest now.roots.now ≡ false;
+}

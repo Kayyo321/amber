@@ -1,0 +1,40 @@
+-- The vocabulary of amber_wire's contracts.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.amber_wire.types use decode-WriteIn
+from RattleOwnership.References use RefValue
+
+abbrev Bytes : Type 0
+Bytes = RefValue (List ℕ)
+
+-- Bytes read as a little-endian number.
+abbrev pub le_number : List ℕ → ℕ
+le_number [] = 0
+le_number (byte ∷ rest) = byte + 256 * le_number rest
+
+abbrev pub has_zero : List ℕ → Bool
+has_zero [] = false
+has_zero (byte ∷ rest) = eqb byte 0 || has_zero rest
+
+-- The bytes of a successful result, whatever its error type. A contract sees a `&[u8]` through its current contents.
+abbrev pub ok_bytes : {E : Type 0} → Result Bytes E → Option (List ℕ)
+ok_bytes (Ok bytes) = Some bytes.now
+ok_bytes (Err _) = None
+
+abbrev pub name_and_rest : {E : Type 0} → Result (Bytes × Bytes) E → Option (List ℕ × List ℕ)
+name_and_rest (Ok pair) = Some (pair.0.now, pair.1.now)
+name_and_rest (Err _) = None
+
+-- The body of a parsed header.
+abbrev pub header_body : {H E : Type 0} → Result (H × Bytes) E → Option (List ℕ)
+header_body (Ok it) = Some it.1.now
+header_body (Err _) = None
+
+-- The data of a parsed write. Its `data` field is a reference, which a contract reads with `.now`.
+abbrev pub write_data : {E : Type 0} → Result decode-WriteIn E → Option (List ℕ)
+write_data (Ok it) = Some it.data.now
+write_data (Err _) = None

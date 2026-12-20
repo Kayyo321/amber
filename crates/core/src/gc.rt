@@ -1,0 +1,116 @@
+//! Garbage collection's planner: which objects nothing references, and which revisions to drop for a
+//! byte cap. It deletes nothing. The daemon commits the plan, queues the deletions durably, and only
+//! then unlinks. See section 8 of the spec.
+
+/// A BLAKE3 digest, which names an object.
+pub type Digest = [u8; 32];
+
+/// An object in the CAS, with the bytes that it takes on disk.
+#[derive(Clone, Copy)]
+pub struct Object {
+    pub digest: Digest,
+    pub stored_bytes: u64,
+}
+
+/// The objects that no root references. Roots are the objects of retained revisions, which include
+/// deletion preimages, of unresolved intents, and of open handles.
+pub fn unreferenced(objects: &[Object], roots: &[Digest]) -> Vec<Digest>
+    ensures { (digest : List ℕ) → specs.has_digest digest result ≡ true → specs.has_digest digest roots.now ≡ false }
+{
+    let mut sorted_roots = roots.to_vec();
+    sorted_roots.sort();
+    let mut out = Vec::new();
+    for object in objects {
+        if let Err(_) = sorted_roots.binary_search(&object.digest) {
+            out.push(object.digest);
+        }
+    }
+    out
+}
+
+/// A revision that holds an object.
+#[derive(Clone, Copy)]
+pub struct Holder {
+    pub id: u64,
+    pub time_ns: i64,
+    pub digest: Digest,
+    /// Whether retention must keep it whatever the cap.
+    pub protected: bool,
+}
+
+/// What a byte cap asks for.
+#[derive(Drop)]
+pub struct CapPlan {
+    /// Revisions to drop, oldest first.
+    pub drop: Vec<u64>,
+    /// The bytes of the objects that the kept revisions reference.
+    pub kept_bytes: u64,
+    /// Whether protected revisions alone are over the cap.
+    pub impossible: bool,
+}
+
+/// Drops the oldest unprotected revisions until the unique objects that the rest reference fit in
+/// `max_bytes`. This is best effort: protected data can make the cap impossible.
+pub fn plan_cap(holders: &[Holder], objects: &[Object], max_bytes: u64) -> CapPlan {
+    let size_of = |digest: &Digest| -> u64 {
+        objects.iter().find(|object| object.digest == *digest).map(|object| object.stored_bytes).unwrap_or(0)
+    };
+    // How many kept revisions reference each object.
+    let mut counts: Vec<(Digest, u64)> = Vec::new();
+    for holder in holders {
+        match counts.iter_mut().find(|(digest, _)| *digest == holder.digest) {
+            Some(entry) => entry.1 = entry.1.checked_add(1).unwrap(),
+            None => counts.push((holder.digest, 1)),
+        }
+    }
+    let mut kept_bytes: u64 = counts.iter().map(|(digest, _)| size_of(digest)).sum();
+
+    let mut order: Vec<Holder> = holders.iter().filter(|holder| !holder.protected).copied().collect();
+    order.sort_by(|a, b| (a.time_ns, a.id).cmp(&(b.time_ns, b.id)));
+    let mut drop = Vec::new();
+    for holder in order {
+        if kept_bytes <= max_bytes {
+            break;
+        }
+        drop.push(holder.id);
+        if let Some(entry) = counts.iter_mut().find(|(digest, _)| *digest == holder.digest) {
+            entry.1 = entry.1.checked_sub(1).unwrap();
+            if entry.1 == 0 {
+                kept_bytes = kept_bytes.checked_sub(size_of(&holder.digest)).unwrap();
+            }
+        }
+    }
+    CapPlan { drop, kept_bytes, impossible: kept_bytes > max_bytes }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn digest(n: u8) -> Digest {
+        [n; 32]
+    }
+
+    #[test]
+    fn finds_unreferenced_objects() {
+        let objects = [Object { digest: digest(1), stored_bytes: 10 }, Object { digest: digest(2), stored_bytes: 20 }];
+        assert!(unreferenced(&objects, &[digest(2), digest(2)]) == vec![digest(1)]);
+        assert!(unreferenced(&objects, &[]).len() == 2);
+    }
+
+    #[test]
+    fn drops_oldest_first_and_counts_shared_objects_once() {
+        let objects = [Object { digest: digest(1), stored_bytes: 100 }, Object { digest: digest(2), stored_bytes: 50 }];
+        let holders = [
+            Holder { id: 1, time_ns: 1, digest: digest(1), protected: false },
+            Holder { id: 2, time_ns: 2, digest: digest(1), protected: false },
+            Holder { id: 3, time_ns: 3, digest: digest(2), protected: true },
+        ];
+        let plan = plan_cap(&holders, &objects, 60);
+        assert!(plan.drop == vec![1, 2] && plan.kept_bytes == 50 && !plan.impossible);
+        let plan = plan_cap(&holders, &objects, 10);
+        assert!(plan.impossible && plan.kept_bytes == 50);
+        let plan = plan_cap(&holders, &objects, 1000);
+        assert!(plan.drop.len() == 0 && plan.kept_bytes == 150);
+    }
+}

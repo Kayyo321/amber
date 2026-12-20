@@ -1,0 +1,20 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+# libzstd, which the daemon calls directly for object payloads. The calls and their contracts are in
+# crates/daemon/src/zstd.rt.
+cc_library(
+    name = "zstd",
+    linkopts = ["-lzstd"],
+    visibility = ["//visibility:public"],
+)
+
+# The audited shim over libsqlite3 for the WAL metadata index. See sqlite_shim.c for each function's
+# contract.
+cc_library(
+    name = "sqlite_static",
+    srcs = ["sqlite_shim.c"],
+    linkstatic = True,
+    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror"],
+    linkopts = ["-lsqlite3"],
+    visibility = ["//visibility:public"],
+)

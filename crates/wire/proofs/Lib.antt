@@ -1,0 +1,23 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_lists
+from Rattle.amber_wire.specs use has_zero
+from RattleGenerated.Prelude use List, Some, [], drop, false, length, refl, take, ℕ, ◌+◌, ◌++◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≢◌
+from native.List use elements, lengths, take-append-drop, drop-drop, get_elem?, get_elem?-eq-get_or, take-suc, drop-eq-get_or-cons
+from std.List use append-nil, append_assoc
+
+-- A nonzero byte extends the checked prefix. The terminator splits the original input.
+pub nonzero : (xs : List ℕ) (x : ℕ) → has_zero xs ≡ false → x ≢ 0 → has_zero (xs ++ [ x ]) ≡ false
+nonzero [] x = grind
+nonzero (h ∷ t) x = grind only (nonzero t x)
+
+pub prefix : (xs : List ℕ) (i x : ℕ) → get_elem? xs i ≡ Some x → i < length xs
+    → take (i + 1) xs ≡ take i xs ++ [ x ]
+prefix xs i x at bound = grind only (at, get_elem?-eq-get_or xs 0 bound, take-suc xs i 0 bound)
+
+pub suffix : (xs : List ℕ) (i : ℕ) → get_elem? xs i ≡ Some 0 → i < length xs
+    → take i xs ++ [ 0 ] ++ drop (i + 1) xs ≡ xs
+suffix xs i at bound = grind only (prefix xs i 0 at bound, take-append-drop (i + 1) xs, append_assoc)
+
+pub ruleset default_tactic = (auto, with_lists, elements, lengths, take-append-drop, drop-drop, append-nil, append_assoc, prefix, suffix, nonzero)
