@@ -29,3 +29,18 @@ sh_test(
         "no-sandbox",
     ],
 )
+
+# The status view, activity, sessions, checkpoints, file history, checks and results, against a real
+# mount. It also needs python3. Manual for the same reasons.
+sh_test(
+    name = "status_test",
+    srcs = ["status_test.sh"],
+    args = ["$(rootpath //crates/daemon:amber)"],
+    data = ["//crates/daemon:amber"],
+    tags = [
+        "exclusive",
+        "external",
+        "manual",
+        "no-sandbox",
+    ],
+)
