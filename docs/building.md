@@ -56,8 +56,8 @@ bazel-bin/crates/daemon/amber unmount --mountpoint ~/mnt/src
 ```
 
 As root, the daemon calls mount(2) itself through `crates/mountshim`. As anyone else, it mounts through
-`fusermount3`, which the `fuse3` package installs. It always runs in the foreground. `amber gc`, `amber status` and `amber unmount` reach a running daemon through the `control`
-socket in its state directory. The daemon serves one control request at a time between FUSE requests, so the
+`fusermount3`, which the `fuse3` package installs. It always runs in the foreground. `amber gc`, `amber status`
+and `amber unmount` reach a running daemon through the `control` socket in its state directory. The daemon serves one control request at a time between FUSE requests, so the
 mount waits while a collection runs. Building needs the libzstd and
 libsqlite3 development libraries.
 
@@ -70,6 +70,6 @@ libsqlite3 development libraries.
 | `crates/blake3` | BLAKE3 in pure Rattle, checked against the published test vectors' input pattern |
 | `crates/daemon` | The `amber` command: CLI, the `VfsBackend` and `Backing` seam with its Linux implementations, the request loop, passthrough handlers with capture, the virtual `.amber` tree, the CAS and SQLite store, status, gc and the control socket |
 | `crates/daemon/src/sys.rt` | The only module that makes system calls, through `std::os::linux` |
-| `crates/mountshim` | The audited C shim for mount(2) and umount2(2) |
+| `crates/mountshim` | The audited C shim for mount(2) and umount2(2), and for running `fusermount3` without root |
 | `crates/native` | libzstd, and the audited C shim over libsqlite3 |
 | `tests/` | The kernel mount test |
