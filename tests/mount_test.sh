@@ -127,6 +127,8 @@ check "records a rename's arrival" test "$(cat "$(latest by-file/children/src/ch
 check "records a rename's departure" bash -c "find '$mnt/.amber/deleted/children/src/children/save.rt' -type f | xargs grep -lx saved | grep -q ."
 check "counts revisions in status" bash -c "'$amber' status --state '$state' | grep -Eq '^revisions: [1-9]'"
 
+check "refuses a backing tree on a FUSE filesystem" fails_with "FUSE filesystem" \
+    "$amber" mount --backing "$mnt/src" --mountpoint "$work/mnt2" --state "$work/state2" --foreground
 check "refuses a second daemon on the same state" fails_with "another Amber daemon" \
     "$amber" mount --backing "$backing" --mountpoint "$work/mnt2" --state "$state" --foreground
 
@@ -185,6 +187,21 @@ check "turns an interrupted change into a gap" grep -q "recorded as history gaps
 "$amber" unmount --mountpoint "$mnt"
 wait "$daemon" || true
 check "shows the gap in status" bash -c "'$amber' status --state '$state' | grep -q 'known history gaps: 1'"
+
+mkdir -p "$work/other"
+check "refuses a state directory that belongs to another tree" fails_with "another backing tree" \
+    "$amber" mount --backing "$work/other" --mountpoint "$mnt" --state "$state" --foreground
+chmod 755 "$state"
+"$amber" mount --backing "$backing" --mountpoint "$mnt" --state "$state" --foreground 2>"$work/private.log" &
+daemon=$!
+for _ in $(seq 50); do
+    mountpoint -q "$mnt" && break
+    sleep 0.1
+done
+check "makes a loose state directory private" test "$(stat -c %a "$state")" = 700
+check "says it made the state private" grep -q "private to you" "$work/private.log"
+"$amber" unmount --mountpoint "$mnt"
+wait "$daemon" || true
 
 mkdir "$backing/.amber"
 check "refuses a real root .amber" fails_with "reserves" "$amber" mount --backing "$backing" --mountpoint "$mnt" --state "$state" --foreground

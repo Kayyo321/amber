@@ -19,6 +19,7 @@ mod zstd;
 
 use amber_blake3 as blake3;
 use amber_core::control::{Request, BUSY, DEGRADED};
+use amber_core::filesystems::{self, Belonging, Identity, Refusal};
 use amber_core::{ignore, mountinfo, paths};
 use amber_wire::BUFFER_LEN;
 
@@ -136,6 +137,34 @@ fn main() -> u8 {
     }
 }
 
+/// Refuses a network or FUSE filesystem under `fd`, which `what` names.
+fn check_filesystem(fd: u32, what: &str) -> Result<(), String> {
+    let info = sys::fstatfs(fd).map_err(|errno| format!("can't read {}'s filesystem: {}", what, describe(errno)))?;
+    match filesystems::refusal(info.kind) {
+        None => Ok(()),
+        Some(Refusal::Network) => Err(format!(
+            "{} is on a network filesystem (type {:#x}), and Amber needs a local one for its rename, locking and sync guarantees",
+            what, info.kind
+        )),
+        Some(Refusal::Fuse) => Err(format!("{} is on a FUSE filesystem, which may be another Amber mount; use a local one", what)),
+    }
+}
+
+/// The state directory has to be the mounting user's, and no one else's to read. A directory with
+/// looser permissions is made private; one that another user owns is refused.
+fn check_state_privacy(state_dir: u32, state: &[u8]) -> Result<(), String> {
+    let stat = sys::stat_at(state_dir, b"").map_err(|errno| format!("can't read the state directory: {}", describe(errno)))?;
+    if stat.uid != sys::uid() {
+        return Err(format!("the state directory {} belongs to another user", show(state)));
+    }
+    if stat.mode & 0o077 != 0 {
+        sys::chmod_at(sys::AT_FDCWD, state, 0o700)
+            .map_err(|errno| format!("can't make the state directory private: {}", describe(errno)))?;
+        eprintln!("amber: made the state directory {} private to you", show(state));
+    }
+    Ok(())
+}
+
 /// A descriptor of `path` and its canonical absolute path, as the kernel resolves it.
 fn canonical(path: &[u8]) -> Result<(u32, Vec<u8>), i32> {
     let fd = sys::open_absolute(path, sys::O_PATH | sys::O_DIRECTORY, 0)?;
@@ -242,6 +271,9 @@ fn mount(options: Options, foreground: bool) -> u8 {
         Err(sys::EAGAIN) => return fail("another Amber daemon is using this state directory"),
         Err(errno) => return fail(&format!("can't lock the state directory: {}", describe(errno))),
     }
+    if let Err(message) = check_state_privacy(state_dir, &state) {
+        return fail(&message);
+    }
 
     let root_fd = match sys::open_absolute(&backing, sys::O_RDONLY | sys::O_DIRECTORY, 0) {
         Ok(fd) => fd,
@@ -251,6 +283,13 @@ fn mount(options: Options, foreground: bool) -> u8 {
         Ok(stat) => stat,
         Err(errno) => return fail(&format!("can't read the backing directory: {}", describe(errno))),
     };
+    let backing_fs = match sys::fstatfs(root_fd) {
+        Ok(it) => it,
+        Err(errno) => return fail(&format!("can't read the backing directory's filesystem: {}", describe(errno))),
+    };
+    if let Err(message) = check_filesystem(root_fd, "the backing directory").and(check_filesystem(state_dir, "the state directory")) {
+        return fail(&message);
+    }
     match sys::stat_at(root_fd, amber_core::names::RESERVED) {
         Err(sys::ENOENT) => {}
         Ok(_) => return fail("the backing directory has its own .amber, which Amber reserves; rename it first"),
@@ -266,6 +305,31 @@ fn mount(options: Options, foreground: bool) -> u8 {
         Ok(store) => store,
         Err(message) => return fail(&message),
     };
+    let here = Identity { fsid: backing_fs.fsid, ino: root.ino };
+    let recorded = match store.backing() {
+        Ok(it) => it,
+        Err(errno) => return fail(&format!("can't read which backing tree the state belongs to: {}", describe(errno))),
+    };
+    let stored = recorded.as_ref().map(|(fsid, ino, path)| (Identity { fsid: *fsid, ino: *ino }, path.as_slice()));
+    match filesystems::belongs(stored, here, &backing) {
+        Belonging::Same => {}
+        Belonging::Other => {
+            let path = recorded.map(|it| it.2).unwrap_or_default();
+            return fail(&format!(
+                "the state directory {} holds the history of another backing tree, {}; give this one its own --state",
+                show(&state),
+                show(&path)
+            ));
+        }
+        found => {
+            if let Belonging::Moved = found {
+                eprintln!("amber: the backing directory moved here from {}", show(&recorded.map(|it| it.2).unwrap_or_default()));
+            }
+            if let Err(errno) = store.set_backing(here.fsid, here.ino, &backing) {
+                return fail(&format!("can't record which backing tree the state belongs to: {}", describe(errno)));
+            }
+        }
+    }
     match store.recover() {
         Ok(0) => {}
         Ok(gaps) => eprintln!("amber: {} interrupted changes are recorded as history gaps", gaps),

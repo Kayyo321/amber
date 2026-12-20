@@ -382,9 +382,13 @@ pub fn stat_at(dir: u32, name: &[u8]) -> Result<Stat, i32> {
     Ok(decode_stat(&buffer))
 }
 
-/// What `struct statfs` says, in the fields that FUSE needs.
+/// What `struct statfs` says, in the fields that FUSE and the mount checks need.
 #[derive(Clone, Copy)]
 pub struct Statfs {
+    /// The filesystem's magic number, such as `0xef53` for ext4.
+    pub kind: u64,
+    /// The filesystem's ID, its two words as one number.
+    pub fsid: u64,
     pub bsize: u64,
     pub blocks: u64,
     pub bfree: u64,
@@ -409,6 +413,8 @@ pub fn fstatfs(fd: u32) -> Result<Statfs, i32> {
         u64::from_le_bytes(bytes)
     };
     Ok(Statfs {
+        kind: word(0),
+        fsid: word(56),
         bsize: word(8),
         blocks: word(16),
         bfree: word(24),

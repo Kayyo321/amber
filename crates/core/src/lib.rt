@@ -6,11 +6,12 @@
 
 pub mod coalesce;
 pub mod control;
+pub mod filesystems;
 pub mod gc;
 pub mod ignore;
-pub mod nodes;
 pub mod mountinfo;
 pub mod names;
+pub mod nodes;
 pub mod paths;
 pub mod procfs;
 pub mod retention;

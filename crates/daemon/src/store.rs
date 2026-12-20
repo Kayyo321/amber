@@ -290,6 +290,35 @@ impl Store {
         Ok(Store { db, state_fd, temps: 0 })
     }
 
+    /// The backing tree that this state directory records history for, if a mount recorded one: its
+    /// filesystem ID, its inode number and its path then.
+    pub fn backing(&self) -> Result<Option<(u64, u64, Vec<u8>)>, i32> {
+        let mut found = [None, None, None];
+        for (at, key) in [&b"backing_fsid"[..], b"backing_ino", b"backing_path"].iter().enumerate() {
+            let rows = self.db.query("SELECT value FROM meta WHERE key = ?1", &[Value::Blob(key.to_vec())], 1).map_err(db_error)?;
+            found[at] = rows.first().cloned();
+        }
+        match found {
+            [Some(fsid), Some(ino), Some(path)] => Ok(Some((int_at(&fsid, 0) as u64, int_at(&ino, 0) as u64, blob_at(&path, 0).unwrap_or_default()))),
+            _ => Ok(None),
+        }
+    }
+
+    /// Records the backing tree's identity and path, in one transaction.
+    pub fn set_backing(&mut self, fsid: u64, ino: u64, path: &[u8]) -> Result<(), i32> {
+        let path = path.to_vec();
+        self.transaction(|store| {
+            for (key, value) in [
+                (&b"backing_fsid"[..], Value::Int(fsid as i64)),
+                (b"backing_ino", Value::Int(ino as i64)),
+                (b"backing_path", Value::Blob(path.clone())),
+            ] {
+                store.db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)", &[Value::Blob(key.to_vec()), value]).map_err(db_error)?;
+            }
+            Ok(())
+        })
+    }
+
     fn begin(&self) -> Result<(), i32> {
         self.db.exec("BEGIN IMMEDIATE").map_err(db_error)
     }
