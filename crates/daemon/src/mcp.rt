@@ -1,0 +1,12 @@
+//! Integrations: adapter registration, lifecycle notifications and the MCP server.
+
+#![dialect(Rust)]
+
+/// This family's lines of `amber`'s usage.
+pub const USAGE: &str = "";
+
+/// Runs `command` if it is one of this family's, and returns its exit status.
+pub fn run(command: &[u8], args: &[Vec<u8>]) -> Option<u8> {
+    let _ = (command, args);
+    None
+}

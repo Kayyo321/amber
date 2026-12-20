@@ -1,0 +1,8 @@
+//! What Amber prints on a terminal, and the JSON that it exchanges on standard input and output.
+//! Nothing here makes a system call: the command gathers the facts, and these functions turn them
+//! into text. Every name and label is escaped by `amber_review::text` on its way out.
+
+#![targets("x86_64-linux")]
+
+pub mod json;
+pub mod render;

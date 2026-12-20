@@ -1,0 +1,19 @@
+//! Review, diff, undo, restore and experiments.
+
+#![dialect(Rust)]
+
+/// This family's lines of `amber`'s usage.
+pub const USAGE: &str = "";
+
+/// Runs `command` if it is one of this family's, and returns its exit status.
+pub fn run(command: &[u8], args: &[Vec<u8>]) -> Option<u8> {
+    let _ = (command, args);
+    None
+}
+
+/// What undoing or restoring `subject` in the workspace would change, as text: the same preview
+/// that `amber undo` and `amber restore` print. It changes nothing.
+pub fn preview_text(target: &crate::client::Target, subject: &crate::view::Subject) -> Result<String, String> {
+    let _ = (target, subject);
+    Err("previews aren't available yet".to_string())
+}

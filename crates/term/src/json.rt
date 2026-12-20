@@ -1,0 +1,1072 @@
+//! Strict JSON, as RFC 8259 defines it, for the messages that Amber exchanges with other programs on
+//! standard input and output. One value on one line is the wire format, so `write` never writes a
+//! raw newline.
+//!
+//! The text comes from another program. `parse` takes nothing that the RFC doesn't: it gives `None`
+//! for anything after the value, a trailing comma, a number with a leading zero, a raw control
+//! character in a string, text that isn't UTF-8, and half of a surrogate pair. It is bounded in size
+//! and in depth, so a line of `[` can't exhaust the stack.
+
+#![dialect(Rust)]
+
+/// The longest text that `parse` reads.
+pub const MAX_BYTES: usize = 4 << 20;
+
+/// How deep lists and maps may nest. A value alone is at depth 0, and `[[1]]` is two deep.
+pub const MAX_DEPTH: usize = 64;
+
+/// A JSON value.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Json {
+    Null,
+    Bool(bool),
+    /// A number with no fraction and no exponent that fits `i64`.
+    Int(i64),
+    /// Any other number, as its source wrote it: `1.50`, `1e9`, `18446744073709551616`.
+    Number(String),
+    Text(String),
+    List(Vec<Json>),
+    /// The members in the order of the source. A key may repeat, and `get` gives its last value.
+    Map(Vec<(String, Json)>),
+}
+
+impl Json {
+    /// The value of `key` in a map: the last one, if the key repeats.
+    pub fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Map(pairs) => {
+                let mut at = pairs.len();
+                while at > 0 {
+                    at -= 1;
+                    if pairs[at].0 == key {
+                        return Some(&pairs[at].1);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::Text(text) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+
+    /// The value of an `Int`. A `Number` has none, even one such as `1e2`.
+    pub fn as_int(&self) -> Option<i64> {
+        match self {
+            Json::Int(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Json::Bool(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    pub fn as_list(&self) -> Option<&[Json]> {
+        match self {
+            Json::List(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// The members of a map, in order and with any repeated keys.
+    pub fn as_map(&self) -> Option<&[(String, Json)]> {
+        match self {
+            Json::Map(pairs) => Some(pairs.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn is_null(&self) -> bool {
+        matches!(self, Json::Null)
+    }
+}
+
+pub fn text(s: &str) -> Json {
+    Json::Text(s.to_string())
+}
+
+pub fn int(value: i64) -> Json {
+    Json::Int(value)
+}
+
+pub fn list(items: Vec<Json>) -> Json {
+    Json::List(items)
+}
+
+/// A map with the given members, in order.
+pub fn map(pairs: Vec<(&str, Json)>) -> Json {
+    let mut out = Vec::new();
+    for (key, value) in pairs {
+        out.push((key.to_string(), value));
+    }
+    Json::Map(out)
+}
+
+fn peek(bytes: &[u8], at: usize) -> Option<u8> {
+    if at < bytes.len() { Some(bytes[at]) } else { None }
+}
+
+/// The first place at or after `at` that isn't one of JSON's four whitespace characters.
+fn skip(bytes: &[u8], at: usize) -> usize {
+    let mut at = at;
+    while at < bytes.len() && matches!(bytes[at], b' ' | b'\t' | b'\n' | b'\r') {
+        at += 1;
+    }
+    at
+}
+
+/// Where the digits that start at `at` end, or `None` if there is none.
+fn digits(bytes: &[u8], at: usize) -> Option<usize> {
+    let mut end = at;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end == at { None } else { Some(end) }
+}
+
+/// Where the number that starts at `start` ends, and whether it has neither fraction nor exponent.
+/// A zero in front of another digit ends the number, so `01` is `0` and then something else.
+fn scan_number(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
+    let mut at = start;
+    if peek(bytes, at) == Some(b'-') {
+        at += 1;
+    }
+    at = match peek(bytes, at)? {
+        b'0' => at + 1,
+        b'1'..=b'9' => digits(bytes, at)?,
+        _ => return None,
+    };
+    let mut whole = true;
+    if peek(bytes, at) == Some(b'.') {
+        at = digits(bytes, at + 1)?;
+        whole = false;
+    }
+    if matches!(peek(bytes, at), Some(b'e') | Some(b'E')) {
+        at += 1;
+        if matches!(peek(bytes, at), Some(b'+') | Some(b'-')) {
+            at += 1;
+        }
+        at = digits(bytes, at)?;
+        whole = false;
+    }
+    Some((at, whole))
+}
+
+/// The value of a whole number's text, or `None` past `i64`. It counts downwards for a negative
+/// number, since `i64::MIN` has no positive twin.
+fn whole_value(digits: &[u8]) -> Option<i64> {
+    let (negative, digits) = match digits.first() {
+        Some(b'-') => (true, &digits[1..]),
+        _ => (false, digits),
+    };
+    let mut value: i64 = 0;
+    for &byte in digits {
+        let digit = (byte - b'0') as i64;
+        value = value.checked_mul(10)?;
+        value = if negative { value.checked_sub(digit)? } else { value.checked_add(digit)? };
+    }
+    Some(value)
+}
+
+fn number(bytes: &[u8], start: usize) -> Option<(Json, usize)> {
+    let (end, whole) = scan_number(bytes, start)?;
+    if whole {
+        if let Some(value) = whole_value(&bytes[start..end]) {
+            return Some((Json::Int(value), end));
+        }
+    }
+    let mut source = String::new();
+    for &byte in &bytes[start..end] {
+        source.push(byte as char);
+    }
+    Some((Json::Number(source), end))
+}
+
+/// Whether `text` is one JSON number and nothing else.
+fn is_number(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    match scan_number(bytes, 0) {
+        Some((end, _)) => end == bytes.len(),
+        None => false,
+    }
+}
+
+/// The first UTF-8 character of `bytes[at..]` and its length. An overlong form, an encoded surrogate
+/// and anything past U+10FFFF are `None`.
+fn decode(bytes: &[u8], at: usize) -> Option<(char, usize)> {
+    let first = peek(bytes, at)? as u32;
+    let (len, mut code, least) = if first < 0x80 {
+        (1, first, 0)
+    } else if first & 0xe0 == 0xc0 {
+        (2, first & 0x1f, 0x80)
+    } else if first & 0xf0 == 0xe0 {
+        (3, first & 0x0f, 0x800)
+    } else if first & 0xf8 == 0xf0 {
+        (4, first & 0x07, 0x1_0000)
+    } else {
+        return None;
+    };
+    let mut i = 1;
+    while i < len {
+        let byte = peek(bytes, at + i)?;
+        if byte & 0xc0 != 0x80 {
+            return None;
+        }
+        code = code << 6 | (byte & 0x3f) as u32;
+        i += 1;
+    }
+    if code < least {
+        return None;
+    }
+    // `from_u32` refuses the surrogates and what is past U+10FFFF.
+    Some((char::from_u32(code)?, len))
+}
+
+/// The four hex digits at `at`, in either case.
+fn hex4(bytes: &[u8], at: usize) -> Option<u32> {
+    let mut code: u32 = 0;
+    let mut i = 0;
+    while i < 4 {
+        let digit = match peek(bytes, at + i)? {
+            byte @ b'0'..=b'9' => byte - b'0',
+            byte @ b'a'..=b'f' => byte - b'a' + 10,
+            byte @ b'A'..=b'F' => byte - b'A' + 10,
+            _ => return None,
+        };
+        code = code << 4 | digit as u32;
+        i += 1;
+    }
+    Some(code)
+}
+
+/// The string whose opening quote is at `start`, and the place after its closing quote.
+fn string(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    if peek(bytes, start) != Some(b'"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut at = start + 1;
+    loop {
+        let byte = peek(bytes, at)?;
+        if byte == b'"' {
+            return Some((out, at + 1));
+        }
+        if byte < 0x20 {
+            return None;
+        }
+        if byte != b'\\' {
+            let (c, len) = decode(bytes, at)?;
+            out.push(c);
+            at += len;
+            continue;
+        }
+        let escaped = peek(bytes, at + 1)?;
+        at += 2;
+        match escaped {
+            b'"' => out.push('"'),
+            b'\\' => out.push('\\'),
+            b'/' => out.push('/'),
+            b'b' => out.push('\u{8}'),
+            b'f' => out.push('\u{c}'),
+            b'n' => out.push('\n'),
+            b'r' => out.push('\r'),
+            b't' => out.push('\t'),
+            b'u' => {
+                let mut code = hex4(bytes, at)?;
+                at += 4;
+                if code >= 0xdc00 && code <= 0xdfff {
+                    return None;
+                }
+                if code >= 0xd800 && code <= 0xdbff {
+                    // The first half of a pair: the second has to follow at once.
+                    if peek(bytes, at) != Some(b'\\') || peek(bytes, at + 1) != Some(b'u') {
+                        return None;
+                    }
+                    let low = hex4(bytes, at + 2)?;
+                    if low < 0xdc00 || low > 0xdfff {
+                        return None;
+                    }
+                    at += 6;
+                    code = 0x1_0000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+                }
+                out.push(char::from_u32(code)?);
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// The place after `word`, if it is at `at`.
+fn word(bytes: &[u8], at: usize, word: &[u8]) -> Option<usize> {
+    let end = at + word.len();
+    if end <= bytes.len() && &bytes[at..end] == word { Some(end) } else { None }
+}
+
+/// The value at `start`, after any whitespace, and the place after it. `depth` is how many lists
+/// and maps are open around it.
+fn value(bytes: &[u8], start: usize, depth: usize) -> Option<(Json, usize)> {
+    let at = skip(bytes, start);
+    match peek(bytes, at)? {
+        b'n' => Some((Json::Null, word(bytes, at, b"null")?)),
+        b't' => Some((Json::Bool(true), word(bytes, at, b"true")?)),
+        b'f' => Some((Json::Bool(false), word(bytes, at, b"false")?)),
+        b'"' => {
+            let (text, next) = string(bytes, at)?;
+            Some((Json::Text(text), next))
+        }
+        b'[' => {
+            if depth >= MAX_DEPTH {
+                return None;
+            }
+            let mut items = Vec::new();
+            let mut at = skip(bytes, at + 1);
+            if peek(bytes, at) == Some(b']') {
+                return Some((Json::List(items), at + 1));
+            }
+            loop {
+                let (item, next) = value(bytes, at, depth + 1)?;
+                items.push(item);
+                at = skip(bytes, next);
+                match peek(bytes, at)? {
+                    b',' => at += 1,
+                    b']' => return Some((Json::List(items), at + 1)),
+                    _ => return None,
+                }
+            }
+        }
+        b'{' => {
+            if depth >= MAX_DEPTH {
+                return None;
+            }
+            let mut pairs = Vec::new();
+            let mut at = skip(bytes, at + 1);
+            if peek(bytes, at) == Some(b'}') {
+                return Some((Json::Map(pairs), at + 1));
+            }
+            loop {
+                let (key, next) = string(bytes, skip(bytes, at))?;
+                at = skip(bytes, next);
+                if peek(bytes, at) != Some(b':') {
+                    return None;
+                }
+                let (item, next) = value(bytes, at + 1, depth + 1)?;
+                pairs.push((key, item));
+                at = skip(bytes, next);
+                match peek(bytes, at)? {
+                    b',' => at += 1,
+                    b'}' => return Some((Json::Map(pairs), at + 1)),
+                    _ => return None,
+                }
+            }
+        }
+        b'-' | b'0'..=b'9' => number(bytes, at),
+        _ => None,
+    }
+}
+
+/// The one JSON value that `bytes` hold, with only whitespace around it. Anything else is `None`,
+/// and so is text longer than `MAX_BYTES` or nested deeper than `MAX_DEPTH`.
+pub fn parse(bytes: &[u8]) -> Option<Json> {
+    if bytes.len() > MAX_BYTES {
+        return None;
+    }
+    let (it, next) = value(bytes, 0, 0)?;
+    if skip(bytes, next) == bytes.len() { Some(it) } else { None }
+}
+
+fn write_text(out: &mut String, text: &str) {
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            // The other controls, DEL and the C1 range, and the two separators that some readers
+            // take for a newline.
+            _ if (c as u32) < 0x20 || ((c as u32) >= 0x7f && (c as u32) <= 0x9f) || c == '\u{2028}' || c == '\u{2029}' => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// `value` as compact JSON on one line: no space, and no raw control character.
+///
+/// A `Number` is written as it stands. One whose text isn't a JSON number could only have been
+/// built by hand, and is written as `null`, so the line is still one valid value. What `parse` gave
+/// is written so that `parse` gives it back.
+pub fn write(value: &Json) -> String {
+    let mut out = String::new();
+    // The lists and maps that are open, each with how many of its members are written. It is a
+    // list of its own, so a value that was built deeper than `parse` reads still can't use up the
+    // stack.
+    let mut open: Vec<(&Json, usize)> = Vec::new();
+    let mut next = Some(value);
+    loop {
+        if let Some(it) = next.take() {
+            match it {
+                Json::Null => out.push_str("null"),
+                Json::Bool(true) => out.push_str("true"),
+                Json::Bool(false) => out.push_str("false"),
+                Json::Int(value) => out.push_str(&value.to_string()),
+                Json::Number(source) => out.push_str(if is_number(source) { source.as_str() } else { "null" }),
+                Json::Text(text) => write_text(&mut out, text),
+                Json::List(_) => {
+                    out.push('[');
+                    open.push((it, 0));
+                }
+                Json::Map(_) => {
+                    out.push('{');
+                    open.push((it, 0));
+                }
+            }
+        }
+        let (holder, done) = match open.pop() {
+            Some(it) => it,
+            None => return out,
+        };
+        match holder {
+            Json::List(items) => {
+                if done == items.len() {
+                    out.push(']');
+                } else {
+                    if done > 0 {
+                        out.push(',');
+                    }
+                    open.push((holder, done + 1));
+                    next = Some(&items[done]);
+                }
+            }
+            Json::Map(pairs) => {
+                if done == pairs.len() {
+                    out.push('}');
+                } else {
+                    if done > 0 {
+                        out.push(',');
+                    }
+                    write_text(&mut out, &pairs[done].0);
+                    out.push(':');
+                    open.push((holder, done + 1));
+                    next = Some(&pairs[done].1);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn number_of(source: &str) -> Json {
+        Json::Number(source.to_string())
+    }
+
+    /// `depth` lists, one inside the other.
+    fn nested(depth: usize) -> Vec<u8> {
+        let mut out = vec![b'['; depth];
+        out.extend(vec![b']'; depth]);
+        out
+    }
+
+    /// Whether `value` survives being written and read again, on one line.
+    fn round_trips(value: &Json) -> bool {
+        let line = write(value);
+        !line.contains('\n') && !line.contains('\r') && parse(line.as_bytes()) == Some(value.clone())
+    }
+
+    #[test]
+    fn reads_the_three_words() {
+        assert!(parse(b"null") == Some(Json::Null));
+        assert!(parse(b"true") == Some(Json::Bool(true)));
+        assert!(parse(b"false") == Some(Json::Bool(false)));
+        assert!(parse(b" \t\r\n null \n") == Some(Json::Null));
+        for bad in [&b"nul"[..], b"nulll", b"Null", b"NULL", b"True", b"tru", b"fals", b"falsey", b"none", b"undefined", b"n", b"t"] {
+            assert!(parse(bad).is_none());
+        }
+    }
+
+    #[test]
+    fn reads_whole_numbers_as_ints() {
+        assert!(parse(b"0") == Some(Json::Int(0)));
+        assert!(parse(b"-0") == Some(Json::Int(0)));
+        assert!(parse(b"7") == Some(Json::Int(7)));
+        assert!(parse(b"-123") == Some(Json::Int(-123)));
+        assert!(parse(b"1234567890") == Some(Json::Int(1_234_567_890)));
+        assert!(parse(b"9223372036854775807") == Some(Json::Int(i64::MAX)));
+        assert!(parse(b"-9223372036854775808") == Some(Json::Int(i64::MIN)));
+        assert!(parse(b"9223372036854775807").unwrap().as_int() == Some(i64::MAX));
+    }
+
+    #[test]
+    fn keeps_other_numbers_as_written() {
+        for source in [
+            "9223372036854775808",
+            "-9223372036854775809",
+            "18446744073709551616",
+            "123456789012345678901234567890",
+            "1.5",
+            "1.50",
+            "0.0",
+            "-0.0",
+            "1e10",
+            "1E10",
+            "1e+10",
+            "1E-2",
+            "-1.25e-3",
+            "0e0",
+            "10.000000000000000000001",
+            "1e400",
+        ] {
+            let it = parse(source.as_bytes());
+            assert!(it == Some(number_of(source)));
+            assert!(it.as_ref().unwrap().as_int().is_none());
+            assert!(write(&it.unwrap()) == source);
+        }
+    }
+
+    #[test]
+    fn refuses_what_is_not_a_number() {
+        for bad in [
+            &b"01"[..],
+            b"-01",
+            b"00",
+            b"+1",
+            b"+",
+            b"-",
+            b"--1",
+            b"- 1",
+            b"1.",
+            b".5",
+            b"-.5",
+            b"1.e5",
+            b"1e",
+            b"1e+",
+            b"1e-",
+            b"1e1.5",
+            b"1.2.3",
+            b"0x10",
+            b"1_000",
+            b"1,000",
+            b"NaN",
+            b"nan",
+            b"Infinity",
+            b"-Infinity",
+            b"inf",
+            b"1f",
+            b"1 2",
+            b"\xef\xbc\x91",
+        ] {
+            assert!(parse(bad).is_none());
+        }
+    }
+
+    #[test]
+    fn reads_strings_and_their_escapes() {
+        assert!(parse(b"\"\"") == Some(text("")));
+        assert!(parse(b"\"plain\"") == Some(text("plain")));
+        assert!(parse(b"\"a\\\"b\\\\c\\/d\"") == Some(text("a\"b\\c/d")));
+        assert!(parse(b"\"\\b\\f\\n\\r\\t\"") == Some(text("\u{8}\u{c}\n\r\t")));
+        assert!(parse(b"\"\\u0041\\u00e9\\u00E9\\u20ac\"") == Some(text("A\u{e9}\u{e9}\u{20ac}")));
+        assert!(parse(b"\"\\u0000\"") == Some(text("\u{0}")));
+        // A surrogate pair, in either case, is one character.
+        assert!(parse(b"\"\\ud83d\\ude00\"") == Some(text("\u{1f600}")));
+        assert!(parse(b"\"\\uD83D\\uDE00\"") == Some(text("\u{1f600}")));
+        assert!(parse(b"\"\\ud800\\udc00\\udbff\\udfff\"") == Some(text("\u{10000}\u{10ffff}")));
+        // Raw UTF-8, DEL and a slash need no escape.
+        assert!(parse("\"caf\u{e9} \u{65e5}\u{672c} \u{1f600}\"".as_bytes()) == Some(text("caf\u{e9} \u{65e5}\u{672c} \u{1f600}")));
+        assert!(parse(b"\"a\x7fb/c\"") == Some(text("a\u{7f}b/c")));
+        assert!(parse(b"\"it's\"") == Some(text("it's")));
+        assert!(parse(b"\"null\"").unwrap().as_str() == Some("null"));
+    }
+
+    #[test]
+    fn refuses_raw_control_characters_in_strings() {
+        let mut code = 0u8;
+        while code < 0x20 {
+            assert!(parse(&[b'"', b'a', code, b'b', b'"']).is_none());
+            code += 1;
+        }
+        assert!(parse(b"\"line\nbreak\"").is_none());
+        assert!(parse(b"\"tab\there\"").is_none());
+    }
+
+    #[test]
+    fn refuses_bad_escapes_and_open_strings() {
+        for bad in [
+            &b"\""[..],
+            b"\"abc",
+            b"\"abc\\\"",
+            b"\"\\",
+            b"\"\\x41\"",
+            b"\"\\'\"",
+            b"\"\\a\"",
+            b"\"\\0\"",
+            b"\"\\U0041\"",
+            b"\"\\u\"",
+            b"\"\\u12\"",
+            b"\"\\u123\"",
+            b"\"\\u12G4\"",
+            b"\"\\u+123\"",
+            b"\"\\u 123\"",
+            b"'single'",
+            b"\"a\" \"b\"",
+            b"abc",
+        ] {
+            assert!(parse(bad).is_none());
+        }
+    }
+
+    #[test]
+    fn refuses_half_a_surrogate_pair() {
+        for bad in [
+            &b"\"\\ud83d\""[..],
+            b"\"\\ude00\"",
+            b"\"\\ud83dx\"",
+            b"\"\\ud83d\\n\"",
+            b"\"\\ud83d\\u0041\"",
+            b"\"\\ud83d\\ud83d\"",
+            b"\"\\ude00\\ud83d\"",
+            b"\"\\ud83d\\ude0\"",
+            b"\"\\ud83d\\\\ude00\"",
+            b"\"\\udfff\"",
+            b"\"\\ud800\"",
+        ] {
+            assert!(parse(bad).is_none());
+        }
+    }
+
+    #[test]
+    fn refuses_text_that_is_not_utf8() {
+        for bad in [
+            &b"\"\xff\""[..],
+            b"\"\x80\"",
+            b"\"\xc0\xaf\"",
+            b"\"\xc1\xbf\"",
+            b"\"\xe0\x80\xaf\"",
+            b"\"\xf0\x80\x80\xaf\"",
+            b"\"\xed\xa0\x80\"",
+            b"\"\xed\xbf\xbf\"",
+            b"\"\xf4\x90\x80\x80\"",
+            b"\"\xf8\x88\x80\x80\x80\"",
+            b"\"\xe2\x82\"",
+            b"\"\xe2\"",
+            b"\"\xc3",
+            b"\"\xc3\"",
+            b"\"\xe2\x28\xa1\"",
+        ] {
+            assert!(parse(bad).is_none());
+        }
+        // Outside a string, nothing but ASCII is JSON: a byte order mark, and a no-break space.
+        assert!(parse(b"\xef\xbb\xbfnull").is_none());
+        assert!(parse(b"\xc2\xa0null").is_none());
+        assert!(parse(b"null\xc2\xa0").is_none());
+    }
+
+    #[test]
+    fn reads_lists_and_maps() {
+        assert!(parse(b"[]") == Some(list(Vec::new())));
+        assert!(parse(b"{}") == Some(map(Vec::new())));
+        assert!(parse(b" [ ] ") == Some(list(Vec::new())));
+        assert!(parse(b" { } ") == Some(map(Vec::new())));
+        assert!(parse(b"[1,2,3]") == Some(list(vec![int(1), int(2), int(3)])));
+        assert!(parse(b"[ 1 ,\n\t\"a\" , null , [ ] , { } ]") == Some(list(vec![int(1), text("a"), Json::Null, list(Vec::new()), map(Vec::new())])));
+        let it = parse(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"params\":{\"name\":\"status\",\"flags\":[true,false]}}").unwrap();
+        assert!(it.get("jsonrpc").unwrap().as_str() == Some("2.0"));
+        assert!(it.get("id").unwrap().as_int() == Some(7));
+        let params = it.get("params").unwrap();
+        assert!(params.get("name").unwrap().as_str() == Some("status"));
+        let flags = params.get("flags").unwrap().as_list().unwrap();
+        assert!(flags.len() == 2 && flags[0].as_bool() == Some(true) && flags[1].as_bool() == Some(false));
+        assert!(it.get("missing").is_none());
+        // An empty key and an escaped key are keys like any other.
+        let odd = parse(b"{\"\":1,\"a\\nb\":2}").unwrap();
+        assert!(odd.get("").unwrap().as_int() == Some(1) && odd.get("a\nb").unwrap().as_int() == Some(2));
+    }
+
+    #[test]
+    fn refuses_broken_structure() {
+        for bad in [
+            &b""[..],
+            b" ",
+            b"\n",
+            b"[",
+            b"]",
+            b"{",
+            b"}",
+            b"[1",
+            b"[1,",
+            b"[1,]",
+            b"[,]",
+            b"[,1]",
+            b"[1,,2]",
+            b"[1 2]",
+            b"[1;2]",
+            b"[1]]",
+            b"[1}",
+            b"{\"a\":1]",
+            b"{\"a\"}",
+            b"{\"a\":}",
+            b"{\"a\":1,}",
+            b"{,}",
+            b"{\"a\":1 \"b\":2}",
+            b"{\"a\":1,,\"b\":2}",
+            b"{\"a\" 1}",
+            b"{\"a\"=1}",
+            b"{\"a\"::1}",
+            b"{a:1}",
+            b"{'a':1}",
+            b"{1:1}",
+            b"{null:1}",
+            b"{\"a\":1}{\"b\":2}",
+            b"{} x",
+            b"[] []",
+            b"1 // one",
+            b"/* one */ 1",
+            b"# one\n1",
+            b"null,",
+            b"null\x00",
+            b"\x00",
+            b"\x0cnull",
+            b"[1,\x0b2]",
+        ] {
+            assert!(parse(bad).is_none());
+        }
+    }
+
+    #[test]
+    fn a_repeated_key_gives_its_last_value_and_order_is_kept() {
+        let it = parse(b"{\"b\":1,\"a\":2,\"b\":3,\"c\":4}").unwrap();
+        assert!(it.get("b").unwrap().as_int() == Some(3));
+        assert!(it.get("a").unwrap().as_int() == Some(2));
+        let pairs = it.as_map().unwrap();
+        assert!(pairs.len() == 4);
+        assert!(pairs[0].0 == "b" && pairs[1].0 == "a" && pairs[2].0 == "b" && pairs[3].0 == "c");
+        assert!(write(&it) == "{\"b\":1,\"a\":2,\"b\":3,\"c\":4}");
+        assert!(round_trips(&it));
+    }
+
+    #[test]
+    fn accessors_answer_only_for_their_own_kind() {
+        let values = [Json::Null, Json::Bool(true), int(1), number_of("1.5"), text("a"), list(vec![int(1)]), map(vec![("a", int(1))])];
+        let mut answered = 0;
+        for it in &values {
+            answered += it.as_bool().is_some() as usize;
+            answered += it.as_int().is_some() as usize;
+            answered += it.as_str().is_some() as usize;
+            answered += it.as_list().is_some() as usize;
+            answered += it.as_map().is_some() as usize;
+            answered += it.get("a").is_some() as usize;
+            answered += it.is_null() as usize;
+        }
+        // One accessor for each kind but `Number`, and `get` as well as `as_map` on the map.
+        assert!(answered == 7);
+        assert!(number_of("1e2").as_int().is_none());
+        assert!(text("1").as_int().is_none() && int(1).as_str().is_none() && Json::Null.as_bool().is_none());
+        assert!(list(vec![map(vec![("a", int(1))])]).get("a").is_none());
+    }
+
+    #[test]
+    fn nests_to_the_limit_and_no_deeper() {
+        assert!(MAX_DEPTH == 64);
+        assert!(parse(&nested(1)).is_some());
+        assert!(parse(&nested(63)).is_some());
+        let deepest = parse(&nested(64));
+        assert!(deepest.is_some());
+        assert!(round_trips(&deepest.unwrap()));
+        assert!(parse(&nested(65)).is_none());
+        assert!(parse(&nested(66)).is_none());
+        assert!(parse(&nested(1000)).is_none());
+
+        // Maps count as lists do, and so does a mix of the two.
+        let mut maps = Vec::new();
+        let mut mixed = Vec::new();
+        for level in 0..64 {
+            maps.extend(b"{\"k\":");
+            mixed.extend(if level % 2 == 0 { &b"[{\"k\":"[..] } else { &b"[7,{\"k\":"[..] });
+        }
+        let mut too_deep = b"{\"k\":".to_vec();
+        too_deep.extend(&maps);
+        too_deep.extend(b"0");
+        too_deep.extend(vec![b'}'; 65]);
+        maps.extend(b"0");
+        maps.extend(vec![b'}'; 64]);
+        assert!(parse(&maps).is_some());
+        assert!(round_trips(&parse(&maps).unwrap()));
+        assert!(parse(&too_deep).is_none());
+        mixed.extend(b"0");
+        for _ in 0..64 {
+            mixed.extend(b"}]");
+        }
+        // 128 deep.
+        assert!(parse(&mixed).is_none());
+
+        // A scalar at the bottom of 64 lists is fine, and one more list is not.
+        let mut full = vec![b'['; 64];
+        full.extend(b"\"x\"");
+        full.extend(vec![b']'; 64]);
+        assert!(parse(&full).is_some());
+        let mut over = vec![b'['; 64];
+        over.extend(b"[]");
+        over.extend(vec![b']'; 64]);
+        assert!(parse(&over).is_none());
+
+        // Width is not depth.
+        let mut wide = b"[".to_vec();
+        for _ in 0..1000 {
+            wide.extend(b"[[]],");
+        }
+        wide.extend(b"[]]");
+        assert!(parse(&wide).is_some());
+    }
+
+    #[test]
+    fn a_line_of_brackets_does_not_use_up_the_stack() {
+        assert!(parse(&vec![b'['; 100_000]).is_none());
+        assert!(parse(&vec![b'{'; 100_000]).is_none());
+        assert!(parse(&nested(100_000)).is_none());
+        let mut maps = Vec::new();
+        for _ in 0..100_000 {
+            maps.extend(b"{\"a\":");
+        }
+        assert!(parse(&maps).is_none());
+    }
+
+    #[test]
+    fn refuses_text_past_the_size_limit() {
+        assert!(MAX_BYTES == 4 * 1024 * 1024);
+        let mut big = vec![b' '; MAX_BYTES - 1];
+        big.push(b'1');
+        assert!(big.len() == MAX_BYTES);
+        assert!(parse(&big) == Some(int(1)));
+        big.push(b' ');
+        assert!(parse(&big).is_none());
+        // It is the length that is refused, whatever the text holds.
+        let mut string = vec![b'a'; MAX_BYTES + 2];
+        string[0] = b'"';
+        string[MAX_BYTES + 1] = b'"';
+        assert!(parse(&string).is_none());
+        assert!(parse(&string[..MAX_BYTES - 1]).is_none());
+        string[MAX_BYTES - 1] = b'"';
+        assert!(parse(&string[..MAX_BYTES]).unwrap().as_str().unwrap().len() == MAX_BYTES - 2);
+    }
+
+    #[test]
+    fn writes_compactly() {
+        assert!(write(&Json::Null) == "null");
+        assert!(write(&Json::Bool(true)) == "true" && write(&Json::Bool(false)) == "false");
+        assert!(write(&int(0)) == "0" && write(&int(-42)) == "-42");
+        assert!(write(&int(i64::MAX)) == "9223372036854775807");
+        assert!(write(&int(i64::MIN)) == "-9223372036854775808");
+        assert!(write(&number_of("1.50")) == "1.50");
+        assert!(write(&text("a b")) == "\"a b\"");
+        assert!(write(&list(Vec::new())) == "[]" && write(&map(Vec::new())) == "{}");
+        assert!(write(&list(vec![int(1), list(Vec::new()), map(Vec::new())])) == "[1,[],{}]");
+        let it = map(vec![("id", int(1)), ("result", map(vec![("ok", Json::Bool(true)), ("items", list(vec![text("a"), Json::Null]))]))]);
+        assert!(write(&it) == "{\"id\":1,\"result\":{\"ok\":true,\"items\":[\"a\",null]}}");
+        // Text beyond ASCII is written as it is.
+        assert!(write(&text("caf\u{e9} \u{65e5}\u{1f600}")) == "\"caf\u{e9} \u{65e5}\u{1f600}\"");
+    }
+
+    #[test]
+    fn writes_escapes_and_never_a_raw_control_character() {
+        assert!(write(&text("a\"b\\c/d")) == "\"a\\\"b\\\\c/d\"");
+        assert!(write(&text("\u{8}\u{c}\n\r\t")) == "\"\\b\\f\\n\\r\\t\"");
+        assert!(write(&text("\u{0}\u{1}\u{1b}\u{1f}\u{7f}\u{9b}")) == "\"\\u0000\\u0001\\u001b\\u001f\\u007f\\u009b\"");
+        assert!(write(&text("\u{2028}\u{2029}")) == "\"\\u2028\\u2029\"");
+        assert!(write(&map(vec![("a\nb", text("c\nd"))])) == "{\"a\\nb\":\"c\\nd\"}");
+
+        // Every control character, as a value and as a key, alone and between others.
+        let mut code = 0u32;
+        while code <= 0x9f {
+            let c = char::from_u32(code).unwrap();
+            let mut s = String::from("x");
+            s.push(c);
+            s.push('y');
+            let it = map(vec![(s.as_str(), text(&s)), ("list", list(vec![text(&c.to_string())]))]);
+            let line = write(&it);
+            assert!(line.is_ascii());
+            for byte in line.as_bytes() {
+                assert!(*byte >= 0x20 && *byte != 0x7f);
+            }
+            assert!(parse(line.as_bytes()) == Some(it));
+            code += 1;
+        }
+    }
+
+    #[test]
+    fn a_number_that_is_not_one_is_written_as_null() {
+        for bad in ["", "abc", "1\n2", "1,2", "01", "1.", "+1", "NaN", "Infinity", "1 ", " 1", "1]", "\"x\"", "1e", "0x1", "-"] {
+            let line = write(&list(vec![number_of(bad), int(2)]));
+            assert!(line == "[null,2]");
+            assert!(parse(line.as_bytes()).is_some());
+        }
+        // A whole number that was put in a `Number` by hand is written as it stands, and read as an `Int`.
+        assert!(write(&number_of("5")) == "5");
+        assert!(parse(write(&number_of("5")).as_bytes()) == Some(int(5)));
+    }
+
+    #[test]
+    fn round_trips_values() {
+        let values = [
+            Json::Null,
+            Json::Bool(true),
+            Json::Bool(false),
+            int(0),
+            int(-1),
+            int(i64::MAX),
+            int(i64::MIN),
+            number_of("9223372036854775808"),
+            number_of("-9223372036854775809"),
+            number_of("340282366920938463463374607431768211456"),
+            number_of("3.141592653589793238462643383279"),
+            number_of("-1.0E+308"),
+            number_of("5e-324"),
+            text(""),
+            text("plain"),
+            text("quote \" backslash \\ slash / tab \t newline \n return \r"),
+            text("\u{0}\u{1}\u{8}\u{b}\u{c}\u{1b}[2J\u{7f}\u{80}\u{9b}"),
+            text("caf\u{e9} \u{65e5}\u{672c}\u{8a9e} \u{1f600} \u{202e}\u{2028}\u{2029}\u{feff}\u{fffd}\u{10ffff}"),
+            text("\\u0041 \\n is not an escape once it is read"),
+            list(Vec::new()),
+            map(Vec::new()),
+            list(vec![list(Vec::new()), map(Vec::new()), list(vec![list(Vec::new())])]),
+            map(vec![("", Json::Null), ("a", map(vec![("b", map(Vec::new()))])), ("a", list(Vec::new()))]),
+            map(vec![("k\"ey\n", text("v\\al\u{1}")), ("\u{e9}", int(-7)), ("n", number_of("1e9"))]),
+            list(vec![Json::Null, Json::Bool(true), int(1), number_of("1.0"), text("1"), list(vec![int(1)]), map(vec![("1", int(1))])]),
+        ];
+        for it in &values {
+            assert!(round_trips(it));
+        }
+        assert!(round_trips(&list(values.to_vec())));
+    }
+
+    #[test]
+    fn round_trips_compact_text() {
+        for source in [
+            "null",
+            "[]",
+            "{}",
+            "[[],{},[[]],[{}],{\"a\":{}}]",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"amber_status\",\"arguments\":{}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}",
+            "[0,-1,1.5,1e10,-2.5E-3,9223372036854775807,-9223372036854775808,9223372036854775808]",
+            "[\"\\\"\",\"\\\\\",\"\\n\",\"\\u0000\",\"\u{1f600}\"]",
+        ] {
+            let it = parse(source.as_bytes()).unwrap();
+            assert!(write(&it) == source);
+        }
+        // Spacing and the spelling of an escape are not kept, and the value is.
+        let spaced = parse(b" { \"a\" : [ 1 , \"\\u0041\\/\" ] } ").unwrap();
+        assert!(write(&spaced) == "{\"a\":[1,\"A/\"]}");
+        assert!(round_trips(&spaced));
+    }
+
+    /// The next number of a fixed sequence, so that a failing case can be found again.
+    fn step(seed: &mut u64) -> u64 {
+        *seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        *seed >> 33
+    }
+
+    fn some_text(seed: &mut u64) -> String {
+        let alphabet = ['a', 'Z', '0', ' ', '"', '\\', '/', '\n', '\r', '\t', '\u{0}', '\u{1b}', '\u{7f}', '\u{e9}', '\u{65e5}', '\u{1f600}', '\u{2028}', '{', ']', ','];
+        let mut out = String::new();
+        for _ in 0..step(seed) % 8 {
+            out.push(alphabet[(step(seed) % alphabet.len() as u64) as usize]);
+        }
+        out
+    }
+
+    fn some_value(seed: &mut u64, depth: usize) -> Json {
+        let kinds = if depth >= 5 { 5 } else { 7 };
+        match step(seed) % kinds {
+            0 => Json::Null,
+            1 => Json::Bool(step(seed) % 2 == 0),
+            2 => Json::Int((step(seed) as i64).wrapping_mul(step(seed) as i64 - 1_000_000)),
+            3 => Json::Number(["1.5", "-0.25", "1e3", "9223372036854775808", "2E-7"][(step(seed) % 5) as usize].to_string()),
+            4 => Json::Text(some_text(seed)),
+            5 => {
+                let mut items = Vec::new();
+                for _ in 0..step(seed) % 4 {
+                    items.push(some_value(seed, depth + 1));
+                }
+                Json::List(items)
+            }
+            _ => {
+                let mut pairs = Vec::new();
+                for _ in 0..step(seed) % 4 {
+                    pairs.push((some_text(seed), some_value(seed, depth + 1)));
+                }
+                Json::Map(pairs)
+            }
+        }
+    }
+
+    #[test]
+    fn round_trips_generated_values() {
+        let mut seed = 0x5eed;
+        for _ in 0..400 {
+            let it = some_value(&mut seed, 0);
+            assert!(round_trips(&it));
+        }
+    }
+
+    #[test]
+    fn damaged_text_is_refused_or_read_but_never_trusted() {
+        // Whatever one changed byte makes of a document, `parse` answers, and what it accepts it
+        // can write and read again.
+        let source = "{\"a\":[1,-2.5e3,\"x\\n\\u00e9\\ud83d\\ude00\",true,null],\"b\":{\"c\":\"\u{e9}\u{65e5}\"},\"d\":[]}".as_bytes();
+        assert!(parse(source).is_some());
+        let replacements = [b'"', b'\\', b',', b':', b'[', b']', b'{', b'}', b'0', b'-', b'e', b'u', b' ', b'\n', 0, 0x1b, 0x7f, 0x80, 0xc3, 0xe2, 0xf0, 0xff];
+        let mut accepted = 0;
+        let mut refused = 0;
+        for at in 0..source.len() {
+            let mut cut = source[..at].to_vec();
+            cut.extend(&source[at + 1..]);
+            let mut candidates = vec![cut, source[..at].to_vec()];
+            for byte in replacements {
+                let mut changed = source.to_vec();
+                changed[at] = byte;
+                candidates.push(changed);
+            }
+            for candidate in &candidates {
+                match parse(candidate) {
+                    Some(it) => {
+                        assert!(round_trips(&it));
+                        accepted += 1;
+                    }
+                    None => refused += 1,
+                }
+            }
+        }
+        assert!(accepted > 0 && refused > accepted);
+    }
+
+    #[test]
+    fn writes_a_value_built_deeper_than_parse_reads() {
+        let mut it = int(1);
+        for _ in 0..200 {
+            it = list(vec![it]);
+        }
+        let line = write(&it);
+        assert!(line.len() == 401 && line.starts_with("[[[") && line.ends_with("]]]"));
+        // It is valid JSON, and deeper than this reader's limit.
+        assert!(parse(line.as_bytes()).is_none());
+    }
+}

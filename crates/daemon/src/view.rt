@@ -1,0 +1,609 @@
+//! What a workspace's index says, read once for a command: its revisions, sessions, checkpoints and
+//! restorations, and what Amber may claim about each. Nothing here writes.
+//!
+//! A session or a group gets the confidence that its revisions' evidence supports and the coverage
+//! that the mounts, gaps and outside changes of its window leave. Both come from `amber_plan`.
+
+#![dialect(Rust)]
+
+use amber_plan::coverage::{self, Protection};
+use amber_plan::evidence::Confidence;
+use amber_plan::session::{self, Coverage};
+use amber_review::activity::{self, Actor, Basis, Change, Group, Profile, State, Window};
+use amber_review::{text, when};
+use amber_term::render::{Button, Entry, Mark};
+
+use crate::client::{Live, Target};
+use crate::records::{self, Adapter, Checkpoint, Outcome, Proposal, Restore, Session};
+use crate::store::{Digest, Store};
+use crate::sys;
+
+pub struct View {
+    pub store: Store,
+    pub changes: Vec<Change>,
+    pub sessions: Vec<Session>,
+    pub adapters: Vec<Adapter>,
+    pub checkpoints: Vec<Checkpoint>,
+    pub restores: Vec<Restore>,
+    pub results: Vec<Outcome>,
+    pub proposals: Vec<Proposal>,
+    /// Each mount: its start, its end if it has one, and whether it ended cleanly.
+    pub mounts: Vec<(i64, Option<i64>, bool)>,
+    pub gap_times: Vec<i64>,
+    /// Operations that began and have no outcome yet.
+    pub pending: u64,
+}
+
+/// What a command names: a session `s4`, an automatic group `g120` by its first revision, a
+/// checkpoint `c7`, a restoration `r2` or one revision `v311`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Subject {
+    Session(u64),
+    Group(u64),
+    Checkpoint(u64),
+    Restoration(u64),
+    Revision(u64),
+}
+
+pub fn parse_subject(word: &[u8]) -> Option<Subject> {
+    let (letter, digits) = word.split_first()?;
+    let id = text::number(digits)?;
+    Some(match letter {
+        b's' => Subject::Session(id),
+        b'g' => Subject::Group(id),
+        b'c' => Subject::Checkpoint(id),
+        b'r' => Subject::Restoration(id),
+        b'v' => Subject::Revision(id),
+        _ => return None,
+    })
+}
+
+pub fn subject_name(subject: &Subject) -> String {
+    match subject {
+        Subject::Session(id) => format!("s{}", id),
+        Subject::Group(id) => format!("g{}", id),
+        Subject::Checkpoint(id) => format!("c{}", id),
+        Subject::Restoration(id) => format!("r{}", id),
+        Subject::Revision(id) => format!("v{}", id),
+    }
+}
+
+/// The changes that a session or a group covers, and what Amber may claim about them.
+pub struct Selection {
+    pub subject: Subject,
+    /// A process name or an integration's name: a label, never an identity.
+    pub who: Vec<u8>,
+    pub title: Vec<u8>,
+    /// Indexes into the view's changes, ascending.
+    pub members: Vec<usize>,
+    pub basis: Basis,
+    pub from_ns: i64,
+    pub to_ns: i64,
+    pub confidence: Confidence,
+    pub coverage: Coverage,
+    /// Why the coverage isn't complete, one line each.
+    pub notes: Vec<String>,
+}
+
+pub fn confidence_words(confidence: Confidence) -> &'static str {
+    match confidence {
+        Confidence::Confirmed => "confirmed",
+        Confidence::Observed => "observed, not confirmed",
+        Confidence::Mixed => "mixed: more than one writer",
+        Confidence::Unattributed => "no writer observed",
+    }
+}
+
+pub fn coverage_words(coverage: Coverage) -> &'static str {
+    match coverage {
+        Coverage::Complete => "complete",
+        Coverage::Partial => "partial",
+        Coverage::NoCoverage => "none",
+    }
+}
+
+/// How an automatic group of one process name is titled. The name is what procfs gave, so the
+/// title says what the name usually is, and claims nothing about who wrote the changes.
+fn title_of(actor: &Actor) -> (Vec<u8>, Vec<u8>) {
+    match actor {
+        Actor::Process(comm) => {
+            let title: &[u8] = match activity::profile(comm) {
+                Profile::AgentName => b"Changes by a process with an agent's name",
+                Profile::EditorName => b"Manual edits",
+                Profile::ToolName => b"Tool activity",
+                Profile::OtherName => b"Changes",
+            };
+            (comm.clone(), title.to_vec())
+        }
+        Actor::Nobody => (Vec::new(), b"Changes with no observed process".to_vec()),
+        Actor::Registered(id) => (Vec::new(), format!("Session s{}", id).into_bytes()),
+        Actor::Restoration(id) => (Vec::new(), format!("Restoration r{}", id).into_bytes()),
+    }
+}
+
+impl View {
+    /// Reads the index of `target`. A state directory in the first format is read as it is, with
+    /// no sessions or checkpoints, and isn't upgraded.
+    pub fn load(target: &Target) -> Result<View, String> {
+        let dir = sys::open_absolute(&target.state, sys::O_PATH | sys::O_DIRECTORY, 0).map_err(|errno| {
+            if errno == sys::ENOENT {
+                format!("{} has no history yet; mount the workspace once", text::display(&target.state))
+            } else {
+                format!("can't open {}: {}", text::display(&target.state), crate::describe(errno))
+            }
+        })?;
+        // SQLite's WAL lets this read while a mounted daemon writes.
+        let store = Store::open(dir, &target.state, false, true)?;
+        let read = |errno: i32| format!("can't read amber.db: {}", crate::describe(errno));
+        let changes = store.changes().map_err(read)?;
+        let gap_times = store.gap_times().map_err(read)?;
+        let pending = store.counts().map_err(read)?[3] as u64;
+        let current = store.need_current().is_ok();
+        let mut view = View {
+            store,
+            changes,
+            sessions: Vec::new(),
+            adapters: Vec::new(),
+            checkpoints: Vec::new(),
+            restores: Vec::new(),
+            results: Vec::new(),
+            proposals: Vec::new(),
+            mounts: Vec::new(),
+            gap_times,
+            pending,
+        };
+        if current {
+            view.sessions = view.store.sessions().map_err(read)?;
+            view.adapters = view.store.adapters().map_err(read)?;
+            view.checkpoints = view.store.checkpoints().map_err(read)?;
+            view.restores = view.store.restores().map_err(read)?;
+            view.results = view.store.results().map_err(read)?;
+            view.proposals = view.store.proposals().map_err(read)?;
+            view.mounts = view.store.mounts().map_err(read)?;
+        }
+        Ok(view)
+    }
+
+    /// The bytes that a state names. Nothing for an unknown state, or one whose object history no
+    /// longer holds. An absent file has no bytes.
+    pub fn bytes(&self, state: State) -> Option<Vec<u8>> {
+        match state {
+            State::Unknown => None,
+            State::Absent => Some(Vec::new()),
+            State::Present(digest) => self.store.read_object(&digest).ok(),
+        }
+    }
+
+    /// Whether history still holds what a state names.
+    pub fn holds(&self, state: State) -> bool {
+        match state {
+            State::Unknown => false,
+            State::Absent => true,
+            State::Present(digest) => self.store.logical_size(&digest).is_some(),
+        }
+    }
+
+    pub fn session(&self, id: u64) -> Option<&Session> {
+        self.sessions.iter().find(|it| it.id == id)
+    }
+
+    pub fn checkpoint(&self, id: u64) -> Option<&Checkpoint> {
+        self.checkpoints.iter().find(|it| it.id == id)
+    }
+
+    pub fn adapter_name(&self, id: Option<u64>) -> Vec<u8> {
+        id.and_then(|id| self.adapters.iter().find(|it| it.id == id)).map(|it| it.name.clone()).unwrap_or_default()
+    }
+
+    /// The automatic groups: every change that isn't shown as something else, grouped by the
+    /// process name that wrote it and by time. A change that a registered session covers, that a
+    /// restoration made or that was found outside the mount is shown as that instead.
+    pub fn groups(&self) -> Vec<Group> {
+        let skip: Vec<bool> = self
+            .changes
+            .iter()
+            .map(|change| change.restore.is_some() || change.external || change.session.map(|id| self.session(id).is_some()).unwrap_or(false))
+            .collect();
+        activity::groups(&self.changes, &skip, activity::GROUP_GAP_NS, activity::GROUP_MAX_NS)
+    }
+
+    /// The changes found outside the mount, grouped by when they were found.
+    pub fn outside(&self) -> Vec<Vec<usize>> {
+        let mut out: Vec<Vec<usize>> = Vec::new();
+        let mut last = i64::MIN;
+        for (index, change) in self.changes.iter().enumerate() {
+            if !change.external {
+                continue;
+            }
+            match out.last_mut() {
+                Some(group) if change.time_ns.saturating_sub(last) <= activity::BURST_NS => group.push(index),
+                _ => out.push(vec![index]),
+            }
+            last = change.time_ns;
+        }
+        out
+    }
+
+    /// How many changes found outside the mount fall in `[from_ns, to_ns]`. A change found at one
+    /// time happened at some point since the path's revision before it, so it counts if that
+    /// span meets the window.
+    pub fn outside_within(&self, from_ns: i64, to_ns: i64) -> u64 {
+        let mut count = 0;
+        for (index, change) in self.changes.iter().enumerate() {
+            if !change.external || change.time_ns < from_ns {
+                continue;
+            }
+            let earlier = self.changes[..index].iter().rev().find(|it| it.path == change.path).map(|it| it.time_ns).unwrap_or(i64::MIN);
+            if earlier <= to_ns {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// The coverage of the window `[from_ns, to_ns]`, in which `revisions` changes were recorded,
+    /// and why it isn't complete. `abandoned` says that the session's integration went away
+    /// before the session ended.
+    pub fn coverage(&self, from_ns: i64, to_ns: i64, revisions: u64, abandoned: bool, now_ns: i64) -> (Coverage, Vec<String>) {
+        let mut notes = Vec::new();
+        let spans: Vec<(i64, i64, bool)> =
+            self.mounts.iter().map(|(start, end, clean)| (*start, end.unwrap_or(now_ns), *clean || end.is_none())).collect();
+        let active = spans.iter().any(|(start, end, _)| *start <= to_ns && *end >= from_ns);
+        let started_inside = spans.iter().any(|(start, end, _)| *start <= from_ns && from_ns <= *end);
+        if self.mounts.is_empty() {
+            notes.push("this history is from before Amber recorded when it was mounted".to_string());
+        } else if !active {
+            notes.push("nothing was mounted during this time".to_string());
+        } else if !started_inside {
+            notes.push("it starts while nothing was mounted, so what came before isn't known".to_string());
+        }
+        let mut gaps = self.gap_times.iter().filter(|time| **time >= from_ns && **time <= to_ns).count() as u64;
+        if gaps > 0 {
+            notes.push(format!("{} changes in it couldn't be recorded (history gaps)", gaps));
+        }
+        // A daemon that died recorded nothing from its last operation until the next mount.
+        let died = spans.iter().filter(|(_, end, clean)| !*clean && *end >= from_ns && *end <= to_ns).count() as u64;
+        if died > 0 {
+            notes.push("the daemon stopped without unmounting during it".to_string());
+            gaps += died;
+        }
+        let outside = self.outside_within(from_ns, to_ns);
+        if outside > 0 {
+            notes.push(format!("{} files changed outside the mount during it", outside));
+        }
+        if abandoned {
+            notes.push("its integration went away before saying that it ended".to_string());
+        }
+        (session::window(active, !started_inside, gaps, outside, abandoned, revisions), notes)
+    }
+
+    /// The changes of a session or a group. `apart` says that the workspace is an experiment's
+    /// own: everything in it belongs to the experiment.
+    pub fn select(&self, subject: &Subject, apart: bool, now_ns: i64) -> Result<Selection, String> {
+        let (who, title, members, basis, from_ns, to_ns, abandoned) = match subject {
+            Subject::Session(id) => {
+                let session = self.session(*id).ok_or(format!("no session s{} in this workspace", id))?;
+                let to_ns = session.to_ns.unwrap_or(now_ns);
+                if session.kind == records::SESSION_REGISTERED {
+                    let window = Window { from_ns: session.from_ns, to_ns, comm: None, session: Some(session.id) };
+                    let abandoned = session.to_ns.is_some() && session.outcome.is_none();
+                    let basis = Basis::Registration { session: session.id, connected: !abandoned, verified: session.verified };
+                    (
+                        self.adapter_name(session.adapter),
+                        session.name.clone(),
+                        activity::members(&self.changes, &window),
+                        basis,
+                        session.from_ns,
+                        to_ns,
+                        abandoned,
+                    )
+                } else {
+                    let window = Window { from_ns: session.from_ns, to_ns, comm: session.comm.clone(), session: None };
+                    let basis = match &session.comm {
+                        Some(comm) => Basis::Named(comm.clone()),
+                        None => Basis::Timed,
+                    };
+                    (
+                        session.comm.clone().unwrap_or_default(),
+                        session.name.clone(),
+                        activity::members(&self.changes, &window),
+                        basis,
+                        session.from_ns,
+                        to_ns,
+                        false,
+                    )
+                }
+            }
+            Subject::Group(first) => {
+                let groups = self.groups();
+                let group = groups
+                    .iter()
+                    .find(|group| group.first_id(&self.changes) == *first)
+                    .ok_or(format!("no group g{} in this workspace; `amber activity` lists them", first))?;
+                let (who, title) = title_of(&group.actor);
+                let basis = match &group.actor {
+                    Actor::Process(comm) => Basis::Named(comm.clone()),
+                    _ => Basis::Timed,
+                };
+                (who, title, group.members.clone(), basis, group.first_ns, group.last_ns, false)
+            }
+            _ => return Err(format!("{} isn't a session or a group", subject_name(subject))),
+        };
+        let basis = if apart { Basis::Dedicated } else { basis };
+        let confidence = activity::confidence(&self.changes, &members, &basis, false);
+        let (coverage, notes) = self.coverage(from_ns, to_ns, members.len() as u64, abandoned, now_ns);
+        Ok(Selection { subject: *subject, who, title, members, basis, from_ns, to_ns, confidence, coverage, notes })
+    }
+
+    /// When the current mount began, if the index has an open one.
+    pub fn mounted_since(&self) -> Option<i64> {
+        match self.mounts.last() {
+            Some((start, None, _)) => Some(*start),
+            _ => None,
+        }
+    }
+
+    /// The status to show for the workspace, and why it isn't protected, one line each. `live` is
+    /// what its daemon said, if one answers.
+    pub fn protection(&self, target: &Target, live: Option<&Live>) -> (Protection, Vec<String>) {
+        let mounted_at = crate::client::mountpoint_of(&target.state);
+        let mut notes = Vec::new();
+        // A workspace that isn't registered is protected where it is mounted, and nowhere else.
+        let at_its_place = match (&target.mountpoint, &mounted_at) {
+            (Some(registered), Some(found)) => registered == found,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        match (&mounted_at, &target.mountpoint) {
+            (None, _) => notes.push("not mounted: changes are not being recorded".to_string()),
+            (Some(found), Some(registered)) if found != registered => notes.push(format!(
+                "mounted at {}, not at its registered mountpoint {}",
+                text::display(found),
+                text::display(registered)
+            )),
+            _ => {}
+        }
+        if mounted_at.is_some() && live.is_none() {
+            notes.push("its daemon doesn't answer".to_string());
+        }
+        let suspended = live.map(|it| it.suspended).unwrap_or(false);
+        if suspended {
+            notes.push("capture is suspended until the next mount, after a change that couldn't be recorded".to_string());
+        }
+        // While a daemon answers, an operation without an outcome is one in progress.
+        let pending = if live.is_some() { 0 } else { self.pending };
+        if pending > 0 {
+            notes.push(format!("{} interrupted changes await recovery at the next mount", pending));
+        }
+        let outside = match self.mounted_since() {
+            Some(since) if live.is_some() => self.changes.iter().filter(|it| it.external && it.time_ns >= since).count() as u64,
+            _ => 0,
+        };
+        if outside > 0 {
+            notes.push(format!("{} files changed outside the mount since it was mounted; edit through the mountpoint", outside));
+        }
+        (coverage::protection(mounted_at.is_some(), at_its_place, live.is_some(), suspended, pending, outside), notes)
+    }
+
+    /// How many files a set of changes left different, and how many revisions it has.
+    pub fn summary(&self, members: &[usize]) -> String {
+        let files = activity::files(&self.changes, members);
+        let changed = files.iter().filter(|file| !file.is_unchanged()).count();
+        format!(
+            "{} {} changed · {} {}",
+            changed,
+            if changed == 1 { "file" } else { "files" },
+            members.len(),
+            if members.len() == 1 { "revision" } else { "revisions" }
+        )
+    }
+
+    /// The workspace's timeline: sessions, automatic groups, changes found outside the mount,
+    /// checkpoints, restorations, results and gaps. `since_ns` leaves out what is older.
+    pub fn timeline(&self, apart: bool, since_ns: i64, now_ns: i64) -> Vec<Entry> {
+        let mut entries = Vec::new();
+        let mut add = |time_ns: i64, entry: Entry| {
+            if time_ns >= since_ns {
+                entries.push(entry);
+            }
+        };
+        for session in &self.sessions {
+            let subject = Subject::Session(session.id);
+            if let Ok(selection) = self.select(&subject, apart, now_ns) {
+                let mut lines = vec![self.summary(&selection.members)];
+                lines.push(format!("attribution {} · coverage {}", confidence_words(selection.confidence), coverage_words(selection.coverage)));
+                if session.to_ns.is_none() {
+                    lines.push("in progress".to_string());
+                }
+                let time = session.to_ns.unwrap_or(session.from_ns).max(session.from_ns);
+                add(
+                    time,
+                    Entry {
+                        time_ns: time,
+                        mark: Mark::Work,
+                        reference: subject_name(&subject),
+                        who: selection.who,
+                        title: selection.title,
+                        lines,
+                        buttons: vec![Button::Review, Button::Compare, Button::Undo],
+                    },
+                );
+            }
+        }
+        for group in self.groups() {
+            let subject = Subject::Group(group.first_id(&self.changes));
+            let (who, title) = title_of(&group.actor);
+            let basis = match (&group.actor, apart) {
+                (_, true) => Basis::Dedicated,
+                (Actor::Process(comm), _) => Basis::Named(comm.clone()),
+                _ => Basis::Timed,
+            };
+            let confidence = activity::confidence(&self.changes, &group.members, &basis, false);
+            let lines = vec![self.summary(&group.members), format!("attribution {}", confidence_words(confidence))];
+            add(
+                group.last_ns,
+                Entry {
+                    time_ns: group.last_ns,
+                    mark: Mark::Work,
+                    reference: subject_name(&subject),
+                    who,
+                    title,
+                    lines,
+                    buttons: vec![Button::Review, Button::Compare, Button::Undo],
+                },
+            );
+        }
+        for found in self.outside() {
+            let time = self.changes[found[found.len() - 1]].time_ns;
+            let lines = vec![
+                format!("{} {} found changed; who changed them, and when, isn't known", found.len(), if found.len() == 1 { "file" } else { "files" }),
+                "edit through the mountpoint so that changes are recorded as they happen".to_string(),
+            ];
+            add(
+                time,
+                Entry {
+                    time_ns: time,
+                    mark: Mark::Outside,
+                    reference: String::new(),
+                    who: Vec::new(),
+                    title: b"Changed outside the mount".to_vec(),
+                    lines,
+                    buttons: Vec::new(),
+                },
+            );
+        }
+        for checkpoint in &self.checkpoints {
+            if checkpoint.kind == records::CHECKPOINT_BEFORE_RESTORE {
+                continue;
+            }
+            let passed = self.results.iter().find(|it| it.checkpoint == Some(checkpoint.id) && it.kind == records::RESULT_TESTS);
+            let (mark, title): (Mark, Vec<u8>) = match (passed.and_then(|it| it.passed), checkpoint.kind) {
+                (Some(true), _) => (Mark::TestsPassed, b"All tests passed".to_vec()),
+                (Some(false), _) => (Mark::TestsFailed, b"Tests failed".to_vec()),
+                (None, records::CHECKPOINT_BASELINE) => (Mark::Saved, b"Baseline".to_vec()),
+                (None, _) => (Mark::Saved, checkpoint.name.clone().unwrap_or(b"Checkpoint".to_vec())),
+            };
+            let mut lines = vec![match &checkpoint.name {
+                Some(name) if mark != Mark::Saved => format!("Checkpoint #{} · {}", checkpoint.id, text::display(name)),
+                _ => format!("Checkpoint #{}", checkpoint.id),
+            }];
+            if !checkpoint.complete {
+                lines.push(format!("incomplete: {} files couldn't be held", checkpoint.uncovered));
+            }
+            add(
+                checkpoint.time_ns,
+                Entry {
+                    time_ns: checkpoint.time_ns,
+                    mark,
+                    reference: format!("c{}", checkpoint.id),
+                    who: Vec::new(),
+                    title,
+                    lines,
+                    buttons: vec![Button::Compare, Button::Restore],
+                },
+            );
+        }
+        for result in &self.results {
+            if result.checkpoint.is_some() && result.kind == records::RESULT_TESTS {
+                continue;
+            }
+            let (mark, title): (Mark, Vec<u8>) = match (result.kind, result.passed) {
+                (records::RESULT_TESTS, Some(true)) => (Mark::TestsPassed, b"All tests passed".to_vec()),
+                (records::RESULT_TESTS, Some(false)) => (Mark::TestsFailed, b"Tests failed".to_vec()),
+                (records::RESULT_TESTS, None) => (Mark::Work, b"Tests ran".to_vec()),
+                (_, Some(false)) => (Mark::TestsFailed, b"Benchmark failed".to_vec()),
+                _ => (Mark::Work, b"Benchmark".to_vec()),
+            };
+            let mut lines = Vec::new();
+            match (&result.name, &result.value) {
+                (Some(name), Some(value)) => lines.push(format!("{}: {}", text::display(name), text::display(value))),
+                (Some(name), None) => lines.push(text::display(name)),
+                (None, Some(value)) => lines.push(text::display(value)),
+                (None, None) => {}
+            }
+            if let Some(summary) = &result.summary {
+                lines.push(text::display(summary));
+            }
+            if let Some(session) = result.session {
+                lines.push(format!("reported for s{}", session));
+            }
+            add(
+                result.time_ns,
+                Entry { time_ns: result.time_ns, mark, reference: String::new(), who: self.adapter_name(result.adapter), title, lines, buttons: Vec::new() },
+            );
+        }
+        for restore in &self.restores {
+            let what = match restore.kind {
+                records::RESTORE_UNDO => "Undid",
+                records::RESTORE_CHECKPOINT => "Restored",
+                records::RESTORE_FILE => "Restored a file from",
+                _ => "Imported",
+            };
+            let mut lines = vec![format!("{} of {} files changed", restore.applied, restore.steps)];
+            if restore.refused > 0 {
+                lines.push(format!("{} files were left alone: they had changed since the preview", restore.refused));
+            }
+            if restore.state == records::RESTORE_INTERRUPTED {
+                lines.push("interrupted before it finished".to_string());
+            }
+            if let Some(checkpoint) = restore.checkpoint {
+                lines.push(format!("what it replaced is in checkpoint c{}", checkpoint));
+            }
+            add(
+                restore.time_ns,
+                Entry {
+                    time_ns: restore.time_ns,
+                    mark: Mark::Restored,
+                    reference: format!("r{}", restore.id),
+                    who: Vec::new(),
+                    title: format!("{} {}", what, text::display(&restore.source)).into_bytes(),
+                    lines,
+                    buttons: vec![Button::Compare, Button::Restore],
+                },
+            );
+        }
+        for time in &self.gap_times {
+            add(
+                *time,
+                Entry {
+                    time_ns: *time,
+                    mark: Mark::Gap,
+                    reference: String::new(),
+                    who: Vec::new(),
+                    title: b"History gap".to_vec(),
+                    lines: vec!["a change here couldn't be recorded; `amber status --state DIR` names the files".to_string()],
+                    buttons: Vec::new(),
+                },
+            );
+        }
+        entries
+    }
+
+    /// A time for a list, as a date and a clock time in the given offset.
+    pub fn stamp(ns: i64, offset: i64) -> String {
+        format!("{} {}", when::date(ns, offset), when::clock(ns, offset))
+    }
+}
+
+/// What a live file holds, read where the workspace's files are. `Unknown` for anything but a
+/// regular file with one link, or one too large to record.
+pub fn current_state(root: &[u8], path: &[u8]) -> (State, Option<Vec<u8>>) {
+    let mut full = root.to_vec();
+    full.push(b'/');
+    full.extend_from_slice(path);
+    let fd = match sys::open_absolute(&full, sys::O_RDONLY | sys::O_NONBLOCK | sys::O_NOFOLLOW, 0) {
+        Ok(fd) => fd,
+        Err(sys::ENOENT) | Err(sys::ENOTDIR) => return (State::Absent, Some(Vec::new())),
+        Err(_) => return (State::Unknown, None),
+    };
+    let regular = matches!(sys::fstat(fd), Ok(stat) if stat.mode & sys::S_IFMT == sys::S_IFREG && stat.nlink == 1);
+    let bytes = if regular { crate::store::read_all(fd, crate::store::MAX_CAPTURE).ok() } else { None };
+    sys::close(fd);
+    match bytes {
+        Some(bytes) => {
+            let digest: Digest = amber_blake3::hash(&bytes);
+            (State::Present(digest), Some(bytes))
+        }
+        None => (State::Unknown, None),
+    }
+}

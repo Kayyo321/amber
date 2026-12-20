@@ -11,10 +11,14 @@
 
 mod backend;
 mod capture;
+mod cli_restore;
+mod cli_status;
+mod client;
 mod collection;
 mod control;
 mod fs;
 mod history;
+mod mcp;
 mod mounting;
 mod ops;
 mod reconcile;
@@ -22,6 +26,7 @@ mod records;
 mod sqlite;
 mod store;
 mod sys;
+mod view;
 mod zstd;
 
 use amber_blake3 as blake3;
@@ -89,7 +94,7 @@ pub fn describe(errno: i32) -> &'static str {
     }
 }
 
-fn fail(message: &str) -> u8 {
+pub fn fail(message: &str) -> u8 {
     eprintln!("amber: {}", message);
     1
 }
@@ -106,6 +111,13 @@ fn main() -> u8 {
         return 2;
     }
     let command = args[1].clone();
+    // The interface's commands take their own arguments. What they leave is the daemon's.
+    let families: [fn(&[u8], &[Vec<u8>]) -> Option<u8>; 3] = [cli_status::run, cli_restore::run, mcp::run];
+    for family in families {
+        if let Some(code) = family(&command, &args[2..]) {
+            return code;
+        }
+    }
     let mut options =
         Options { backing: None, mountpoint: None, state: None, max_bytes: None, grace: DEFAULT_GRACE, hide_history: false, baseline: false };
     let mut foreground = false;
@@ -186,7 +198,7 @@ fn check_state_privacy(state_dir: u32, state: &[u8]) -> Result<(), String> {
 }
 
 /// A descriptor of `path` and its canonical absolute path, as the kernel resolves it.
-fn canonical(path: &[u8]) -> Result<(u32, Vec<u8>), i32> {
+pub fn canonical(path: &[u8]) -> Result<(u32, Vec<u8>), i32> {
     let fd = sys::open_absolute(path, sys::O_PATH | sys::O_DIRECTORY, 0)?;
     let mut link = b"/proc/self/fd/".to_vec();
     link.extend_from_slice(fd.to_string().as_bytes());
@@ -201,7 +213,7 @@ fn canonical(path: &[u8]) -> Result<(u32, Vec<u8>), i32> {
 }
 
 /// `$XDG_STATE_HOME/amber/ID`, or `$HOME/.local/state/amber/ID`, where ID names the backing tree.
-fn default_state(backing: &[u8]) -> Option<Vec<u8>> {
+pub fn default_state(backing: &[u8]) -> Option<Vec<u8>> {
     let mut base = match std::env::var_bytes(b"XDG_STATE_HOME") {
         Some(dir) if dir.first() == Some(&b'/') => dir.to_vec(),
         _ => {
@@ -646,7 +658,7 @@ fn print_lines(lines: &[Vec<u8>]) {
 }
 
 /// The state directory of the Amber mount at `mountpoint`, from the mount's source.
-fn state_of_mount(mountpoint: &[u8]) -> Option<Vec<u8>> {
+pub fn state_of_mount(mountpoint: &[u8]) -> Option<Vec<u8>> {
     let fd = sys::open_absolute(b"/proc/self/mountinfo", sys::O_RDONLY, 0).ok()?;
     let table = store::read_all(fd, 1 << 22);
     sys::close(fd);
@@ -727,7 +739,7 @@ fn unmount(options: Options) -> u8 {
 }
 
 /// Opens the state directory and takes its lock, or says that a daemon holds it.
-fn lock_state(state: &[u8]) -> Result<(u32, bool), String> {
+pub fn lock_state(state: &[u8]) -> Result<(u32, bool), String> {
     let dir = sys::open_absolute(state, sys::O_PATH | sys::O_DIRECTORY, 0)
         .map_err(|errno| format!("can't open {}: {}", show(state), describe(errno)))?;
     check_filesystem(dir, "the state directory")?;

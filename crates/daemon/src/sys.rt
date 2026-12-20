@@ -485,6 +485,12 @@ pub fn pid() -> u32 {
     linux::getpid() as u32
 }
 
+/// The process that started this one.
+#[unconfined]
+pub fn parent_pid() -> u32 {
+    linux::getppid() as u32
+}
+
 /// How many columns the terminal at `fd` has, or nothing if it isn't a terminal.
 #[unconfined]
 pub fn terminal_columns(fd: u32) -> Option<usize> {

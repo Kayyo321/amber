@@ -40,6 +40,7 @@ rattle_binary(
         "//crates/core:amber_core",
         "//crates/plan:amber_plan",
         "//crates/review:amber_review",
+        "//crates/term:amber_term",
         "//crates/wire:amber_wire",
         "@rattle//library/std",
     ],
