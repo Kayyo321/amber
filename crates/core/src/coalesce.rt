@@ -17,7 +17,10 @@ pub enum RenamePlan {
 }
 
 #[total]
-pub fn plan_rename(source_tracked: bool, destination_tracked: bool) -> RenamePlan {
+pub fn plan_rename(source_tracked: bool, destination_tracked: bool) -> RenamePlan
+    ensures destination { specs.records_destination result ≡ destination_tracked }
+    ensures source { specs.records_source result ≡ source_tracked }
+{
     match (source_tracked, destination_tracked) {
         (true, true) => RenamePlan::Move,
         (false, true) => RenamePlan::AtomicSave,
@@ -28,13 +31,17 @@ pub fn plan_rename(source_tracked: bool, destination_tracked: bool) -> RenamePla
 
 /// Whether a plan records anything at the destination.
 #[total]
-pub fn records_destination(plan: RenamePlan) -> bool {
+pub fn records_destination(plan: RenamePlan) -> bool
+    ensures { result ≡ specs.records_destination plan }
+{
     matches!(plan, RenamePlan::Move | RenamePlan::AtomicSave)
 }
 
 /// Whether a plan records a departure from the source.
 #[total]
-pub fn records_source(plan: RenamePlan) -> bool {
+pub fn records_source(plan: RenamePlan) -> bool
+    ensures { result ≡ specs.records_source plan }
+{
     matches!(plan, RenamePlan::Move | RenamePlan::Departure)
 }
 

@@ -7,7 +7,9 @@ use crate::names;
 /// Splits an absolute path into its components. It refuses a path that isn't absolute, has an empty
 /// component other than a trailing one, or has a `.` or `..` component. `/` has no components.
 #[total]
-pub fn components(path: &[u8]) -> Option<Vec<Vec<u8>>> {
+pub fn components(path: &[u8]) -> Option<Vec<Vec<u8>>>
+    ensures { result ≡ specs.split path.now }
+{
     let rest = match path {
         [b'/', rest @ ..] => rest,
         _ => return None,
@@ -36,7 +38,9 @@ pub fn components(path: &[u8]) -> Option<Vec<Vec<u8>>> {
 
 /// Whether the components `outer` are a prefix of `inner`, so that `inner` is `outer` or below it.
 #[total]
-pub fn contains(outer: &[Vec<u8>], inner: &[Vec<u8>]) -> bool {
+pub fn contains(outer: &[Vec<u8>], inner: &[Vec<u8>]) -> bool
+    ensures { result ≡ specs.is_prefix outer.now inner.now }
+{
     if outer.len() > inner.len() {
         return false;
     }
@@ -52,7 +56,9 @@ pub fn contains(outer: &[Vec<u8>], inner: &[Vec<u8>]) -> bool {
 
 /// Whether two paths are the same or one is below the other.
 #[total]
-pub fn overlaps(a: &[Vec<u8>], b: &[Vec<u8>]) -> bool {
+pub fn overlaps(a: &[Vec<u8>], b: &[Vec<u8>]) -> bool
+    ensures { result ≡ (specs.is_prefix a.now b.now || specs.is_prefix b.now a.now) }
+{
     contains(a, b) || contains(b, a)
 }
 
@@ -67,7 +73,16 @@ pub enum LayoutError {
 
 /// Checks that the backing tree, the state directory and the mountpoint are three distinct absolute
 /// paths, none inside another.
-pub fn check_layout(backing: &[u8], state: &[u8], mountpoint: &[u8]) -> Result<(), LayoutError> {
+pub fn check_layout(backing: &[u8], state: &[u8], mountpoint: &[u8]) -> Result<(), LayoutError>
+    ensures {
+        result ≡ Ok ()
+        → (b s m : List (List ℕ))
+        → specs.split backing.now ≡ Some b → specs.split state.now ≡ Some s → specs.split mountpoint.now ≡ Some m
+        → (specs.is_prefix b s ≡ false) × (specs.is_prefix s b ≡ false)
+          × (specs.is_prefix b m ≡ false) × (specs.is_prefix m b ≡ false)
+          × (specs.is_prefix s m ≡ false) × (specs.is_prefix m s ≡ false)
+    }
+{
     let backing = match components(backing) {
         Some(it) => it,
         None => return Err(LayoutError::NotAbsolute),

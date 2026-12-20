@@ -1,0 +1,12 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+-- The default tactic tries every goal that no proof below answers. The decoders' goals are about
+-- `split_at` and lengths, which its list lemmas cover. `le_number` facts need a lemma on
+-- `from_le_bytes`, which the first build will name.
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_lists
+from native.List use elements, lengths
+from std.List use append-nil, append_assoc
+
+pub ruleset default_tactic = (auto, with_lists, elements, lengths, append-nil, append_assoc)

@@ -1,0 +1,91 @@
+-- The vocabulary of amber_core's contracts. Bytes are natural numbers, and byte strings are lists.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.amber_core.types use coalesce-RenamePlan, Move, AtomicSave, Departure, Untracked
+
+-- `.amber`
+abbrev pub reserved : List ℕ
+reserved = [ 46, 97, 109, 98, 101, 114 ]
+
+-- `.amberignore`
+abbrev pub ignore_file : List ℕ
+ignore_file = [ 46, 97, 109, 98, 101, 114, 105, 103, 110, 111, 114, 101 ]
+
+abbrev pub same_bytes : List ℕ → List ℕ → Bool
+same_bytes [] [] = true
+same_bytes (a ∷ as) (b ∷ bs) = eqb a b && same_bytes as bs
+same_bytes _ _ = false
+
+-- Whether a byte string has a `/` (47) or a NUL.
+abbrev pub has_bad_byte : List ℕ → Bool
+has_bad_byte [] = false
+has_bad_byte (byte ∷ rest) = eqb byte 0 || eqb byte 47 || has_bad_byte rest
+
+-- 1 to 255 bytes, no `/` or NUL, and not `.` or `..`.
+abbrev pub is_valid_name : List ℕ → Bool
+is_valid_name name =
+    ltb 0 (length name) && leb (length name) 255
+    && not (same_bytes name [ 46 ]) && not (same_bytes name [ 46, 46 ])
+    && not (has_bad_byte name)
+
+abbrev pub ends_with : List ℕ → List ℕ → Bool
+ends_with text suffix =
+    leb (length suffix) (length text) && same_bytes (drop (length text - length suffix) text) suffix
+
+abbrev pub starts_with : List ℕ → List ℕ → Bool
+starts_with text prefix = leb (length prefix) (length text) && same_bytes (take (length prefix) text) prefix
+
+-- `*.tmp`, `*.swp`, `.#*` or `4913`.
+abbrev pub is_ephemeral : List ℕ → Bool
+is_ephemeral name =
+    ends_with name [ 46, 116, 109, 112 ] || ends_with name [ 46, 115, 119, 112 ]
+    || starts_with name [ 46, 35 ] || same_bytes name [ 52, 57, 49, 51 ]
+
+abbrev pub records_destination : coalesce-RenamePlan → Bool
+records_destination Move = true
+records_destination AtomicSave = true
+records_destination Departure = false
+records_destination Untracked = false
+
+abbrev pub records_source : coalesce-RenamePlan → Bool
+records_source Move = true
+records_source AtomicSave = false
+records_source Departure = true
+records_source Untracked = false
+
+abbrev pub member : ℕ → List ℕ → Bool
+member _ [] = false
+member x (y ∷ rest) = eqb x y || member x rest
+
+abbrev pub has_digest : List ℕ → List (List ℕ) → Bool
+has_digest _ [] = false
+has_digest x (y ∷ rest) = same_bytes x y || has_digest x rest
+
+abbrev pub same_parts : List (List ℕ) → List (List ℕ) → Bool
+same_parts [] [] = true
+same_parts (a ∷ as) (b ∷ bs) = same_bytes a b && same_parts as bs
+same_parts _ _ = false
+
+-- Whether `outer`'s components are a prefix of `inner`'s.
+abbrev pub is_prefix : List (List ℕ) → List (List ℕ) → Bool
+is_prefix outer inner = leb (length outer) (length inner) && same_parts outer (take (length outer) inner)
+
+-- The rest of an absolute path after its `/`: `done` holds the components so far and `part` the one
+-- being read.
+abbrev pub split_parts : List (List ℕ) → List ℕ → List ℕ → Option (List (List ℕ))
+split_parts done part [] =
+    cond (eqb (length part) 0) (Some done) (cond (is_valid_name part) (Some (done ++ [ part ])) None)
+split_parts done part (byte ∷ rest) =
+    cond (eqb byte 47)
+      (cond (is_valid_name part) (split_parts (done ++ [ part ]) [] rest) None)
+      (split_parts done (part ++ [ byte ]) rest)
+
+-- An absolute path's components, or `None` for a path that isn't absolute or has an empty, `.` or `..`
+-- component other than a trailing empty one.
+abbrev pub split : List ℕ → Option (List (List ℕ))
+split [] = None
+split (byte ∷ rest) = cond (eqb byte 47) (split_parts [] [] rest) None

@@ -14,7 +14,9 @@ pub struct Object {
 
 /// The objects that no root references. Roots are the objects of retained revisions, which include
 /// deletion preimages, of unresolved intents, and of open handles.
-pub fn unreferenced(objects: &[Object], roots: &[Digest]) -> Vec<Digest> {
+pub fn unreferenced(objects: &[Object], roots: &[Digest]) -> Vec<Digest>
+    ensures { (digest : List ℕ) → specs.has_digest digest result ≡ true → specs.has_digest digest roots.now ≡ false }
+{
     let mut sorted_roots = roots.to_vec();
     sorted_roots.sort();
     sorted_roots.dedup();

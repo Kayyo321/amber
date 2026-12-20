@@ -26,6 +26,20 @@ bazel test //crates/...               # each crate's #[test] functions
 bazel test //tests:mount_test         # a real kernel mount (Linux, root, /dev/fuse)
 ```
 
+## Proofs
+
+Each verified crate keeps its contract vocabulary in `specs/Lib.antt` and its proofs in `proofs/`. The
+contracts were written without a compiler, so the first build will name goals the default tactic can't close
+and loop invariants it asks for. Those go in `proofs/Invariants.antt` and `proofs/Lib.antt`. What has a
+contract so far:
+
+- `amber_core`: node ID tagging, name validity and the reserved name, route verdicts for the virtual tree,
+  rename coalescing, the default ignore rules, path containment and layout checks, protected revisions in
+  retention, unreferenced objects in GC, and the top of the history tree.
+- `amber_wire`: bounded reads, header and name parsing, version negotiation, batch forgets, writes, and the
+  sizes of every reply it encodes.
+- `amber_blake3`: the hex encoding. The hash is checked against the published test vectors, not proved.
+
 ## Running
 
 ```sh

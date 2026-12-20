@@ -66,7 +66,9 @@ pub struct Attr {
 /// The size of `fuse_attr`.
 pub const ATTR_LEN: usize = 88;
 
-pub fn push_attr(out: &mut Vec<u8>, attr: &Attr) {
+pub fn push_attr(out: &mut Vec<u8>, attr: &Attr)
+    ensures { length out.new ≡ length out.old + 88 }
+{
     push_u64(out, attr.ino);
     push_u64(out, attr.size);
     push_u64(out, attr.blocks);
@@ -86,7 +88,9 @@ pub fn push_attr(out: &mut Vec<u8>, attr: &Attr) {
 }
 
 /// `fuse_entry_out`, for `LOOKUP`, `MKDIR` and `CREATE`. Validity is in whole seconds.
-pub fn push_entry(out: &mut Vec<u8>, nodeid: u64, generation: u64, valid_seconds: u64, attr: &Attr) {
+pub fn push_entry(out: &mut Vec<u8>, nodeid: u64, generation: u64, valid_seconds: u64, attr: &Attr)
+    ensures { length out.new ≡ length out.old + 128 }
+{
     push_u64(out, nodeid);
     push_u64(out, generation);
     push_u64(out, valid_seconds);
@@ -153,7 +157,9 @@ pub fn push_statfs(out: &mut Vec<u8>, it: &Statfs) {
 pub const WANTED_FLAGS: u32 = (1 << 3) | (1 << 5);
 
 /// `fuse_init_out` for 7.31: 64 bytes.
-pub fn push_init(out: &mut Vec<u8>, kernel_flags: u32, max_readahead: u32) {
+pub fn push_init(out: &mut Vec<u8>, kernel_flags: u32, max_readahead: u32)
+    ensures { length out.new ≡ length out.old + 64 }
+{
     push_u32(out, MAJOR);
     push_u32(out, MINOR);
     push_u32(out, max_readahead);
@@ -186,7 +192,11 @@ pub fn dirent_len(name_len: usize) -> usize {
 /// Appends one `fuse_dirent` unless the body would pass `limit` bytes. Returns whether it did.
 /// `kind` is the type's bits of `st_mode` shifted down by 12, as `DT_` values are. `offset` is the
 /// cookie for the entry after this one.
-pub fn push_dirent(out: &mut Vec<u8>, body_start: usize, limit: usize, ino: u64, offset: u64, kind: u32, name: &[u8]) -> bool {
+pub fn push_dirent(out: &mut Vec<u8>, body_start: usize, limit: usize, ino: u64, offset: u64, kind: u32, name: &[u8]) -> bool
+    requires { body_start ≤ length out.old }
+    ensures bounded { length out.old - body_start ≤ limit → length out.new - body_start ≤ limit }
+    ensures refused { result ≡ false → out.new ≡ out.old }
+{
     let size = dirent_len(name.len());
     if out.len() - body_start + size > limit {
         return false;

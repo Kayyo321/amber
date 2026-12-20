@@ -77,7 +77,10 @@ impl Rules {
 
     /// Whether the path with these components is ignored. `is_dir` says whether the last one is a
     /// directory. Every other component is a directory.
-    pub fn is_ignored(&self, components: &[Vec<u8>], is_dir: bool) -> bool {
+    pub fn is_ignored(&self, components: &[Vec<u8>], is_dir: bool) -> bool
+        ensures ignore_file { components.now ≡ [ specs.ignore_file ] → result ≡ false }
+        ensures root { components.now ≡ [] → result ≡ false }
+    {
         let count = components.len();
         if count == 0 {
             return false;
@@ -117,7 +120,9 @@ impl Rules {
 }
 
 /// Whether a name is one that editors use for a temp file or a lock: `*.tmp`, `*.swp`, `.#*` or `4913`.
-pub fn is_ephemeral(name: &[u8]) -> bool {
+pub fn is_ephemeral(name: &[u8]) -> bool
+    ensures { result ≡ specs.is_ephemeral name.now }
+{
     name.ends_with(b".tmp") || name.ends_with(b".swp") || name.starts_with(b".#") || name == b"4913"
 }
 

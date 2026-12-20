@@ -12,19 +12,26 @@ pub const FIRST_BACKING: u64 = 2;
 
 /// Whether `id` is in the virtual range.
 #[total]
-pub fn is_virtual(id: u64) -> bool {
+pub fn is_virtual(id: u64) -> bool
+    ensures { result ≡ leb types.nodes-VIRTUAL_BIT id }
+{
     id >= VIRTUAL_BIT
 }
 
 /// Whether `id` is in the backing range, which includes the root but not 0.
 #[total]
-pub fn is_backing(id: u64) -> bool {
+pub fn is_backing(id: u64) -> bool
+    ensures { result ≡ (not (eqb id 0) && ltb id types.nodes-VIRTUAL_BIT) }
+{
     id != 0 && id < VIRTUAL_BIT
 }
 
 /// The backing ID with the given index, counting from the first after the root.
 #[total]
-pub fn backing_id(index: u64) -> Option<u64> {
+pub fn backing_id(index: u64) -> Option<u64>
+    ensures { (id : ℕ) → result ≡ Some id → (2 ≤ id) × (id < types.nodes-VIRTUAL_BIT) }
+    ensures injective { (id : ℕ) → result ≡ Some id → id ≡ index + 2 }
+{
     if index < VIRTUAL_BIT - FIRST_BACKING {
         Some(index + FIRST_BACKING)
     } else {
@@ -34,7 +41,10 @@ pub fn backing_id(index: u64) -> Option<u64> {
 
 /// The virtual ID with the given index.
 #[total]
-pub fn virtual_id(index: u64) -> Option<u64> {
+pub fn virtual_id(index: u64) -> Option<u64>
+    ensures { (id : ℕ) → result ≡ Some id → types.nodes-VIRTUAL_BIT ≤ id }
+    ensures injective { (id : ℕ) → result ≡ Some id → id ≡ types.nodes-VIRTUAL_BIT + index }
+{
     if index < VIRTUAL_BIT {
         Some(VIRTUAL_BIT + index)
     } else {

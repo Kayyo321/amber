@@ -46,7 +46,10 @@ impl<'a> Reader<'a> {
     }
 
     #[total]
-    pub fn take(&mut self, count: usize) -> Result<&'a [u8], WireError> {
+    pub fn take(&mut self, count: usize) -> Result<&'a [u8], WireError>
+        ensures taken { (front : List ℕ) → specs.ok_bytes result ≡ Some front → (length front ≡ count) × (front ++ self.new.rest.now ≡ self.old.rest.now) }
+        ensures short { specs.ok_bytes result ≡ None → (length self.old.rest.now < count) × (self.new.rest.now ≡ self.old.rest.now) }
+    {
         if count > self.rest.len() {
             return Err(WireError::Short);
         }
@@ -62,13 +65,17 @@ impl<'a> Reader<'a> {
     }
 
     #[total]
-    pub fn u32(&mut self) -> Result<u32, WireError> {
+    pub fn u32(&mut self) -> Result<u32, WireError>
+        ensures { (n : ℕ) → result ≡ Ok n → (4 + length self.new.rest.now ≡ length self.old.rest.now) × (n ≡ specs.le_number (take 4 self.old.rest.now)) }
+    {
         let b = self.take(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
     #[total]
-    pub fn u64(&mut self) -> Result<u64, WireError> {
+    pub fn u64(&mut self) -> Result<u64, WireError>
+        ensures { (n : ℕ) → result ≡ Ok n → (8 + length self.new.rest.now ≡ length self.old.rest.now) × (n ≡ specs.le_number (take 8 self.old.rest.now)) }
+    {
         let b = self.take(8)?;
         Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
     }
@@ -77,7 +84,11 @@ impl<'a> Reader<'a> {
 /// Splits one frame, as one `read` of `/dev/fuse` returned it, into its header and its body. The
 /// header's length has to be the frame's.
 #[total]
-pub fn parse_header(frame: &[u8]) -> Result<(InHeader, &[u8]), WireError> {
+pub fn parse_header(frame: &[u8]) -> Result<(InHeader, &[u8]), WireError>
+    ensures bounded { (body : List ℕ) → specs.header_body result ≡ Some body → length body + 40 ≡ length frame.now }
+    ensures length { (body : List ℕ) → specs.header_body result ≡ Some body → specs.le_number (take 4 frame.now) ≡ length frame.now }
+    ensures short { length frame.now < 40 → specs.header_body result ≡ None }
+{
     if frame.len() < IN_HEADER_LEN {
         return Err(WireError::Short);
     }
@@ -100,7 +111,12 @@ pub fn parse_header(frame: &[u8]) -> Result<(InHeader, &[u8]), WireError> {
 /// Takes one NUL-terminated name from the front of `bytes`, and returns it without its NUL along with
 /// what follows. The name can't be empty.
 #[total]
-pub fn take_name(bytes: &[u8]) -> Result<(&[u8], &[u8]), WireError> {
+pub fn take_name(bytes: &[u8]) -> Result<(&[u8], &[u8]), WireError>
+    ensures {
+        (name rest : List ℕ) → specs.name_and_rest result ≡ Some (name, rest)
+        → (0 < length name) × (specs.has_zero name ≡ false) × (name ++ [ 0 ] ++ rest ≡ bytes.now)
+    }
+{
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == 0 {
@@ -117,7 +133,9 @@ pub fn take_name(bytes: &[u8]) -> Result<(&[u8], &[u8]), WireError> {
 
 /// A body that is exactly one name, as for `LOOKUP`, `UNLINK` and `RMDIR`.
 #[total]
-pub fn only_name(body: &[u8]) -> Result<&[u8], WireError> {
+pub fn only_name(body: &[u8]) -> Result<&[u8], WireError>
+    ensures { (name : List ℕ) → specs.ok_bytes result ≡ Some name → (0 < length name) × (specs.has_zero name ≡ false) × (name ++ [ 0 ] ≡ body.now) }
+{
     let (name, rest) = take_name(body)?;
     if rest.len() != 0 {
         return Err(WireError::BadName);
@@ -152,7 +170,10 @@ pub enum Negotiation {
 }
 
 #[total]
-pub fn negotiate(init: &InitIn) -> Negotiation {
+pub fn negotiate(init: &InitIn) -> Negotiation
+    ensures { result ≡ types.Negotiation.Accept → (init.now.major ≡ 7) × (31 ≤ init.now.minor) }
+    ensures newer { 7 < init.now.major → result ≡ types.Negotiation.OfferMajor }
+{
     if init.major > MAJOR {
         Negotiation::OfferMajor
     } else if init.major < MAJOR || init.minor < MINOR {
@@ -169,7 +190,9 @@ pub fn parse_forget(body: &[u8]) -> Result<u64, WireError> {
 }
 
 /// `fuse_batch_forget_in` and its `fuse_forget_one`s, as pairs of node ID and count.
-pub fn parse_batch_forget(body: &[u8]) -> Result<Vec<(u64, u64)>, WireError> {
+pub fn parse_batch_forget(body: &[u8]) -> Result<Vec<(u64, u64)>, WireError>
+    ensures { (pairs : List (ℕ × ℕ)) → result ≡ Ok pairs → 8 + 16 * length pairs ≤ length body.now }
+{
     let mut r = Reader::new(body);
     let count = r.u32()?;
     let _dummy = r.u32()?;
@@ -339,7 +362,9 @@ pub struct WriteIn<'a> {
 }
 
 #[total]
-pub fn parse_write(body: &[u8]) -> Result<WriteIn<'_>, WireError> {
+pub fn parse_write(body: &[u8]) -> Result<WriteIn<'_>, WireError>
+    ensures { (data : List ℕ) → specs.write_data result ≡ Some data → (length data + 40 ≡ length body.now) × (length data ≡ specs.le_number (take 4 (drop 16 body.now))) }
+{
     let mut r = Reader::new(body);
     let fh = r.u64()?;
     let offset = r.u64()?;

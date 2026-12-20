@@ -120,7 +120,9 @@ fn starts_with(path: &[Vec<u8>], prefix: &[Vec<u8>]) -> bool {
 }
 
 /// What `path`, below `.amber`, names. `.amber` itself and the four views are always directories.
-pub fn resolve(events: &[Event], path: &[Vec<u8>]) -> Lookup {
+pub fn resolve(events: &[Event], path: &[Vec<u8>]) -> Lookup
+    ensures top { path.now ≡ [] → result ≡ types.Lookup.Dir }
+{
     if path.len() == 0 {
         return Lookup::Dir;
     }

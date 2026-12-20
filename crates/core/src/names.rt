@@ -11,7 +11,9 @@ pub const NAME_MAX: usize = 255;
 
 /// Whether `name` can be one component of a path: 1 to 255 bytes, no `/` or NUL, and not `.` or `..`.
 #[total]
-pub fn is_valid_name(name: &[u8]) -> bool {
+pub fn is_valid_name(name: &[u8]) -> bool
+    ensures { result ≡ specs.is_valid_name name.now }
+{
     if name.len() == 0 || name.len() > NAME_MAX {
         return false;
     }
@@ -23,7 +25,9 @@ pub fn is_valid_name(name: &[u8]) -> bool {
 
 /// Whether `name` has a `/` or a NUL byte.
 #[total]
-pub fn has_separator_or_nul(name: &[u8]) -> bool {
+pub fn has_separator_or_nul(name: &[u8]) -> bool
+    ensures { result ≡ specs.has_bad_byte name.now }
+{
     for &byte in name {
         if byte == 0 || byte == b'/' {
             return true;
@@ -34,7 +38,9 @@ pub fn has_separator_or_nul(name: &[u8]) -> bool {
 
 /// Whether `name`, as a child of the directory described by `parent_is_root`, is the reserved `.amber`.
 #[total]
-pub fn is_reserved(parent_is_root: bool, name: &[u8]) -> bool {
+pub fn is_reserved(parent_is_root: bool, name: &[u8]) -> bool
+    ensures { result ≡ (parent_is_root && specs.same_bytes name.now specs.reserved) }
+{
     parent_is_root && name == RESERVED
 }
 

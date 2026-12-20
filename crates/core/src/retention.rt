@@ -36,7 +36,9 @@ fn bucket(time_ns: i64, now_ns: i64) -> Option<(u8, i64)> {
 /// The IDs of the revisions to keep, sorted. `protected` lists revisions that are kept whatever their
 /// age: the latest content of each tracked live path, those that pending recovery needs, and those
 /// whose objects an open handle pins.
-pub fn plan(candidates: &[Candidate], now_ns: i64, protected: &[u64]) -> Vec<u64> {
+pub fn plan(candidates: &[Candidate], now_ns: i64, protected: &[u64]) -> Vec<u64>
+    ensures protected { (id : ℕ) → specs.member id protected.now ≡ true → specs.member id result ≡ true }
+{
     let mut keep: Vec<u64> = protected.to_vec();
     // (path, tier, bucket, time, id) for those in a bucket.
     let mut bucketed: Vec<(Vec<u8>, u8, i64, i64, u64)> = Vec::new();

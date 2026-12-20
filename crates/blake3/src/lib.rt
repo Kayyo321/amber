@@ -285,7 +285,9 @@ pub fn hash(input: &[u8]) -> [u8; OUT_LEN] {
 
 /// The digest as 64 lowercase hex characters, as CAS object names use it.
 #[total]
-pub fn to_hex(digest: &[u8; OUT_LEN]) -> [u8; 2 * OUT_LEN] {
+pub fn to_hex(digest: &[u8; OUT_LEN]) -> [u8; 2 * OUT_LEN]
+    ensures { specs.all_hex result ≡ true }
+{
     let digits = b"0123456789abcdef";
     let mut out = [0; 2 * OUT_LEN];
     for i in 0..OUT_LEN {
