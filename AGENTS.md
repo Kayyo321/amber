@@ -1,6 +1,6 @@
 # Agents contributing to Amber
 
-Amber is a mountable versioning filesystem. The canonical spec is [`docs/amber.md`](docs/amber.md). Read it before changing behavior.
+Amber is a design for a mountable versioning filesystem. The canonical spec is [`docs/amber.md`](docs/amber.md). Read it before changing behavior.
 
 ## Language and toolchain
 
@@ -11,7 +11,7 @@ Amber is a mountable versioning filesystem. The canonical spec is [`docs/amber.m
 - `--proved` builds target **x86-64 Linux**. That is the primary verification target.
 - Do not add Cargo, `Cargo.toml`, crates.io dependencies, or a Rust package manager workflow.
 
-Iterate with `rattle build --unproved` or Bazel `proved = False` only for local speed. A change to verified core is done when a `--proved` build checks.
+Iterate with `rattle build --unproved` or Bazel `proved = False` only for local speed. Before claiming a verified-core change, run the pinned proved target, name the checked contracts, and separately test the Linux/FFI behaviors those contracts assume.
 
 ## Verification boundary (TCB)
 
@@ -31,17 +31,16 @@ Isolate C FFI behind **narrow, explicitly audited shims**:
 |---|---|
 | `libzstd` | Compress / decompress object payloads |
 | `libsqlite3` | WAL metadata index |
-| `libfuse3` (optional) | `fusermount3` mount helper only |
 
-The FUSE data path is Rattle framing on `/dev/fuse`. Do not route request parsing through `libfuse3`. Each foreign function needs a written contract; a false FFI axiom voids the proof.
+`fusermount3` is an external mount helper, not a linked FFI data path. The FUSE data path is Rattle framing on `/dev/fuse`. Do not route request parsing through `libfuse3`. Each foreign function needs a written contract; a false FFI axiom voids the proof.
 
 ## Hard invariants
 
-1. **Backing directory stays a plain tree.** After `amber unmount`, the backing directory is an ordinary filesystem tree with the user's files intact. Amber state (CAS objects, SQLite) lives outside that tree. Unmounting never traps data.
-2. **`.amber/` is virtual and read-only.** Every mutating operation on a `.amber/` path returns `EROFS`. Resolution never escapes the mount root.
-3. **Virtual inodes are tagged.** Virtual inode numbers set the `1 << 63` high bit so they never collide with backing inodes.
+1. **The backing directory owns live data.** After `amber unmount`, the backing directory is an ordinary filesystem tree with the user's files intact. Amber state (CAS objects, SQLite) lives outside that tree. Unmount must not require replaying Amber state to recover live bytes.
+2. **`.amber/` is virtual and read-only.** Reject mutations against virtual nodes and both operands of cross-namespace operations with `EROFS`; lexical normalization is not proof of backing-root confinement.
+3. **Virtual inodes are tagged.** Allocate low-range backing FUSE identities and high-range virtual identities; do not forward raw host inode numbers.
 
-Reject any change that weakens these invariants.
+Reject any change that weakens these invariants. For capture and GC changes, test crash recovery, durable reference publication, deletion preimages and open-handle pins. Do not describe v1 as POSIX-transparent, crash-atomic across stores, or a backup.
 
 ## Spec and doc hygiene
 

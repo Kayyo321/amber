@@ -1,32 +1,21 @@
 # Amber v1 specification
 
-Amber is a mountable versioning filesystem written in [Rattle](https://github.com/anthropics/rattle). This document is the canonical v1 project spec.
+Amber is a design for a Linux versioning filesystem built with [Rattle](https://github.com/anthropics/rattle). This is the v1 specification, not a claim that mounting, crash recovery, or proofs are implemented.
 
 ## 1. Overview, goals, and non-goals
 
-Amber wraps any existing directory. A FUSE mount presents that directory as a normal read-write tree. Writes, renames, and deletes are recorded into a content-addressed store. History is visible as a read-only virtual tree under `.amber/`.
+Amber mounts a separate view of an existing backing directory. The backing filesystem owns the live bytes; Amber stores selected historical file contents in separate local state. History is visible through a read-only virtual `.amber/` tree. Amber records through-mount changes only. It is not a backup, a filesystem snapshot, or a tool for reconstructing the tree at an arbitrary time.
 
-### Goals (v1)
+### Supported v1 scope
 
-- x86-64 Linux `/dev/fuse` passthrough of a backing directory
-- Automatic versioning of file mutations
-- Read-only history under `.amber/` (`by-time/`, `by-file/`, `deleted/`, `by-proc/`)
-- Content-addressed blobs (BLAKE3) with optional zstd
-- SQLite WAL metadata index
-- CLI: `amber mount`, `amber unmount`, `amber status`, `amber gc`
-
-### Non-goals (v1)
-
-- Distributed sync or replication
-- Multi-host locking
-- Encryption at rest
-- Kernel modules
-- macOS or Windows mounts (see [§10](#10-cross-platform-strategy))
-- Content-defined chunking (v2; see [§4](#4-content-addressed-storage-cas))
+- One local x86-64 Linux daemon per backing tree and state directory, owned by one user; no `allow_other` or cross-user history access. Backing storage and state must use local filesystems with the required rename, locking, and sync semantics.
+- Regular single-link files and directories; basic reads, writes, truncates, directory operations, and regular-file renames. Symlink traversal, hard links, special files, writable shared mappings, writeback caching, directory renames, rename exchange and cross-mount operations are not supported in v1. Return an explicit error for unsupported operations rather than claiming transparent POSIX passthrough.
+- No versioning of pre-mount changes, direct writes through the backing path, or metadata-only changes; unrecorded file contents are captured only when needed by a supported through-mount operation. External mutation while mounted is unsupported. An advisory lock coordinates Amber instances, not ordinary writers. Refuse configurations that Amber can detect violate these assumptions.
+- No distributed sync, encryption at rest, whole-tree restore, multi-user isolation policy, or macOS/Windows support in v1.
 
 ### Backing-directory safety invariant
 
-The backing directory **must always remain a plain, intact filesystem tree**. Amber stores CAS objects and the SQLite index in a separate state directory. `.amber/` exists only in the mounted view. After `amber unmount`, every user file is still a regular path on the backing filesystem. Unmounting never traps data.
+Unmount must never require replaying or exporting the CAS to recover the live tree. All successful live writes go to the ordinary backing filesystem. State and mountpoint must be distinct from and outside the backing tree, with no overlaps among the three. Refuse a real root `.amber` rather than hiding it. State is private to the mounting user and must not be reachable through the mount. A lost or corrupt state directory can lose history, but must not make live files unreadable in the backing filesystem.
 
 ## 2. Language and verification boundary (Rattle)
 
@@ -39,66 +28,19 @@ Amber is written in Anthropic's Rattle:
 - Primary `--proved` target: x86-64 Linux
 - No Cargo, no crates.io
 
-A Bazel build of a proved crate also verifies it. `rattle build --unproved` is for iteration only and carries no Rattle guarantees.
+Pin the compiler, proof kernel, and Linux target in the build and CI before claiming verification. Local unproved builds are not proof evidence. CI must run the proved target and list the named contracts that passed.
 
-### Trusted computing base
+### Proof scope and assumptions
 
-| Layer | Contents | Trust |
-|---|---|---|
-| **Verified core** | Path canonicalization, virtual `.amber/` resolution, ignore matching, atomic-save coalescing, GC mark-and-sweep reachability, `/dev/fuse` wire parser, BLAKE3 hashing | Pure Rattle with contracts; `--proved` on x86-64 Linux |
-| **Trusted FFI** | `libzstd` (compress/decompress), `libsqlite3` (WAL index), optional `libfuse3` (`fusermount3` mount helper) | Narrow audited shims; each foreign contract is an axiom |
-| **Trusted OS** | Linux `/dev/fuse`, backing-filesystem syscalls, `/proc/<pid>/comm`, `/proc/<pid>/stat` | Kernel and procfs behave as documented |
+| Component | Required evidence |
+|---|---|
+| Pure planners and wire decoder | Prove the stated properties of path classification, virtual routing, ignore matching, event classification, bounded decoding and GC reachability. Include malformed input and total success/error cases. |
+| Physical filesystem boundary | Test the descriptor-relative syscall layer, confinement, lifetime and error propagation. Lexical path validation is not an OS confinement proof. |
+| Native and persistent components | Audit each SQLite/zstd FFI contract and document which properties depend on the kernel, mount helper, compiler and filesystem. Prove the pure planner separately from effects unless the integration theorem is actually established. |
 
-Foreign calls are isolated. The FUSE request path is parsed in Rattle from `/dev/fuse` frames. `libfuse3` is not on the data path.
+BLAKE3 is used as an established content identifier; a proof of the implementation would not prove collision resistance. Keep conformance to published test vectors separate from any claims about the filesystem.
 
-### Example contract: virtual path resolution
-
-```rattle
-#![targets("x86_64-linux")]
-
-pub enum Resolve {
-    Backing,
-    Virtual,
-    NotFound,
-    Reject,
-}
-
-/// Classify a mount-relative path. `path` is well-formed:
-/// no NUL, bounded length, no leading `/`.
-#[total]
-pub fn resolve_virtual(path: &[u8]) -> Resolve
-    requires { specs.well_formed path }
-    ensures reject {
-        specs.escapes_root path ⊎ specs.has_dotdot path
-            → result ≡ Resolve::Reject
-    }
-    ensures amber {
-        specs.canonical path × specs.is_amber path × specs.amber_exists path
-            → result ≡ Resolve::Virtual
-    }
-    ensures missing {
-        specs.canonical path × specs.is_amber path
-            × specs.amber_exists path ≡ false
-            → result ≡ Resolve::NotFound
-    }
-    ensures backing {
-        specs.canonical path × specs.is_amber path ≡ false
-            → result ≡ Resolve::Backing
-    }
-{
-    // ...
-}
-```
-
-Callers of mutating VFS ops additionally prove: a `Resolve::Virtual` target yields `EROFS`, and a `Resolve::Reject` target never opens a backing path.
-
-### Caveats
-
-- Rattle is a **research preview**. Anthropic does not maintain or security-audit it as a production toolchain.
-- `--proved` is **x86-64 Linux only**. The backend theorem covers that target.
-- [`rattle-mac`](https://github.com/saadfikri/rattle-mac) is an unproved ARM64/macOS development shim (`--baseline`, no `--proved`). Do not treat macOS builds as verified.
-- Bootstrap: building the official compiler from source takes hours and needs a large x86-64 Linux machine. See [anthropics/rattle](https://github.com/anthropics/rattle).
-- Verified FFI programs are proved down to MIR. Each foreign contract is trusted. A program that foreign code calls into needs `proved = False`.
+The Rattle toolchain is a research preview. Confirm the pinned toolchain’s proved target and FFI boundary in CI; a proved build is not blanket evidence of crash durability, filesystem isolation, or correctness of native libraries. macOS development builds are not verified v1 deployments.
 
 ## 3. System architecture
 
@@ -114,46 +56,28 @@ Callers of mutating VFS ops additionally prove: a `Resolve::Virtual` target yiel
         ├── mount helper         optional fusermount3
         ├── passthrough router   backing paths → host syscalls
         ├── .amber/ interceptor  virtual lookup; writes → EROFS
-        ├── snapshot engine      release / rename / unlink / setattr
-        ├── CAS                  BLAKE3 objects, optional zstd
+        ├── capture engine       sync / close / rename / unlink / truncate
+        ├── CAS                  BLAKE3 objects, zstd
         └── SQLite WAL           revisions, blob refs, indexes
 ```
 
 ### Mount and wire protocol
 
-v1 speaks FUSE protocol **7.31+** by reading and writing `/dev/fuse` directly. Frame layout, opcode dispatch, and reply encoding live in the verified core.
+Negotiate FUSE INIT major/minor and flags, require the v1 baseline of protocol 7.31, and use only the explicitly implemented subset of the negotiated version. Bound all frame and reply lengths. Define opcode error and no-reply behavior individually (including FORGET/BATCH_FORGET); implement reference accounting and stable directory cookies before declaring the mount usable. Keep FUSE node IDs separate from backing inode numbers. Treat `fusermount3` as an external helper executable, not an FFI data path. Pin and test helper FD handoff without granting the Amber daemon extra privilege.
 
-Unprivileged mounts typically need the setuid helper. Amber may invoke a minimal `fusermount3` (from `libfuse3` or the `fuse3` package) solely to open `/dev/fuse` and attach the mount. After that, Amber owns the fd.
+### Filesystem routing and namespace
 
-### Passthrough router
+Hold an open root directory descriptor and use a confined, descriptor-relative resolver for every backing operation. On Linux require `openat2` with beneath, no-symlink and no-mount-crossing restrictions for resolution, plus pinned parent descriptors for mutations; reject mount setups where the resolver is unavailable. Do not substitute canonical strings and ordinary `openat` for containment. The deployment assumption is exclusive mutation through Amber, including no external namespace relocation while mounted.
 
-For every path that is not under `.amber/`:
+Intercept the root component `.amber` at lookup, directory enumeration, and every operation entry point, including both operands of rename/link and requests targeting an existing virtual handle or node ID. Mutations within or across the reserved namespace return `EROFS`, including mutation of a missing child. A failed virtual lookup never falls through to backing storage. Use kernel permission checking and preserve backing permission checks for the live view. Only capture files the daemon may read as well as mutate; if preimage access is denied, reject the tracked mutation before changing the backing tree. History may retain bytes after live permissions tighten; this is a private single-user archive, not a multi-user authorization boundary.
 
-1. Canonicalize the mount-relative path against the backing root.
-2. Reject `..` escape, NUL, and overlong components.
-3. Issue the corresponding syscall on the backing directory (`openat`, `read`, `write`, `renameat`, `unlinkat`, `ftruncate`, …).
-4. Mirror success and errno to the FUSE reply.
+### Capture, ordering, and acknowledgment
 
-The backing directory is the source of truth for current file contents. The CAS holds historical bytes.
-
-### Snapshot capture
-
-Amber records a revision when a mutation becomes durable on the backing tree:
-
-| Trigger | Recorded op | Notes |
-|---|---|---|
-| `release` on a dirty write handle | `write` | Hash the closed file; skip if the BLAKE3 digest equals the previous revision |
-| `rename` | `rename` or coalesced `write` | See [§7](#7-atomic-editor-saves-and-process-attribution) |
-| `unlink` | `unlink` | Previous blob remains referenced by history |
-| `setattr` truncation | `truncate` | Includes `O_TRUNC` opens that change size |
-
-Directory creates and metadata-only `setattr` (mode, times) do not create content revisions in v1.
-
-Capture may run synchronously on the FUSE thread or be queued to a worker. Either way, the CAS object is durable (`fsync` + `rename`) before the SQLite revision commits.
-
-### `.amber/` interception
-
-Any lookup whose first component is `.amber` is served from the virtual tree. Mutating operations (`write`, `create`, `mkdir`, `unlink`, `rename`, `setattr`, `link`, `symlink`, `mknod`, `fallocate`) return **`EROFS`**. Lookups never follow `.amber/` into the backing directory, and virtual resolution never escapes the mount root.
+- Serialize mutations and capture in v1. Allow at most one writable handle per eligible file and reject conflicting rename/unlink/truncate requests while it is open (except its own supported writes). Keep a stable descriptor for capture; never reopen a mutable name in a background job. Hash the bytes of the exact version being recorded. Nonmutating readers may continue subject to ordinary backing-file semantics.
+- A dirty handle represents a batch, not one revision per write syscall. Successful `write` means the backing write succeeded, not that history or data reached stable storage. On `fsync`, sync backing bytes and publish that tracked batch before reporting success; repeated sync without new writes is idempotent. Capture at the first eligible `flush` and at `release` as a last resort; `release` errors cannot be relied on to reach the caller. Multiple flushes are possible, so use dirty generations. Honor sync-open flags or reject them explicitly until implemented. A nonreportable capture error must surface in `status` as degraded history, not disappear.
+- Capture the actual preimage before a destructive operation: first tracked write or truncate to an existing file, unlink, and rename over an existing tracked destination. For replacement, record the destination preimage and resulting destination bytes as distinct transitions when they differ. An existing file may have no prior revision. An unchanged save may omit its duplicate content revision, but never omit an actual pathname change or deletion.
+- For tracked destructive operations, durably record an operation intent (including required preimage refs) before backing mutation. A pre-mutation history failure blocks the operation. After success, publish only observed, stable postimages in an ordered metadata transaction; sync affected backing files/directories at the appropriate durable boundary. If a later step fails, do not claim the mutation was rolled back. Preserve the unresolved intent, report the failure where possible, and suspend further tracked mutations until recovery can settle it or explicitly record a gap.
+- The backing tree, CAS, and SQLite are separate persistence domains. After a crash, reconcile incomplete intents before mounting read-write; a proven completed outcome may be published idempotently, otherwise record a visible gap without inferring a historical event from current bytes alone. Never advance the history boundary on an unresolved operation. Document process-crash and sudden-power-loss guarantees separately against the supported storage assumptions.
 
 ## 4. Content-addressed storage (CAS)
 
@@ -171,172 +95,53 @@ Objects are named by **BLAKE3**, implemented in pure Rattle. The digest is 32 by
   objects/
     aa/
       bb/
-        aabb…<64-hex-blake3>.zst
+        <64-hex-blake3>.zst
 ```
 
-`aa` and `bb` are the first two bytes of the digest. Default `<amber-state>` is `$XDG_STATE_HOME/amber/<id>`, where `<id>` is derived from the canonical backing path. `--state DIR` overrides it. State never lives inside the backing tree.
+`aa` and `bb` are the first two bytes of the digest. Default `<amber-state>` is `$XDG_STATE_HOME/amber/<id>`, where `<id>` is derived from the canonical backing path, with stored backing identity checked on every mount. `--state DIR` overrides it. State never lives inside the backing tree.
 
-### Compression
+### Object format and publication
 
-Payloads are compressed with **zstd level 3** via `libzstd`, except when the object is already compact:
+Use one canonical encoding in v1: zstd level 3, including for already compressed inputs. Compression heuristics may be revisited only with a versioned, self-describing format; identical bytes must not acquire different encodings based on their filename. The `.zst` suffix therefore means zstd. Hash and size describe uncompressed content. Verify length and digest before exposing recovered content; bound decoding and never treat a missing or invalid object as an empty file.
 
-- Extension skip list: `.png`, `.jpg`, `.zst`, `.gz`, `.mp4`, `.zip`
-- Magic-byte skip: PNG, JPEG, zstd, gzip, ZIP/local-file, ISO BMFF `ftyp`
+Create a unique temp file in the final shard, write and sync it, publish without replacing an existing object, then sync the shard and any newly created ancestor directory entries. Before reusing an existing object, validate that it matches the referenced content. Publish the durable object before committing a new metadata reference. Initialization must durably establish the state directories. Startup handles abandoned temps and unreferenced finals; do not delete an in-flight publication.
 
-Skipped objects are stored as raw bytes. The on-disk suffix remains `.zst` for a uniform shard layout; the SQLite `blobs.codec` column records `0` (raw) or `1` (zstd).
-
-### Crash-safe writes
-
-1. Write the payload to `objects/aa/bb/<hex>.tmp.<pid>.<n>`
-2. `fsync` the temp file
-3. `rename` onto the final object path
-4. `fsync` the shard directory
-
-Readers open only the final name. A crash leaves a temp file that GC may delete after the grace window.
-
-### v1 blobs and v2 chunking
-
-v1 stores **whole-file blobs**. Identical contents share one object.
-
-v2 may add **FastCDC** manifests: a file revision points at a manifest blob listing chunk hashes. The v1 schema reserves `blobs.kind` (`0` = whole file, `1` = chunk, `2` = manifest) so manifests can land without a rewrite.
+V1 uses whole-file objects. Set and document finite limits for capture size, staging space and decoder resources, including deterministic behavior when a limit is hit. Future chunk manifests require a new format and a reachability contract of their own; no compatibility is implied.
 
 ## 5. Metadata index (SQLite WAL)
 
-Open the database with:
+Check that WAL is active; set `foreign_keys=ON` and `synchronous=FULL` on every write connection. WAL `NORMAL` does not satisfy the power-loss durability claim. Respect SQLite's database and WAL lifecycle; never copy only the live database file as a backup. Identify the format and schema version before opening state for writes. Refuse unsupported versions. See [SQLite's synchronous modes](https://sqlite.org/pragma.html#pragma_synchronous).
 
-```sql
-PRAGMA journal_mode=WAL;
-PRAGMA synchronous=NORMAL;
-PRAGMA foreign_keys=ON;
-```
+### Record model
 
-### Schema
+This is the required data model, not a provisional SQL migration:
 
-```sql
-CREATE TABLE blobs (
-    hash             BLOB PRIMARY KEY,          -- 32-byte BLAKE3
-    size             INTEGER NOT NULL,          -- uncompressed bytes
-    stored_size      INTEGER NOT NULL,          -- bytes on disk
-    codec            INTEGER NOT NULL,          -- 0 = raw, 1 = zstd
-    kind             INTEGER NOT NULL DEFAULT 0,-- 0 = file, 1 = chunk, 2 = manifest
-    created_at       INTEGER NOT NULL           -- unix nanoseconds
-);
+| Record | Required fields and constraints |
+|---|---|
+| Object | Unique 32-byte digest; nonnegative logical and stored sizes; encoding version. All content references are foreign keys with restrictive deletion. |
+| Revision | Never-reused positive ID, operation, raw relative path bytes, observed UTC time, optional raw rename-source path, nullable content reference by operation, optional process observation. Append IDs in commit order. |
+| Live path state | Present or absent as last observed, with latest eligible content revision when applicable. Do not infer liveness from older retained rows or digest equality. |
+| Capture intent or gap | Never-reused operation ID, affected paths and stage, preimage references where present, and an explicit outcome or reason if recovery cannot establish it. |
+| Deletion queue | Object digest awaiting physical deletion, represented durably even across a restart. |
 
-CREATE TABLE revisions (
-    id               INTEGER PRIMARY KEY,
-    path             TEXT NOT NULL,             -- mount-relative, UTF-8
-    ts               INTEGER NOT NULL,          -- unix nanoseconds
-    op               TEXT NOT NULL,             -- write | rename | unlink | truncate
-    blob_hash        BLOB,                      -- NULL for unlink
-    prev_hash        BLOB,
-    size             INTEGER,
-    mode             INTEGER,
-    pid              INTEGER,
-    proc             TEXT,                      -- /proc/<pid>/comm
-    proc_start       INTEGER,                   -- start_time ticks
-    rename_from      TEXT,                      -- set when op = rename
-    FOREIGN KEY (blob_hash) REFERENCES blobs(hash)
-);
-
-CREATE INDEX idx_rev_path_ts ON revisions(path, ts);
-CREATE INDEX idx_rev_ts      ON revisions(ts);
-CREATE INDEX idx_rev_proc    ON revisions(proc, ts);
-CREATE INDEX idx_rev_op_ts   ON revisions(op, ts);
-```
-
-A revision insert and any new `blobs` row commit in one transaction, after the CAS object is durable.
+Store names as BLOB, not as UTF-8 text: Linux names are byte strings except for NUL and component separators. Use UTC wall time for browsing only. Use IDs to break equal timestamps and to order recorded operations despite clock rollback. A deletion row directly references the pre-unlink bytes when a preimage exists; retained deletion rows are GC roots for those bytes. Index raw path and operation/process keys with time and ID to support stable range queries.
 
 ### Virtual inodes
 
-Backing files keep their host inode numbers. Virtual `.amber/` nodes use a deterministic tag:
-
-```
-virt_ino = (1 << 63) | stable_id
-```
-
-`stable_id` is derived from the virtual path (and revision id, when the node is a historical file). Host inode numbers on Linux stay below `1 << 63` for ordinary filesystems, so tagged ids never collide with backing inodes. The tag is stable across lookups for the life of a mount.
+Allocate FUSE IDs from disjoint ranges. Project backing identities into the low range using daemon-managed IDs, not raw `st_ino`; include device identity and lifetime. Reserve the FUSE root ID. Virtual nodes use the high-bit range with collision-free allocation keyed by logical node identity, not a truncated path hash. Stable IDs and reference accounting must hold across lookup, open and forget. An already open historical handle pins its object independently of retention.
 
 ## 6. Virtual read-only history layouts
 
-All four trees are generated from `revisions` at lookup time. Directory listings are snapshots of the index; they are not stored on disk.
+All four views are derived from committed revisions. A directory open freezes its listing (with bounded storage or a stable cursor) for deterministic readdir cookies; a later open sees retention changes. The timestamp component is always UTC with nanoseconds followed by `.<revision-id>`. Never assign suffixes conditionally as history grows. These are per-file revision views, not reconstructable tree snapshots.
 
-Timestamps in path components use UTC `YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ`. If two revisions share a timestamp, the later path appends `.<revision-id>`.
+| View | Example / rule |
+|---|---|
+| `by-time/` | `by-time/2026/12/20/<time.id>/src/main.rt`. The event directory contains the recorded path for one content revision, not the whole tree. Deletions go under `deleted/`. |
+| `by-file/` | `by-file/children/src/children/main.rt/revisions/<time.id>`. Within each logical path node, literal `children` holds original path components and `revisions` holds history. This keeps former files, later directories, and timestamp-like names distinct without expanding raw names. |
+| `deleted/` | Same path structure as `by-file/`, with retained deletion entries exposing pre-unlink bytes, including when the name has since been recreated. An event with unavailable bytes is diagnostic metadata, not an empty historical file. |
+| `by-proc/` | `by-proc/<encoded-comm>/2026/12/20/<time.id>/src/main.rt`. Encode raw process-name bytes without collisions using a tagged representation, reserving a disjoint key for unknown attribution. Exclude deletion entries here. |
 
-### `.amber/by-time/`
-
-Browse history by wall clock, then by the original path.
-
-```
-.amber/by-time/
-  2026/
-    12/
-      20/
-        2026-12-20T14:05:07.123456789Z/
-          src/
-            main.rt
-        2026-12-20T14:06:01.000000000Z/
-          src/
-            main.rt
-```
-
-- Intermediate directories (`2026/`, `12/`, `20/`) exist when at least one revision falls in that range.
-- The leaf tree under a timestamp directory mirrors the path of that revision.
-- File contents are the blob recorded by that revision. `unlink` revisions are omitted from `by-time` file leaves and listed under `deleted/`.
-
-Query: `SELECT … FROM revisions WHERE ts >= ? AND ts < ? ORDER BY ts`.
-
-### `.amber/by-file/`
-
-Browse every recorded revision of one path.
-
-```
-.amber/by-file/
-  src/
-    main.rt/
-      2026-12-20T14:05:07.123456789Z
-      2026-12-20T14:06:01.000000000Z
-```
-
-- Directories under `by-file/` mirror live and historical path prefixes.
-- The final component is a directory named after the file; its children are revision timestamps.
-- Each timestamp file contains that revision's bytes.
-
-Query: `SELECT … FROM revisions WHERE path = ? ORDER BY ts` using `idx_rev_path_ts`.
-
-### `.amber/deleted/`
-
-Browse paths whose latest revision is `unlink`, plus earlier deletions that retention still holds.
-
-```
-.amber/deleted/
-  src/
-    old.rt/
-      2026-12-20T14:10:00.000000000Z
-```
-
-- A path appears when a retained `unlink` revision exists for it.
-- Children are deletion timestamps; content is the last blob before that unlink.
-
-Query: `SELECT … FROM revisions WHERE op = 'unlink' ORDER BY ts` using `idx_rev_op_ts`, grouped by `path`.
-
-### `.amber/by-proc/`
-
-Browse revisions attributed to a process name.
-
-```
-.amber/by-proc/
-  vim/
-    2026-12-20T14:05:07.123456789Z/
-      src/
-        main.rt
-  amber-unknown/
-    …
-```
-
-- The first component is the sanitized `comm` (or `amber-unknown` when attribution failed).
-- Under each process, layout matches `by-time` leaf trees keyed by revision timestamp.
-
-Query: `SELECT … FROM revisions WHERE proc = ? ORDER BY ts` using `idx_rev_proc`.
+History follows the recorded pathname. A rename records a source departure and destination arrival with a common operation identity; do not rewrite preexisting history or promise identity-following across renames. Do not replay historical setuid or executable permissions through the virtual tree; mount without device, setuid or execution privileges.
 
 ## 7. Atomic editor saves and process attribution
 
@@ -355,26 +160,20 @@ Matching is on the final path component. Creates, writes, and unlinks of these n
 
 ### Rename coalescing
 
-When Amber sees `rename(temp → target)`:
+Classify both operands against the same mount-time ignore rules. Operations on ephemeral names follow the same visibility rules as ignored names.
 
-1. If `temp` matches an ephemeral pattern **or** `temp` is an ignored path, treat the rename as an atomic save of `target`.
-2. Hash the new `target` contents with BLAKE3.
-3. If the digest equals the previous revision of `target`, record nothing.
-4. Otherwise record a single `write` revision for `target` (not a `rename` of the temp name).
+| Source → destination | History |
+|---|---|
+| Tracked → tracked | Record source departure and destination arrival together; if overwriting, retain the actual destination preimage. Deduplicate content objects, not name changes. |
+| Ignored → tracked | Treat as an atomic save: capture the tracked destination's preimage if it exists and the new destination bytes; no history under the ignored source name. |
+| Tracked → ignored | Record departure and retain the tracked source's final bytes. Do not create history under the ignored destination. |
+| Ignored → ignored | Pass through without version history. |
 
-A rename between two durable user paths records `op = 'rename'` with `rename_from` set, and updates `by-file` history under the new path. Content is unchanged, so no new blob is stored.
-
-Coalescing is verified core: given the temp name, ignore set, and the two digests, the planner returns `Skip`, `Write`, or `Rename`.
+An ignored or ephemeral name is a capture policy, not permission to suppress an event at a tracked destination. Classify using the actual syscall result; a failed rename changes no committed history.
 
 ### Process attribution
 
-Each FUSE request carries `req.pid`. Amber maps that pid to a command name:
-
-1. Read `/proc/<pid>/stat` field 22 (`start_time`) and `/proc/<pid>/comm`.
-2. Cache the result under `(pid, start_time)` so pid reuse cannot attach the wrong `comm`.
-3. Store `pid`, `proc`, and `proc_start` on the revision.
-
-If `/proc` lookup fails, `proc` is `amber-unknown` and `pid` is still recorded.
+Record a best-effort observation from the initiating FUSE request, not the later flush/release, a background worker, or an authenticated author. For multiple writers to one batch record unknown unless attribution is unambiguous. Bound reads and parse procfs names as bytes. Check process start time around the command read, avoid stale cached command names, and use unknown if the process exited, changed identity during observation, or is not visible. Even a consistent procfs pair cannot authenticate the original request after PID reuse; do not use these fields for authorization or audit claims.
 
 ## 8. Ignore rules, retention, and garbage collection
 
@@ -391,31 +190,20 @@ Built-in defaults, applied even without a file:
 - `*.swp`
 - `.DS_Store`
 
-Ignored paths pass through to the backing directory and produce no revisions and no CAS objects. `.amberignore` itself is versioned. Matching is verified core.
+Read rules once per mount; edits apply at the next mount. Specify precedence, anchoring, escaped characters and directory matching in tests; built-in defaults run first and user rules run in file order (last match wins). Evaluate descendants consistently with ignored parents. Force the root `.amberignore` to remain tracked. Treat rules as byte patterns over mount-relative components. Parse failures block mount with a diagnostic. Ignores are not secure deletion and do not erase previously retained versions.
 
 ### Retention
 
-Default tiered policy, applied per path:
-
-| Age | Keep |
-|---|---|
-| 0 – 24 h | every revision |
-| 24 h – 7 d | one revision per hour (newest in the hour) |
-| 7 d – 30 d | one revision per day |
-| older | one revision per week |
-
-The newest revision of each live path is always kept. An optional storage cap (`amber gc --max-bytes N`) drops oldest weekly (then daily, then hourly) revisions until CAS stored bytes fit, without deleting the newest revision of a live path.
+Use one sampled UTC evaluation time per run and fixed UTC bucket boundaries. Keep all revisions younger than 24 hours, the newest in each hourly bucket from 24 hours to 7 days, daily bucket from 7 to 30 days, and weekly bucket thereafter. Break ties with revision ID. Treat future timestamps as newest until the clock catches up. Always keep latest content for tracked live paths, references needed by pending recovery, and open-object pins. Retained deletion events keep their content refs. A byte cap is best effort; count unique object bytes, account for pending/unreclaimable files separately, and report when protected data makes the target impossible.
 
 ### Garbage collection
 
-GC is a verified Rattle mark-and-sweep planner plus a trusted unlink step:
+Route online GC through the daemon and serialize final mark/revalidation, metadata updates and physical unlink with publication and history opens. Offline GC must obtain the same exclusive state lock. Never use age as the mechanism to protect an active writer or reader.
 
-1. **Plan (pure Rattle).** Load revision timestamps and blob refs. Apply retention. Mark every `blob_hash` still referenced by a kept revision. Sweep unmarked blobs whose `created_at` is older than the grace window.
-2. **Commit.** In one SQLite transaction, delete dropped `revisions` rows and unreferenced `blobs` rows.
-3. **Grace window.** Wait (default 1 hour) so in-flight snapshots and open virtual reads cannot race the unlink.
-4. **Unlink.** Remove swept object files and leftover `*.tmp.*` files older than the grace window.
-
-The planner's contract: every hash referenced by a kept revision is marked; every swept hash is unmarked and older than the grace window.
+1. Plan using all retained revision refs, deletion preimages, unresolved intent refs, and open-handle pins. Determine retention and byte-cap candidates without deleting them yet.
+2. In an exclusive state section, revalidate against current roots, remove dropped history and commit a durable deletion queue for eligible zero-reference objects. Pending-delete objects cannot be opened or republished until deletion is resolved under that same coordinator.
+3. Unlink eligible objects and sync their containing directories before clearing queue entries. Retry restart recovery idempotently. Apply the grace period to stale work only; do not wait in a transaction. Never delete an active temp file. Reconcile unreferenced final files that were published before a failed metadata commit.
+4. Assert that every retained reference resolves to a valid object, after recovery as well as normal completion. Missing referenced objects are integrity errors, never ordinary cache misses.
 
 ## 9. CLI surface and v1 milestones
 
@@ -431,9 +219,9 @@ amber gc      [--state DIR] [--max-bytes N] [--grace SECS]
 | Command | Behavior |
 |---|---|
 | `amber mount` | Open `/dev/fuse`, attach the mount, enter the request loop. `--foreground` keeps the daemon in the foreground. |
-| `amber unmount` | Detach the mount. Backing files remain in place. |
-| `amber status` | Print mount state, revision counts, CAS object counts, stored bytes. |
-| `amber gc` | Run retention + mark-and-sweep. `--max-bytes` enables the storage cap. |
+| `amber unmount` | Drain tracked handles and pending capture before clean detach; report a busy or degraded state explicitly. Backing files remain in place. |
+| `amber status` | Print mount state, revision and object counts, stored bytes, pending recovery and known history gaps. |
+| `amber gc` | Request coordinated retention and collection. `--max-bytes` sets a best-effort target. Report reachable, reclaimed, and pending bytes separately. |
 
 ### Milestones
 
@@ -441,17 +229,24 @@ amber gc      [--state DIR] [--max-bytes N] [--grace SECS]
 `/dev/fuse` session, protocol 7.31 handshake, passthrough of lookup/read/write/rename/unlink/setattr against the backing directory. `.amber` prefix reserved: writes return `EROFS`. Unmount leaves the backing tree intact.
 
 **M2 — Version capture.**  
-BLAKE3, CAS layout, crash-safe object writes, SQLite WAL schema, snapshot triggers (`release`, `rename`, `unlink`, `setattr` truncate). zstd via the audited shim.
+BLAKE3, CAS layout, crash-safe object writes, SQLite WAL schema, snapshot triggers (`fsync`/`flush`/`release`, `rename`, `unlink`, and truncate). zstd via the audited shim.
 
 **M3 — History and attribution.**  
-Virtual trees `by-time/`, `by-file/`, `deleted/`, `by-proc/`. Virtual inode tags. Atomic-save coalescing. Process attribution cache. `.amberignore` and built-in defaults.
+Virtual trees `by-time/`, `by-file/`, `deleted/`, `by-proc/`. Virtual inode tags. Atomic-save coalescing. Best-effort process attribution. `.amberignore` and built-in defaults.
 
 **M4 — Retention, GC, proved core.**  
 Tiered retention, mark-and-sweep planner, grace window, `amber status` / `amber gc`. `--proved` build of the verified core on x86-64 Linux.
 
+### Release gates
+
+- FUSE integration: reserved namespace, both operands, real `.amber` collision, unsupported entry types, closed/reused handles, and small-buffer directory enumeration.
+- Capture: untouched preexisting files, truncate, overwrite, same-content rename, close after sync, sync failure, and a second writer or destructive operation against an open writer.
+- Persistence: interrupt every transition between intent, backing mutation, object publication, SQLite commit, and deletion queue replay. Assert live backing bytes remain accessible and history exposes incomplete coverage instead of inventing entries.
+- Retention and browsing: pinned objects, deletion preimages, concurrent collection and reuse, retention clock rollback, equal timestamps, non-UTF-8 names, and a file replaced by a directory. Exercise real kernel/FUSE mounts and filesystem sync behavior; pure planner proofs and SQLite tests do not substitute for these.
+
 ## 10. Cross-platform strategy
 
-Core logic sits behind an internal `VfsBackend` trait: mount, request loop, backing syscalls, and unmount. v1 implements `VfsBackend` with Linux `/dev/fuse`. CAS, SQLite, ignore, coalescing, and GC stay OS-agnostic Rattle.
+Core logic sits behind an internal `VfsBackend` trait: mount, request loop, backing syscalls, and unmount. v1 implements `VfsBackend` with Linux `/dev/fuse`. Keep pure planners portable where possible; each backend must qualify its own operation, namespace and durability semantics.
 
 v2 macOS options:
 
@@ -466,4 +261,5 @@ v2 macOS options:
 
 - Amber: [https://github.com/Kayyo321/amber](https://github.com/Kayyo321/amber)
 - Rattle: [https://github.com/anthropics/rattle](https://github.com/anthropics/rattle)
+- Linux FUSE I/O: [kernel documentation](https://docs.kernel.org/filesystems/fuse/fuse-io.html)
 - rattle-mac: [https://github.com/saadfikri/rattle-mac](https://github.com/saadfikri/rattle-mac)
