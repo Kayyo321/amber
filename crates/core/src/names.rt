@@ -1,0 +1,71 @@
+//! File names, as Linux sees them: byte strings with no `/` and no NUL.
+
+/// The root component that Amber reserves for its read-only history.
+pub const RESERVED: &[u8] = b".amber";
+
+/// The ignore file at the backing root. It is always tracked.
+pub const IGNORE_FILE: &[u8] = b".amberignore";
+
+/// Linux's `NAME_MAX`.
+pub const NAME_MAX: usize = 255;
+
+/// Whether `name` can be one component of a path: 1 to 255 bytes, no `/` or NUL, and not `.` or `..`.
+#[total]
+pub fn is_valid_name(name: &[u8]) -> bool {
+    if name.len() == 0 || name.len() > NAME_MAX {
+        return false;
+    }
+    if name == b"." || name == b".." {
+        return false;
+    }
+    !has_separator_or_nul(name)
+}
+
+/// Whether `name` has a `/` or a NUL byte.
+#[total]
+pub fn has_separator_or_nul(name: &[u8]) -> bool {
+    for &byte in name {
+        if byte == 0 || byte == b'/' {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `name`, as a child of the directory described by `parent_is_root`, is the reserved `.amber`.
+#[total]
+pub fn is_reserved(parent_is_root: bool, name: &[u8]) -> bool {
+    parent_is_root && name == RESERVED
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_ordinary_names() {
+        assert!(is_valid_name(b"main.rt"));
+        assert!(is_valid_name(b".amber"));
+        assert!(is_valid_name(b"..."));
+        assert!(is_valid_name(&[0xff, 0xfe]));
+    }
+
+    #[test]
+    fn refuses_bad_names() {
+        assert!(!is_valid_name(b""));
+        assert!(!is_valid_name(b"."));
+        assert!(!is_valid_name(b".."));
+        assert!(!is_valid_name(b"a/b"));
+        assert!(!is_valid_name(b"a\0b"));
+        assert!(!is_valid_name(&[b'x'; 256]));
+        assert!(is_valid_name(&[b'x'; 255]));
+    }
+
+    #[test]
+    fn reserves_only_the_root_component() {
+        assert!(is_reserved(true, b".amber"));
+        assert!(!is_reserved(false, b".amber"));
+        assert!(!is_reserved(true, b".amber2"));
+        assert!(!is_reserved(true, b".Amber"));
+    }
+}

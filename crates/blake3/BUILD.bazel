@@ -1,0 +1,9 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# BLAKE3, in pure Rattle, for naming CAS objects. Its tests check the published test vectors' input
+# pattern. That is conformance, not a proof of collision resistance.
+rattle_library(
+    name = "amber_blake3",
+    visibility = ["//visibility:public"],
+    deps = ["@rattle//library/std"],
+)

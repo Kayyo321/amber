@@ -36,7 +36,7 @@ Pin the compiler, proof kernel, and Linux target in the build and CI before clai
 |---|---|
 | Pure planners and wire decoder | Prove the stated properties of path classification, virtual routing, ignore matching, event classification, bounded decoding and GC reachability. Include malformed input and total success/error cases. |
 | Physical filesystem boundary | Test the descriptor-relative syscall layer, confinement, lifetime and error propagation. Lexical path validation is not an OS confinement proof. |
-| Native and persistent components | Audit each SQLite/zstd FFI contract and document which properties depend on the kernel, mount helper, compiler and filesystem. Prove the pure planner separately from effects unless the integration theorem is actually established. |
+| Native and persistent components | Audit each SQLite/zstd/mount-shim FFI contract and document which properties depend on the kernel, mount helper, compiler and filesystem. Prove the pure planner separately from effects unless the integration theorem is actually established. |
 
 BLAKE3 is used as an established content identifier; a proof of the implementation would not prove collision resistance. Keep conformance to published test vectors separate from any claims about the filesystem.
 
@@ -63,7 +63,7 @@ The Rattle toolchain is a research preview. Confirm the pinned toolchain’s pro
 
 ### Mount and wire protocol
 
-Negotiate FUSE INIT major/minor and flags, require the v1 baseline of protocol 7.31, and use only the explicitly implemented subset of the negotiated version. Bound all frame and reply lengths. Define opcode error and no-reply behavior individually (including FORGET/BATCH_FORGET); implement reference accounting and stable directory cookies before declaring the mount usable. Keep FUSE node IDs separate from backing inode numbers. Treat `fusermount3` as an external helper executable, not an FFI data path. Pin and test helper FD handoff without granting the Amber daemon extra privilege.
+Negotiate FUSE INIT major/minor and flags, require the v1 baseline of protocol 7.31, and use only the explicitly implemented subset of the negotiated version. Bound all frame and reply lengths. Define opcode error and no-reply behavior individually (including FORGET/BATCH_FORGET); implement reference accounting and stable directory cookies before declaring the mount usable. Keep FUSE node IDs separate from backing inode numbers. Treat `fusermount3` as an external helper executable, not an FFI data path. Pin and test helper FD handoff without granting the Amber daemon extra privilege. Until the daemon can run that helper, it mounts with mount(2) through the audited `crates/mountshim`, which needs `CAP_SYS_ADMIN`, with `nosuid`, `nodev`, `noexec` and `default_permissions`.
 
 ### Filesystem routing and namespace
 
@@ -89,6 +89,7 @@ Objects are named by **BLAKE3**, implemented in pure Rattle. The digest is 32 by
 
 ```
 <amber-state>/
+  lock
   amber.db
   amber.db-wal
   amber.db-shm
@@ -98,7 +99,7 @@ Objects are named by **BLAKE3**, implemented in pure Rattle. The digest is 32 by
         <64-hex-blake3>.zst
 ```
 
-`aa` and `bb` are the first two bytes of the digest. Default `<amber-state>` is `$XDG_STATE_HOME/amber/<id>`, where `<id>` is derived from the canonical backing path, with stored backing identity checked on every mount. `--state DIR` overrides it. State never lives inside the backing tree.
+`aa` and `bb` are the first two bytes of the digest. `lock` holds the exclusive `flock` that keeps a second daemon off the same state. Default `<amber-state>` is `$XDG_STATE_HOME/amber/<id>` (or `$HOME/.local/state/amber/<id>`), where `<id>` is the first 32 hex characters of the BLAKE3 digest of the canonical backing path, with stored backing identity checked on every mount. `--state DIR` overrides it. State never lives inside the backing tree.
 
 ### Object format and publication
 

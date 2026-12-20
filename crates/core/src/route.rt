@@ -1,0 +1,122 @@
+//! Routing between the backing tree and the virtual `.amber` tree, and which operations each allows.
+
+use crate::names;
+use crate::nodes;
+
+/// Where a node lives.
+#[derive(Clone, Copy)]
+pub enum Space {
+    /// A file or directory in the backing tree, including the root.
+    Backing,
+    /// `.amber` or something below it.
+    Virtual,
+}
+
+/// What an operation does to a node.
+#[derive(Clone, Copy)]
+pub enum Access {
+    Read,
+    Mutate,
+}
+
+/// What Amber does with a request.
+#[derive(Clone, Copy)]
+pub enum Verdict {
+    /// Pass it to the backing tree or the virtual tree.
+    Allow,
+    /// Refuse it with `EROFS`.
+    ReadOnly,
+}
+
+/// Linux's `EROFS`.
+pub const EROFS: i32 = 30;
+
+/// The space of an existing node, by its ID.
+#[total]
+pub fn space_of_node(id: u64) -> Space {
+    if nodes::is_virtual(id) {
+        Space::Virtual
+    } else {
+        Space::Backing
+    }
+}
+
+/// The space of the child `name` of the node `parent`, whether or not that child exists.
+/// A child of a virtual node is virtual, and so is `.amber` at the root. A failed virtual lookup
+/// therefore never reaches the backing tree.
+#[total]
+pub fn space_of_child(parent: u64, name: &[u8]) -> Space {
+    if nodes::is_virtual(parent) || names::is_reserved(parent == nodes::ROOT, name) {
+        Space::Virtual
+    } else {
+        Space::Backing
+    }
+}
+
+/// Whether an access to one node is allowed. Every mutation of the virtual tree is refused.
+#[total]
+pub fn check(space: Space, access: Access) -> Verdict {
+    match (space, access) {
+        (Space::Virtual, Access::Mutate) => Verdict::ReadOnly,
+        _ => Verdict::Allow,
+    }
+}
+
+/// Whether a mutation that names two nodes, such as a rename or a link, is allowed. It is refused if
+/// either operand is virtual.
+#[total]
+pub fn check_pair(from: Space, to: Space) -> Verdict {
+    match (from, to) {
+        (Space::Backing, Space::Backing) => Verdict::Allow,
+        _ => Verdict::ReadOnly,
+    }
+}
+
+/// Whether a mutation of the child `name` of `parent` is allowed, such as create, mkdir or unlink.
+#[total]
+pub fn check_child_mutation(parent: u64, name: &[u8]) -> Verdict {
+    check(space_of_child(parent, name), Access::Mutate)
+}
+
+/// Whether a rename from `(from_parent, from_name)` to `(to_parent, to_name)` is allowed.
+#[total]
+pub fn check_rename(from_parent: u64, from_name: &[u8], to_parent: u64, to_name: &[u8]) -> Verdict {
+    check_pair(space_of_child(from_parent, from_name), space_of_child(to_parent, to_name))
+}
+
+/// Whether a verdict allows the request.
+#[total]
+pub fn allows(verdict: Verdict) -> bool {
+    matches!(verdict, Verdict::Allow)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserves_the_root_component() {
+        assert!(matches!(space_of_child(nodes::ROOT, b".amber"), Space::Virtual));
+        assert!(matches!(space_of_child(5, b".amber"), Space::Backing));
+        assert!(matches!(space_of_child(nodes::ROOT, b"src"), Space::Backing));
+        assert!(matches!(space_of_child(nodes::VIRTUAL_BIT, b"anything"), Space::Virtual));
+    }
+
+    #[test]
+    fn refuses_virtual_mutations() {
+        assert!(!allows(check_child_mutation(nodes::ROOT, b".amber")));
+        assert!(!allows(check_child_mutation(nodes::VIRTUAL_BIT + 3, b"missing")));
+        assert!(allows(check_child_mutation(nodes::ROOT, b"notes.txt")));
+        assert!(allows(check(Space::Virtual, Access::Read)));
+        assert!(!allows(check(Space::Virtual, Access::Mutate)));
+    }
+
+    #[test]
+    fn refuses_either_virtual_operand() {
+        assert!(allows(check_rename(nodes::ROOT, b"a", nodes::ROOT, b"b")));
+        assert!(!allows(check_rename(nodes::ROOT, b"a", nodes::ROOT, b".amber")));
+        assert!(!allows(check_rename(nodes::ROOT, b".amber", nodes::ROOT, b"b")));
+        assert!(!allows(check_rename(nodes::VIRTUAL_BIT, b"x", 7, b"y")));
+        assert!(!allows(check_rename(7, b"y", nodes::VIRTUAL_BIT, b"x")));
+    }
+}

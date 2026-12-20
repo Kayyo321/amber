@@ -1,0 +1,14 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The `amber` command and its FUSE daemon.
+rattle_binary(
+    name = "amber",
+    cc_deps = ["//crates/mountshim"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/blake3:amber_blake3",
+        "//crates/core:amber_core",
+        "//crates/wire:amber_wire",
+        "@rattle//library/std",
+    ],
+)

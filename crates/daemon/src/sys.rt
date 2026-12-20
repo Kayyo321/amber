@@ -1,0 +1,453 @@
+//! The daemon's only door to the kernel. Each function makes one system call through `std::os::linux`,
+//! after checking at run time what the call's contract asks, so that callers outside this module need
+//! no proofs. An error is Linux's positive error number.
+//!
+//! Paths into the backing tree are always resolved by `open_beneath`, which uses `openat2` with
+//! `RESOLVE_BENEATH`, `RESOLVE_NO_SYMLINKS`, `RESOLVE_NO_MAGICLINKS` and `RESOLVE_NO_XDEV` from the
+//! backing root's descriptor. Mutations go through a parent directory's descriptor and a single name.
+
+use std::os::linux;
+
+pub const EPERM: i32 = 1;
+pub const ENOENT: i32 = 2;
+pub const EIO: i32 = 5;
+pub const EBADF: i32 = 9;
+pub const EAGAIN: i32 = 11;
+pub const EEXIST: i32 = 17;
+pub const EXDEV: i32 = 18;
+pub const ENODEV: i32 = 19;
+pub const ENOTDIR: i32 = 20;
+pub const EISDIR: i32 = 21;
+pub const EINVAL: i32 = 22;
+pub const EROFS: i32 = 30;
+pub const ERANGE: i32 = 34;
+pub const ENAMETOOLONG: i32 = 36;
+pub const ENOSYS: i32 = 38;
+pub const ENOTEMPTY: i32 = 39;
+pub const ELOOP: i32 = 40;
+pub const EOPNOTSUPP: i32 = 95;
+pub const EINTR: i32 = 4;
+pub const EBUSY: i32 = 16;
+pub const ESTALE: i32 = 116;
+pub const EPROTO: i32 = 71;
+pub const EMLINK: i32 = 31;
+
+pub const O_RDONLY: u32 = 0;
+pub const O_WRONLY: u32 = 1;
+pub const O_RDWR: u32 = 2;
+pub const O_ACCMODE: u32 = 3;
+pub const O_CREAT: u32 = 0x40;
+pub const O_EXCL: u32 = 0x80;
+pub const O_NOCTTY: u32 = 0x100;
+pub const O_TRUNC: u32 = 0x200;
+pub const O_APPEND: u32 = 0x400;
+pub const O_NONBLOCK: u32 = 0x800;
+pub const O_DSYNC: u32 = 0x1000;
+pub const O_ASYNC: u32 = 0x2000;
+pub const O_DIRECT: u32 = 0x4000;
+pub const O_DIRECTORY: u32 = 0x1_0000;
+pub const O_NOFOLLOW: u32 = 0x2_0000;
+pub const O_NOATIME: u32 = 0x4_0000;
+pub const O_CLOEXEC: u32 = 0x8_0000;
+pub const O_SYNC: u32 = 0x10_1000;
+pub const O_PATH: u32 = 0x20_0000;
+
+/// `openat2`'s `resolve`: beneath the directory, with no symlinks, magic links or mount crossings.
+pub const RESOLVE_CONFINED: u64 = 0x08 | 0x04 | 0x02 | 0x01;
+
+pub const AT_FDCWD: u32 = 0xffff_ff9c;
+pub const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+pub const AT_REMOVEDIR: u32 = 0x200;
+pub const AT_EMPTY_PATH: u32 = 0x1000;
+
+pub const S_IFMT: u32 = 0o170000;
+pub const S_IFDIR: u32 = 0o040000;
+pub const S_IFREG: u32 = 0o100000;
+
+pub const LOCK_EX: u32 = 2;
+pub const LOCK_NB: u32 = 4;
+
+/// The longest path that Linux takes, with its NUL.
+const PATH_MAX: usize = 4096;
+
+/// A system call's answer: a count, or minus an error's number.
+pub fn answer(raw: isize) -> Result<usize, i32> {
+    if raw >= 0 {
+        Ok(raw as usize)
+    } else if raw >= -4095 {
+        Err((0 - raw) as i32)
+    } else {
+        Err(EIO)
+    }
+}
+
+fn unit(raw: isize) -> Result<(), i32> {
+    match answer(raw) {
+        Ok(_) => Ok(()),
+        Err(errno) => Err(errno),
+    }
+}
+
+/// `text` with a NUL at its end, unless it has a NUL or is too long for Linux.
+pub fn terminated(text: &[u8]) -> Option<Vec<u8>>
+    ensures { (bytes : List ℕ) → result ≡ Some bytes → specs.linux.is_string bytes ≡ true }
+{
+    if text.len() >= PATH_MAX {
+        return None;
+    }
+    let mut string = Vec::new();
+    for &byte in text {
+        if byte == 0 {
+            return None;
+        }
+        string.push(byte);
+    }
+    string.push(0);
+    Some(string)
+}
+
+/// The first four bytes of a buffer as a little-endian number, as the call table reads it.
+fn first_word(bytes: &[u8; 24]) -> u32 {
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+/// Opens `path`, relative to the directory `dir`, without leaving it, following a symlink or a magic
+/// link, or crossing a mount. `path` is `.` for `dir` itself. `O_NOCTTY` and `O_CLOEXEC` are added, and
+/// `O_ASYNC` and `O_DIRECT` are refused.
+#[partial]
+#[unconfined]
+pub fn open_beneath(dir: u32, path: &[u8], flags: u32, mode: u32) -> Result<u32, i32> {
+    let string = match terminated(path) {
+        Some(it) => it,
+        None => return Err(ENAMETOOLONG),
+    };
+    if flags & (O_ASYNC | O_DIRECT) != 0 {
+        return Err(EINVAL);
+    }
+    // `openat2` refuses any flag but these four with `O_PATH`, and refuses a mode without `O_CREAT`.
+    let is_path = flags & O_PATH != 0;
+    let all_flags = if is_path { flags | O_CLOEXEC } else { flags | O_NOCTTY | O_CLOEXEC };
+    if is_path && (all_flags & !(O_PATH | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY) != 0 || mode != 0) {
+        return Err(EINVAL);
+    }
+    if all_flags & O_CREAT == 0 && mode != 0 {
+        return Err(EINVAL);
+    }
+    let mut how = [0u8; 24];
+    let flag_bytes = (all_flags as u64).to_le_bytes();
+    let mode_bytes = (mode as u64).to_le_bytes();
+    let resolve_bytes = RESOLVE_CONFINED.to_le_bytes();
+    let mut i = 0;
+    while i < 8 {
+        how[i] = flag_bytes[i];
+        how[8 + i] = mode_bytes[i];
+        how[16 + i] = resolve_bytes[i];
+        i += 1;
+    }
+    let word = first_word(&how);
+    // What the call table asks of `openat2`'s flags: `O_NOCTTY` and neither `O_ASYNC` nor `O_DIRECT`,
+    // or `O_PATH` with only the flags that go with it.
+    let may_open = word / 0x100 % 2 == 1 && word / 0x2000 % 2 == 0 && word / 0x4000 % 2 == 0;
+    let is_plain_path = word / 0x20_0000 % 2 == 1 && word & (0xffff_ffff - 0x2b_0000) == 0;
+    if !may_open && !is_plain_path {
+        return Err(EINVAL);
+    }
+    match answer(linux::openat2(dir, &string, &how, 24)) {
+        Ok(fd) => Ok(fd as u32),
+        Err(errno) => Err(errno),
+    }
+}
+
+/// Opens an absolute path from the daemon's own namespace, such as the backing root or `/dev/fuse`.
+/// This is for setup only. Nothing in the backing tree is opened this way.
+#[partial]
+#[unconfined]
+pub fn open_absolute(path: &[u8], flags: u32, mode: u32) -> Result<u32, i32> {
+    let string = match terminated(path) {
+        Some(it) => it,
+        None => return Err(ENAMETOOLONG),
+    };
+    let all_flags = (flags | O_NOCTTY | O_CLOEXEC) & !(O_ASYNC | O_DIRECT);
+    if all_flags & O_CREAT == 0 && mode != 0 {
+        return Err(EINVAL);
+    }
+    match answer(linux::openat(AT_FDCWD, &string, all_flags, mode)) {
+        Ok(fd) => Ok(fd as u32),
+        Err(errno) => Err(errno),
+    }
+}
+
+/// Closes a descriptor that the caller owns and won't use again.
+#[unconfined]
+pub fn close(fd: u32) {
+    unsafe {
+        linux::close(fd);
+    }
+}
+
+#[unconfined]
+pub fn read(fd: u32, buffer: &mut [u8]) -> Result<usize, i32> {
+    answer(linux::read(fd, buffer))
+}
+
+#[unconfined]
+pub fn write(fd: u32, bytes: &[u8]) -> Result<usize, i32> {
+    answer(linux::write(fd, bytes))
+}
+
+#[unconfined]
+pub fn pread(fd: u32, buffer: &mut [u8], offset: u64) -> Result<usize, i32> {
+    answer(linux::pread64(fd, buffer, offset as usize))
+}
+
+#[unconfined]
+pub fn pwrite(fd: u32, bytes: &[u8], offset: u64) -> Result<usize, i32> {
+    answer(linux::pwrite64(fd, bytes, offset as usize))
+}
+
+#[unconfined]
+pub fn fsync(fd: u32, data_only: bool) -> Result<(), i32> {
+    if data_only {
+        unit(linux::fdatasync(fd))
+    } else {
+        unit(linux::fsync(fd))
+    }
+}
+
+#[unconfined]
+pub fn ftruncate(fd: u32, size: u64) -> Result<(), i32> {
+    unit(linux::ftruncate(fd, size as usize))
+}
+
+#[unconfined]
+pub fn mkdir_at(dir: u32, name: &[u8], mode: u32) -> Result<(), i32> {
+    let string = match terminated(name) {
+        Some(it) => it,
+        None => return Err(ENAMETOOLONG),
+    };
+    unit(linux::mkdirat(dir, &string, mode))
+}
+
+#[unconfined]
+pub fn unlink_at(dir: u32, name: &[u8], is_dir: bool) -> Result<(), i32> {
+    let string = match terminated(name) {
+        Some(it) => it,
+        None => return Err(ENAMETOOLONG),
+    };
+    unit(linux::unlinkat(dir, &string, if is_dir { AT_REMOVEDIR } else { 0 }))
+}
+
+/// `renameat2` with `RENAME_NOREPLACE` (1) or no flags.
+#[unconfined]
+pub fn rename_at(from_dir: u32, from_name: &[u8], to_dir: u32, to_name: &[u8], no_replace: bool) -> Result<(), i32> {
+    let from = match terminated(from_name) {
+        Some(it) => it,
+        None => return Err(ENAMETOOLONG),
+    };
+    let to = match terminated(to_name) {
+        Some(it) => it,
+        None => return Err(ENAMETOOLONG),
+    };
+    let flags = if no_replace { 1 } else { 0 };
+    unit(linux::renameat2(from_dir, &from, to_dir, &to, flags))
+}
+
+#[unconfined]
+pub fn chmod_at(dir: u32, name: &[u8], mode: u32) -> Result<(), i32> {
+    let string = match terminated(name) {
+        Some(it) => it,
+        None => return Err(ENAMETOOLONG),
+    };
+    unit(linux::fchmodat(dir, &string, mode))
+}
+
+#[unconfined]
+pub fn fchmod(fd: u32, mode: u32) -> Result<(), i32> {
+    unit(linux::fchmod(fd, mode))
+}
+
+#[unconfined]
+pub fn chown_at(dir: u32, name: &[u8], uid: u32, gid: u32) -> Result<(), i32> {
+    let string = match terminated(name) {
+        Some(it) => it,
+        None => return Err(ENAMETOOLONG),
+    };
+    let flags = if name.len() == 0 { AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW } else { AT_SYMLINK_NOFOLLOW };
+    unit(linux::fchownat(dir, &string, uid, gid, flags))
+}
+
+/// Sets times by `utimensat`. Each time is seconds and nanoseconds, where the nanoseconds may be
+/// `UTIME_NOW` or `UTIME_OMIT`. An empty name means `dir` itself.
+#[unconfined]
+pub fn set_times_at(dir: u32, name: &[u8], atime: (u64, u64), mtime: (u64, u64)) -> Result<(), i32> {
+    let string = match terminated(name) {
+        Some(it) => it,
+        None => return Err(ENAMETOOLONG),
+    };
+    let mut times = [0u8; 32];
+    let parts = [atime.0.to_le_bytes(), atime.1.to_le_bytes(), mtime.0.to_le_bytes(), mtime.1.to_le_bytes()];
+    let mut i = 0;
+    while i < 32 {
+        times[i] = parts[i / 8][i % 8];
+        i += 1;
+    }
+    let flags = if name.len() == 0 { AT_EMPTY_PATH } else { AT_SYMLINK_NOFOLLOW };
+    unit(linux::utimensat(dir, &string, Some(&times), flags))
+}
+
+pub const UTIME_NOW: u64 = (1 << 30) - 1;
+pub const UTIME_OMIT: u64 = (1 << 30) - 2;
+
+/// What `struct stat` says, in the fields that FUSE needs.
+#[derive(Clone, Copy)]
+pub struct Stat {
+    pub dev: u64,
+    pub ino: u64,
+    pub nlink: u64,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub rdev: u64,
+    pub size: u64,
+    pub blksize: u64,
+    pub blocks: u64,
+    pub atime: u64,
+    pub atime_nsec: u64,
+    pub mtime: u64,
+    pub mtime_nsec: u64,
+    pub ctime: u64,
+    pub ctime_nsec: u64,
+}
+
+fn word_at(buffer: &[u8; 144], at: usize) -> u64
+    requires { at + 8 ≤ 144 }
+{
+    u64::from_le_bytes([
+        buffer[at],
+        buffer[at + 1],
+        buffer[at + 2],
+        buffer[at + 3],
+        buffer[at + 4],
+        buffer[at + 5],
+        buffer[at + 6],
+        buffer[at + 7],
+    ])
+}
+
+fn half_at(buffer: &[u8; 144], at: usize) -> u32
+    requires { at + 4 ≤ 144 }
+{
+    u32::from_le_bytes([buffer[at], buffer[at + 1], buffer[at + 2], buffer[at + 3]])
+}
+
+fn decode_stat(buffer: &[u8; 144]) -> Stat {
+    Stat {
+        dev: word_at(buffer, 0),
+        ino: word_at(buffer, 8),
+        nlink: word_at(buffer, 16),
+        mode: half_at(buffer, 24),
+        uid: half_at(buffer, 28),
+        gid: half_at(buffer, 32),
+        rdev: word_at(buffer, 40),
+        size: word_at(buffer, 48),
+        blksize: word_at(buffer, 56),
+        blocks: word_at(buffer, 64),
+        atime: word_at(buffer, 72),
+        atime_nsec: word_at(buffer, 80),
+        mtime: word_at(buffer, 88),
+        mtime_nsec: word_at(buffer, 96),
+        ctime: word_at(buffer, 104),
+        ctime_nsec: word_at(buffer, 112),
+    }
+}
+
+#[unconfined]
+pub fn fstat(fd: u32) -> Result<Stat, i32> {
+    let mut buffer = [0u8; 144];
+    answer(linux::fstat(fd, &mut buffer))?;
+    Ok(decode_stat(&buffer))
+}
+
+/// The status of `name` in the directory `dir`, without following a symlink. An empty name means
+/// `dir` itself.
+#[unconfined]
+pub fn stat_at(dir: u32, name: &[u8]) -> Result<Stat, i32> {
+    let string = match terminated(name) {
+        Some(it) => it,
+        None => return Err(ENAMETOOLONG),
+    };
+    let flags = if name.len() == 0 { AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW } else { AT_SYMLINK_NOFOLLOW };
+    let mut buffer = [0u8; 144];
+    answer(linux::newfstatat(dir, &string, &mut buffer, flags))?;
+    Ok(decode_stat(&buffer))
+}
+
+/// What `struct statfs` says, in the fields that FUSE needs.
+#[derive(Clone, Copy)]
+pub struct Statfs {
+    pub bsize: u64,
+    pub blocks: u64,
+    pub bfree: u64,
+    pub bavail: u64,
+    pub files: u64,
+    pub ffree: u64,
+    pub namelen: u64,
+    pub frsize: u64,
+}
+
+#[unconfined]
+pub fn fstatfs(fd: u32) -> Result<Statfs, i32> {
+    let mut buffer = [0u8; 120];
+    answer(linux::fstatfs(fd, &mut buffer))?;
+    let word = |at: usize| -> u64 {
+        let mut bytes = [0u8; 8];
+        let mut i = 0;
+        while i < 8 {
+            bytes[i] = buffer[at + i];
+            i += 1;
+        }
+        u64::from_le_bytes(bytes)
+    };
+    Ok(Statfs {
+        bsize: word(8),
+        blocks: word(16),
+        bfree: word(24),
+        bavail: word(32),
+        files: word(40),
+        ffree: word(48),
+        namelen: word(64),
+        frsize: word(72),
+    })
+}
+
+/// Reads directory entries into `buffer`, as `linux_dirent64` records.
+#[unconfined]
+pub fn getdents(fd: u32, buffer: &mut [u8; 32768]) -> Result<usize, i32> {
+    answer(linux::getdents64(fd, buffer, 32768))
+}
+
+/// Reads a symlink's target, such as `/proc/self/fd/N`.
+#[unconfined]
+pub fn read_link(path: &[u8], buffer: &mut [u8; 4096]) -> Result<usize, i32> {
+    let string = match terminated(path) {
+        Some(it) => it,
+        None => return Err(ENAMETOOLONG),
+    };
+    answer(linux::readlinkat(AT_FDCWD, &string, buffer, 4096))
+}
+
+/// Takes an exclusive advisory lock, or fails with `EAGAIN` if another process holds it.
+#[unconfined]
+pub fn lock_exclusive(fd: u32) -> Result<(), i32> {
+    unit(linux::flock(fd, LOCK_EX | LOCK_NB))
+}
+
+#[unconfined]
+pub fn uid() -> u32 {
+    linux::getuid() as u32
+}
+
+#[unconfined]
+pub fn gid() -> u32 {
+    linux::getgid() as u32
+}

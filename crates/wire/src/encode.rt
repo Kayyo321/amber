@@ -1,0 +1,273 @@
+//! Encoding replies. A reply is a 16-byte header, `len`, `error` and `unique`, then a body. `begin`
+//! writes the header with a placeholder length, and `finish` fills it in.
+
+use crate::{MAJOR, MAX_WRITE, MINOR, OUT_HEADER_LEN};
+
+pub fn push_u16(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+pub fn push_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+pub fn push_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+/// Starts a successful reply to the request `unique`.
+pub fn begin(unique: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_u32(&mut out, 0);
+    push_u32(&mut out, 0);
+    push_u64(&mut out, unique);
+    out
+}
+
+/// Writes the reply's length into its header.
+pub fn finish(mut out: Vec<u8>) -> Vec<u8> {
+    let len = (out.len() as u32).to_le_bytes();
+    out[0] = len[0];
+    out[1] = len[1];
+    out[2] = len[2];
+    out[3] = len[3];
+    out
+}
+
+/// A reply with no body. `errno` is Linux's positive error number, or 0 for success.
+pub fn error(unique: u64, errno: i32) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_u32(&mut out, OUT_HEADER_LEN as u32);
+    push_u32(&mut out, 0u32.wrapping_sub(errno as u32));
+    push_u64(&mut out, unique);
+    out
+}
+
+/// `fuse_attr`. Times are seconds since the epoch, as Linux's signed values in two's complement.
+#[derive(Clone, Copy)]
+pub struct Attr {
+    pub ino: u64,
+    pub size: u64,
+    pub blocks: u64,
+    pub atime: u64,
+    pub mtime: u64,
+    pub ctime: u64,
+    pub atimensec: u32,
+    pub mtimensec: u32,
+    pub ctimensec: u32,
+    pub mode: u32,
+    pub nlink: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub rdev: u32,
+    pub blksize: u32,
+}
+
+/// The size of `fuse_attr`.
+pub const ATTR_LEN: usize = 88;
+
+pub fn push_attr(out: &mut Vec<u8>, attr: &Attr) {
+    push_u64(out, attr.ino);
+    push_u64(out, attr.size);
+    push_u64(out, attr.blocks);
+    push_u64(out, attr.atime);
+    push_u64(out, attr.mtime);
+    push_u64(out, attr.ctime);
+    push_u32(out, attr.atimensec);
+    push_u32(out, attr.mtimensec);
+    push_u32(out, attr.ctimensec);
+    push_u32(out, attr.mode);
+    push_u32(out, attr.nlink);
+    push_u32(out, attr.uid);
+    push_u32(out, attr.gid);
+    push_u32(out, attr.rdev);
+    push_u32(out, attr.blksize);
+    push_u32(out, 0);
+}
+
+/// `fuse_entry_out`, for `LOOKUP`, `MKDIR` and `CREATE`. Validity is in whole seconds.
+pub fn push_entry(out: &mut Vec<u8>, nodeid: u64, generation: u64, valid_seconds: u64, attr: &Attr) {
+    push_u64(out, nodeid);
+    push_u64(out, generation);
+    push_u64(out, valid_seconds);
+    push_u64(out, valid_seconds);
+    push_u32(out, 0);
+    push_u32(out, 0);
+    push_attr(out, attr);
+}
+
+/// `fuse_attr_out`, for `GETATTR` and `SETATTR`.
+pub fn push_attr_out(out: &mut Vec<u8>, valid_seconds: u64, attr: &Attr) {
+    push_u64(out, valid_seconds);
+    push_u32(out, 0);
+    push_u32(out, 0);
+    push_attr(out, attr);
+}
+
+/// `fuse_open_out`.
+pub fn push_open(out: &mut Vec<u8>, fh: u64, open_flags: u32) {
+    push_u64(out, fh);
+    push_u32(out, open_flags);
+    push_u32(out, 0);
+}
+
+/// `fuse_write_out`.
+pub fn push_write(out: &mut Vec<u8>, size: u32) {
+    push_u32(out, size);
+    push_u32(out, 0);
+}
+
+/// `fuse_kstatfs`, for `STATFS`.
+#[derive(Clone, Copy)]
+pub struct Statfs {
+    pub blocks: u64,
+    pub bfree: u64,
+    pub bavail: u64,
+    pub files: u64,
+    pub ffree: u64,
+    pub bsize: u32,
+    pub namelen: u32,
+    pub frsize: u32,
+}
+
+pub fn push_statfs(out: &mut Vec<u8>, it: &Statfs) {
+    push_u64(out, it.blocks);
+    push_u64(out, it.bfree);
+    push_u64(out, it.bavail);
+    push_u64(out, it.files);
+    push_u64(out, it.ffree);
+    push_u32(out, it.bsize);
+    push_u32(out, it.namelen);
+    push_u32(out, it.frsize);
+    push_u32(out, 0);
+    let mut i = 0;
+    while i < 6 {
+        push_u32(out, 0);
+        i += 1;
+    }
+}
+
+/// `FUSE_ATOMIC_O_TRUNC` and `FUSE_BIG_WRITES`. With the first, an open with `O_TRUNC` truncates as
+/// part of that open, by the handle that it makes, and not by a separate `SETATTR` that names no handle.
+/// Amber asks for nothing else: no writeback cache, no readdirplus and no parallel directory operations.
+pub const WANTED_FLAGS: u32 = (1 << 3) | (1 << 5);
+
+/// `fuse_init_out` for 7.31: 64 bytes.
+pub fn push_init(out: &mut Vec<u8>, kernel_flags: u32, max_readahead: u32) {
+    push_u32(out, MAJOR);
+    push_u32(out, MINOR);
+    push_u32(out, max_readahead);
+    push_u32(out, kernel_flags & WANTED_FLAGS);
+    push_u16(out, 0);
+    push_u16(out, 0);
+    push_u32(out, MAX_WRITE);
+    push_u32(out, 1);
+    push_u16(out, 0);
+    push_u16(out, 0);
+    let mut i = 0;
+    while i < 8 {
+        push_u32(out, 0);
+        i += 1;
+    }
+}
+
+/// The reply to an INIT from a kernel with a newer major version: only our major, so it asks again.
+pub fn push_init_major_only(out: &mut Vec<u8>) {
+    push_u32(out, MAJOR);
+    push_u32(out, 0);
+}
+
+/// The size of a `fuse_dirent` with a name of `name_len` bytes, padded to 8.
+pub fn dirent_len(name_len: usize) -> usize {
+    let unpadded = 24 + name_len;
+    (unpadded + 7) / 8 * 8
+}
+
+/// Appends one `fuse_dirent` unless the body would pass `limit` bytes. Returns whether it did.
+/// `kind` is the type's bits of `st_mode` shifted down by 12, as `DT_` values are. `offset` is the
+/// cookie for the entry after this one.
+pub fn push_dirent(out: &mut Vec<u8>, body_start: usize, limit: usize, ino: u64, offset: u64, kind: u32, name: &[u8]) -> bool {
+    let size = dirent_len(name.len());
+    if out.len() - body_start + size > limit {
+        return false;
+    }
+    push_u64(out, ino);
+    push_u64(out, offset);
+    push_u32(out, name.len() as u32);
+    push_u32(out, kind);
+    out.extend_from_slice(name);
+    while (out.len() - body_start) % 8 != 0 {
+        out.push(0);
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Attr {
+        Attr {
+            ino: 2,
+            size: 5,
+            blocks: 8,
+            atime: 1,
+            mtime: 2,
+            ctime: 3,
+            atimensec: 0,
+            mtimensec: 0,
+            ctimensec: 0,
+            mode: 0o100644,
+            nlink: 1,
+            uid: 1000,
+            gid: 1000,
+            rdev: 0,
+            blksize: 4096,
+        }
+    }
+
+    #[test]
+    fn sizes_match_the_kernel_structs() {
+        let mut out = Vec::new();
+        push_attr(&mut out, &sample());
+        assert!(out.len() == ATTR_LEN);
+        let mut entry = Vec::new();
+        push_entry(&mut entry, 2, 0, 1, &sample());
+        assert!(entry.len() == 128);
+        let mut attr_out = Vec::new();
+        push_attr_out(&mut attr_out, 1, &sample());
+        assert!(attr_out.len() == 104);
+        let mut init = Vec::new();
+        push_init(&mut init, 0xffff_ffff, 0x2_0000);
+        assert!(init.len() == 64);
+        let mut statfs = Vec::new();
+        push_statfs(&mut statfs, &Statfs { blocks: 0, bfree: 0, bavail: 0, files: 0, ffree: 0, bsize: 0, namelen: 255, frsize: 0 });
+        assert!(statfs.len() == 80);
+    }
+
+    #[test]
+    fn writes_errors_as_negative_numbers() {
+        let reply = error(9, 30);
+        assert!(reply.len() == 16);
+        assert!(reply.split_at(8).0 == [16, 0, 0, 0, 0xe2, 0xff, 0xff, 0xff]);
+    }
+
+    #[test]
+    fn fills_in_the_length() {
+        let mut reply = begin(3);
+        push_write(&mut reply, 5);
+        let reply = finish(reply);
+        assert!(reply[0] == 24 && reply.len() == 24);
+    }
+
+    #[test]
+    fn pads_and_bounds_dirents() {
+        let mut out = begin(1);
+        let start = out.len();
+        assert!(push_dirent(&mut out, start, 64, 2, 1, 4, b"src"));
+        assert!(out.len() - start == 32);
+        assert!(!push_dirent(&mut out, start, 64, 3, 2, 8, b"a-much-longer-name"));
+        assert!(out.len() - start == 32);
+        assert!(dirent_len(8) == 32 && dirent_len(9) == 40 && dirent_len(0) == 24);
+    }
+}

@@ -1,0 +1,483 @@
+//! Bounded decoding of request frames. Every function here takes the bytes that the kernel sent and
+//! either returns what they say or an error. None reads past the end of its input.
+
+use crate::{IN_HEADER_LEN, MAJOR, MINOR};
+
+/// Why a frame can't be read.
+#[derive(Clone, Copy)]
+pub enum WireError {
+    /// The frame or its body is shorter than its fixed part.
+    Short,
+    /// The header's length doesn't match the frame that was read.
+    BadLength,
+    /// A name lacks its NUL, has another NUL, or is empty.
+    BadName,
+    /// A write's size doesn't match its data.
+    BadSize,
+}
+
+/// `fuse_in_header`.
+#[derive(Clone, Copy)]
+pub struct InHeader {
+    pub len: u32,
+    pub opcode: u32,
+    pub unique: u64,
+    pub nodeid: u64,
+    pub uid: u32,
+    pub gid: u32,
+    pub pid: u32,
+}
+
+/// Reads little-endian numbers from the front of a byte string.
+pub struct Reader<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    #[total]
+    pub fn new(bytes: &'a [u8]) -> Reader<'a> {
+        Reader { rest: bytes }
+    }
+
+    /// The bytes that are left.
+    #[total]
+    pub fn rest(&self) -> &'a [u8] {
+        self.rest
+    }
+
+    #[total]
+    pub fn take(&mut self, count: usize) -> Result<&'a [u8], WireError> {
+        if count > self.rest.len() {
+            return Err(WireError::Short);
+        }
+        let (front, back) = self.rest.split_at(count);
+        self.rest = back;
+        Ok(front)
+    }
+
+    #[total]
+    pub fn u16(&mut self) -> Result<u16, WireError> {
+        let b = self.take(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    #[total]
+    pub fn u32(&mut self) -> Result<u32, WireError> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    #[total]
+    pub fn u64(&mut self) -> Result<u64, WireError> {
+        let b = self.take(8)?;
+        Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    }
+}
+
+/// Splits one frame, as one `read` of `/dev/fuse` returned it, into its header and its body. The
+/// header's length has to be the frame's.
+#[total]
+pub fn parse_header(frame: &[u8]) -> Result<(InHeader, &[u8]), WireError> {
+    if frame.len() < IN_HEADER_LEN {
+        return Err(WireError::Short);
+    }
+    let mut r = Reader::new(frame);
+    let len = r.u32()?;
+    let opcode = r.u32()?;
+    let unique = r.u64()?;
+    let nodeid = r.u64()?;
+    let uid = r.u32()?;
+    let gid = r.u32()?;
+    let pid = r.u32()?;
+    let _extensions = r.u16()?;
+    let _padding = r.u16()?;
+    if len as usize != frame.len() {
+        return Err(WireError::BadLength);
+    }
+    Ok((InHeader { len, opcode, unique, nodeid, uid, gid, pid }, r.rest()))
+}
+
+/// Takes one NUL-terminated name from the front of `bytes`, and returns it without its NUL along with
+/// what follows. The name can't be empty.
+#[total]
+pub fn take_name(bytes: &[u8]) -> Result<(&[u8], &[u8]), WireError> {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0 {
+            if i == 0 {
+                return Err(WireError::BadName);
+            }
+            let (name, rest) = bytes.split_at(i);
+            return Ok((name, rest.split_at(1).1));
+        }
+        i += 1;
+    }
+    Err(WireError::BadName)
+}
+
+/// A body that is exactly one name, as for `LOOKUP`, `UNLINK` and `RMDIR`.
+#[total]
+pub fn only_name(body: &[u8]) -> Result<&[u8], WireError> {
+    let (name, rest) = take_name(body)?;
+    if rest.len() != 0 {
+        return Err(WireError::BadName);
+    }
+    Ok(name)
+}
+
+/// `fuse_init_in`. Kernels from 7.36 send `flags2` and more, which Amber doesn't use.
+#[derive(Clone, Copy)]
+pub struct InitIn {
+    pub major: u32,
+    pub minor: u32,
+    pub max_readahead: u32,
+    pub flags: u32,
+}
+
+#[total]
+pub fn parse_init(body: &[u8]) -> Result<InitIn, WireError> {
+    let mut r = Reader::new(body);
+    Ok(InitIn { major: r.u32()?, minor: r.u32()?, max_readahead: r.u32()?, flags: r.u32()? })
+}
+
+/// What Amber does with the kernel's INIT.
+#[derive(Clone, Copy)]
+pub enum Negotiation {
+    /// Reply with 7.31 and start serving.
+    Accept,
+    /// The kernel speaks a newer major version: reply with only ours, and it asks again.
+    OfferMajor,
+    /// The kernel is older than 7.31.
+    TooOld,
+}
+
+#[total]
+pub fn negotiate(init: &InitIn) -> Negotiation {
+    if init.major > MAJOR {
+        Negotiation::OfferMajor
+    } else if init.major < MAJOR || init.minor < MINOR {
+        Negotiation::TooOld
+    } else {
+        Negotiation::Accept
+    }
+}
+
+/// `fuse_forget_in`: how many lookups the kernel drops.
+#[total]
+pub fn parse_forget(body: &[u8]) -> Result<u64, WireError> {
+    Reader::new(body).u64()
+}
+
+/// `fuse_batch_forget_in` and its `fuse_forget_one`s, as pairs of node ID and count.
+pub fn parse_batch_forget(body: &[u8]) -> Result<Vec<(u64, u64)>, WireError> {
+    let mut r = Reader::new(body);
+    let count = r.u32()?;
+    let _dummy = r.u32()?;
+    // Each entry is 16 bytes, so the count can't be more than the body holds.
+    if count as usize > r.rest().len() / 16 {
+        return Err(WireError::Short);
+    }
+    let mut forgets = Vec::new();
+    let mut i = 0;
+    while i < count {
+        let node = r.u64()?;
+        let lookups = r.u64()?;
+        forgets.push((node, lookups));
+        i += 1;
+    }
+    Ok(forgets)
+}
+
+/// `fuse_getattr_in`: the handle, if the kernel sent one.
+#[total]
+pub fn parse_getattr(body: &[u8]) -> Result<Option<u64>, WireError> {
+    let mut r = Reader::new(body);
+    let flags = r.u32()?;
+    let _dummy = r.u32()?;
+    let fh = r.u64()?;
+    // FUSE_GETATTR_FH
+    Ok(if flags % 2 == 1 { Some(fh) } else { None })
+}
+
+/// `fuse_setattr_in`. `valid` says which fields to set.
+#[derive(Clone, Copy)]
+pub struct SetattrIn {
+    pub valid: u32,
+    pub fh: u64,
+    pub size: u64,
+    pub atime: u64,
+    pub mtime: u64,
+    pub atimensec: u32,
+    pub mtimensec: u32,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+pub const FATTR_MODE: u32 = 1;
+pub const FATTR_UID: u32 = 2;
+pub const FATTR_GID: u32 = 4;
+pub const FATTR_SIZE: u32 = 8;
+pub const FATTR_ATIME: u32 = 16;
+pub const FATTR_MTIME: u32 = 32;
+pub const FATTR_FH: u32 = 64;
+pub const FATTR_ATIME_NOW: u32 = 128;
+pub const FATTR_MTIME_NOW: u32 = 256;
+pub const FATTR_LOCKOWNER: u32 = 512;
+pub const FATTR_CTIME: u32 = 1024;
+
+#[total]
+pub fn parse_setattr(body: &[u8]) -> Result<SetattrIn, WireError> {
+    let mut r = Reader::new(body);
+    let valid = r.u32()?;
+    let _padding = r.u32()?;
+    let fh = r.u64()?;
+    let size = r.u64()?;
+    let _lock_owner = r.u64()?;
+    let atime = r.u64()?;
+    let mtime = r.u64()?;
+    let _ctime = r.u64()?;
+    let atimensec = r.u32()?;
+    let mtimensec = r.u32()?;
+    let _ctimensec = r.u32()?;
+    let mode = r.u32()?;
+    let _unused4 = r.u32()?;
+    let uid = r.u32()?;
+    let gid = r.u32()?;
+    let _unused5 = r.u32()?;
+    Ok(SetattrIn { valid, fh, size, atime, mtime, atimensec, mtimensec, mode, uid, gid })
+}
+
+/// `fuse_mkdir_in` and the new directory's name.
+#[total]
+pub fn parse_mkdir(body: &[u8]) -> Result<(u32, u32, &[u8]), WireError> {
+    let mut r = Reader::new(body);
+    let mode = r.u32()?;
+    let umask = r.u32()?;
+    Ok((mode, umask, only_name(r.rest())?))
+}
+
+/// `fuse_create_in` and the new file's name.
+#[derive(Clone, Copy)]
+pub struct CreateIn {
+    pub flags: u32,
+    pub mode: u32,
+    pub umask: u32,
+}
+
+#[total]
+pub fn parse_create(body: &[u8]) -> Result<(CreateIn, &[u8]), WireError> {
+    let mut r = Reader::new(body);
+    let flags = r.u32()?;
+    let mode = r.u32()?;
+    let umask = r.u32()?;
+    let _open_flags = r.u32()?;
+    Ok((CreateIn { flags, mode, umask }, only_name(r.rest())?))
+}
+
+/// A rename: the new parent, the flags (0 for `RENAME`), and the old and new names.
+#[derive(Clone, Copy)]
+pub struct RenameIn<'a> {
+    pub new_parent: u64,
+    pub flags: u32,
+    pub old_name: &'a [u8],
+    pub new_name: &'a [u8],
+}
+
+#[total]
+pub fn parse_rename(body: &[u8]) -> Result<RenameIn<'_>, WireError> {
+    let mut r = Reader::new(body);
+    let new_parent = r.u64()?;
+    parse_rename_names(new_parent, 0, r.rest())
+}
+
+#[total]
+pub fn parse_rename2(body: &[u8]) -> Result<RenameIn<'_>, WireError> {
+    let mut r = Reader::new(body);
+    let new_parent = r.u64()?;
+    let flags = r.u32()?;
+    let _padding = r.u32()?;
+    parse_rename_names(new_parent, flags, r.rest())
+}
+
+#[total]
+fn parse_rename_names(new_parent: u64, flags: u32, names: &[u8]) -> Result<RenameIn<'_>, WireError> {
+    let (old_name, rest) = take_name(names)?;
+    let new_name = only_name(rest)?;
+    Ok(RenameIn { new_parent, flags, old_name, new_name })
+}
+
+/// `fuse_open_in`: the open flags.
+#[total]
+pub fn parse_open(body: &[u8]) -> Result<u32, WireError> {
+    Reader::new(body).u32()
+}
+
+/// `fuse_read_in`, which `READ` and `READDIR` share.
+#[derive(Clone, Copy)]
+pub struct ReadIn {
+    pub fh: u64,
+    pub offset: u64,
+    pub size: u32,
+}
+
+#[total]
+pub fn parse_read(body: &[u8]) -> Result<ReadIn, WireError> {
+    let mut r = Reader::new(body);
+    let fh = r.u64()?;
+    let offset = r.u64()?;
+    let size = r.u32()?;
+    Ok(ReadIn { fh, offset, size })
+}
+
+/// `fuse_write_in` and its data, which has to be exactly `size` bytes.
+#[derive(Clone, Copy)]
+pub struct WriteIn<'a> {
+    pub fh: u64,
+    pub offset: u64,
+    pub data: &'a [u8],
+}
+
+#[total]
+pub fn parse_write(body: &[u8]) -> Result<WriteIn<'_>, WireError> {
+    let mut r = Reader::new(body);
+    let fh = r.u64()?;
+    let offset = r.u64()?;
+    let size = r.u32()?;
+    let _write_flags = r.u32()?;
+    let _lock_owner = r.u64()?;
+    let _flags = r.u32()?;
+    let _padding = r.u32()?;
+    let data = r.rest();
+    if data.len() != size as usize {
+        return Err(WireError::BadSize);
+    }
+    Ok(WriteIn { fh, offset, data })
+}
+
+/// `fuse_release_in`, which `RELEASE` and `RELEASEDIR` share: the handle.
+#[total]
+pub fn parse_release(body: &[u8]) -> Result<u64, WireError> {
+    Reader::new(body).u64()
+}
+
+/// `fuse_flush_in`: the handle.
+#[total]
+pub fn parse_flush(body: &[u8]) -> Result<u64, WireError> {
+    Reader::new(body).u64()
+}
+
+/// `fuse_fsync_in`: the handle, and whether only data has to reach storage.
+#[total]
+pub fn parse_fsync(body: &[u8]) -> Result<(u64, bool), WireError> {
+    let mut r = Reader::new(body);
+    let fh = r.u64()?;
+    let flags = r.u32()?;
+    Ok((fh, flags % 2 == 1))
+}
+
+/// `fuse_access_in`: the mask.
+#[total]
+pub fn parse_access(body: &[u8]) -> Result<u32, WireError> {
+    Reader::new(body).u32()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encode::push_u32;
+    use crate::encode::push_u64;
+
+    fn frame(opcode: u32, unique: u64, nodeid: u64, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_u32(&mut out, (IN_HEADER_LEN + body.len()) as u32);
+        push_u32(&mut out, opcode);
+        push_u64(&mut out, unique);
+        push_u64(&mut out, nodeid);
+        push_u32(&mut out, 1000);
+        push_u32(&mut out, 1000);
+        push_u32(&mut out, 42);
+        push_u32(&mut out, 0);
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn reads_a_header() {
+        let bytes = frame(1, 7, 1, b"src\0");
+        match parse_header(&bytes) {
+            Ok((header, body)) => {
+                assert!(header.opcode == 1 && header.unique == 7 && header.nodeid == 1 && header.pid == 42);
+                assert!(body == b"src\0");
+            }
+            Err(_) => assert!(false),
+        }
+    }
+
+    #[test]
+    fn refuses_short_and_mislabeled_frames() {
+        let bytes = frame(1, 7, 1, b"src\0");
+        assert!(matches!(parse_header(bytes.split_at(39).0), Err(WireError::Short)));
+        assert!(matches!(parse_header(bytes.split_at(41).0), Err(WireError::BadLength)));
+        assert!(matches!(parse_header(&[]), Err(WireError::Short)));
+    }
+
+    #[test]
+    fn reads_names() {
+        assert!(matches!(only_name(b"a\0"), Ok(b"a")));
+        assert!(matches!(only_name(b"\0"), Err(WireError::BadName)));
+        assert!(matches!(only_name(b"abc"), Err(WireError::BadName)));
+        assert!(matches!(only_name(b"a\0b\0"), Err(WireError::BadName)));
+        let mut body = Vec::new();
+        push_u64(&mut body, 9);
+        body.extend_from_slice(b"old\0new\0");
+        match parse_rename(&body) {
+            Ok(it) => assert!(it.new_parent == 9 && it.old_name == b"old" && it.new_name == b"new" && it.flags == 0),
+            Err(_) => assert!(false),
+        }
+        assert!(parse_rename(body.split_at(12).0).is_err());
+    }
+
+    #[test]
+    fn negotiates_the_baseline() {
+        let at = |major, minor| InitIn { major, minor, max_readahead: 0, flags: 0 };
+        assert!(matches!(negotiate(&at(7, 31)), Negotiation::Accept));
+        assert!(matches!(negotiate(&at(7, 45)), Negotiation::Accept));
+        assert!(matches!(negotiate(&at(7, 30)), Negotiation::TooOld));
+        assert!(matches!(negotiate(&at(6, 40)), Negotiation::TooOld));
+        assert!(matches!(negotiate(&at(8, 0)), Negotiation::OfferMajor));
+    }
+
+    #[test]
+    fn checks_write_sizes() {
+        let mut body = Vec::new();
+        push_u64(&mut body, 3);
+        push_u64(&mut body, 100);
+        push_u32(&mut body, 5);
+        push_u32(&mut body, 0);
+        push_u64(&mut body, 0);
+        push_u32(&mut body, 0);
+        push_u32(&mut body, 0);
+        body.extend_from_slice(b"hello");
+        assert!(matches!(parse_write(&body), Ok(WriteIn { fh: 3, offset: 100, .. })));
+        body.push(b'!');
+        assert!(matches!(parse_write(&body), Err(WireError::BadSize)));
+    }
+
+    #[test]
+    fn bounds_batch_forget() {
+        let mut body = Vec::new();
+        push_u32(&mut body, 2);
+        push_u32(&mut body, 0);
+        push_u64(&mut body, 5);
+        push_u64(&mut body, 1);
+        assert!(matches!(parse_batch_forget(&body), Err(WireError::Short)));
+        push_u64(&mut body, 6);
+        push_u64(&mut body, 2);
+        assert!(matches!(parse_batch_forget(&body), Ok(ref pairs) if pairs.len() == 2));
+        let mut huge = Vec::new();
+        push_u32(&mut huge, 0xffff_ffff);
+        push_u32(&mut huge, 0);
+        assert!(matches!(parse_batch_forget(&huge), Err(WireError::Short)));
+    }
+}

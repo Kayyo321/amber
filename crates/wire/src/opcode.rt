@@ -1,0 +1,95 @@
+//! Request opcodes. Amber names those that it handles, and answers any other with `ENOSYS`.
+
+#[derive(Clone, Copy)]
+pub enum Opcode {
+    Lookup,
+    Forget,
+    Getattr,
+    Setattr,
+    Readlink,
+    Symlink,
+    Mknod,
+    Mkdir,
+    Unlink,
+    Rmdir,
+    Rename,
+    Link,
+    Open,
+    Read,
+    Write,
+    Statfs,
+    Release,
+    Fsync,
+    Setxattr,
+    Getxattr,
+    Listxattr,
+    Removexattr,
+    Flush,
+    Init,
+    Opendir,
+    Readdir,
+    Releasedir,
+    Fsyncdir,
+    Access,
+    Create,
+    Interrupt,
+    Destroy,
+    BatchForget,
+    Fallocate,
+    Rename2,
+    Lseek,
+    CopyFileRange,
+    /// Any other number, such as `GETLK`, `IOCTL`, `POLL` or one that a newer kernel adds.
+    Other(u32),
+}
+
+#[total]
+pub fn from_number(number: u32) -> Opcode {
+    match number {
+        1 => Opcode::Lookup,
+        2 => Opcode::Forget,
+        3 => Opcode::Getattr,
+        4 => Opcode::Setattr,
+        5 => Opcode::Readlink,
+        6 => Opcode::Symlink,
+        8 => Opcode::Mknod,
+        9 => Opcode::Mkdir,
+        10 => Opcode::Unlink,
+        11 => Opcode::Rmdir,
+        12 => Opcode::Rename,
+        13 => Opcode::Link,
+        14 => Opcode::Open,
+        15 => Opcode::Read,
+        16 => Opcode::Write,
+        17 => Opcode::Statfs,
+        18 => Opcode::Release,
+        20 => Opcode::Fsync,
+        21 => Opcode::Setxattr,
+        22 => Opcode::Getxattr,
+        23 => Opcode::Listxattr,
+        24 => Opcode::Removexattr,
+        25 => Opcode::Flush,
+        26 => Opcode::Init,
+        27 => Opcode::Opendir,
+        28 => Opcode::Readdir,
+        29 => Opcode::Releasedir,
+        30 => Opcode::Fsyncdir,
+        34 => Opcode::Access,
+        35 => Opcode::Create,
+        36 => Opcode::Interrupt,
+        38 => Opcode::Destroy,
+        42 => Opcode::BatchForget,
+        43 => Opcode::Fallocate,
+        45 => Opcode::Rename2,
+        46 => Opcode::Lseek,
+        47 => Opcode::CopyFileRange,
+        other => Opcode::Other(other),
+    }
+}
+
+/// Whether the kernel expects no reply. `FORGET` and `BATCH_FORGET` get none, and nor does
+/// `INTERRUPT`, which Amber ignores since it handles one request at a time.
+#[total]
+pub fn has_no_reply(opcode: Opcode) -> bool {
+    matches!(opcode, Opcode::Forget | Opcode::BatchForget | Opcode::Interrupt)
+}

@@ -1,0 +1,60 @@
+//! How a rename is recorded, from whether each operand is tracked. See section 7 of the spec.
+
+/// What history a successful rename gets.
+#[derive(Clone, Copy)]
+pub enum RenamePlan {
+    /// Tracked to tracked: a departure from the source and an arrival at the destination, with one
+    /// operation ID. An overwritten destination keeps its preimage.
+    Move,
+    /// Ignored to tracked: an atomic save. Keep the destination's preimage, if it existed, and its
+    /// new bytes, and no history under the ignored source.
+    AtomicSave,
+    /// Tracked to ignored: a departure that keeps the source's final bytes, and no history under the
+    /// ignored destination.
+    Departure,
+    /// Ignored to ignored: no history.
+    Untracked,
+}
+
+#[total]
+pub fn plan_rename(source_tracked: bool, destination_tracked: bool) -> RenamePlan {
+    match (source_tracked, destination_tracked) {
+        (true, true) => RenamePlan::Move,
+        (false, true) => RenamePlan::AtomicSave,
+        (true, false) => RenamePlan::Departure,
+        (false, false) => RenamePlan::Untracked,
+    }
+}
+
+/// Whether a plan records anything at the destination.
+#[total]
+pub fn records_destination(plan: RenamePlan) -> bool {
+    matches!(plan, RenamePlan::Move | RenamePlan::AtomicSave)
+}
+
+/// Whether a plan records a departure from the source.
+#[total]
+pub fn records_source(plan: RenamePlan) -> bool {
+    matches!(plan, RenamePlan::Move | RenamePlan::Departure)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn follows_the_table() {
+        assert!(matches!(plan_rename(true, true), RenamePlan::Move));
+        assert!(matches!(plan_rename(false, true), RenamePlan::AtomicSave));
+        assert!(matches!(plan_rename(true, false), RenamePlan::Departure));
+        assert!(matches!(plan_rename(false, false), RenamePlan::Untracked));
+    }
+
+    #[test]
+    fn never_records_an_ignored_name() {
+        assert!(!records_destination(plan_rename(true, false)));
+        assert!(!records_destination(plan_rename(false, false)));
+        assert!(!records_source(plan_rename(false, true)));
+        assert!(!records_source(plan_rename(false, false)));
+    }
+}

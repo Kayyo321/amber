@@ -1,0 +1,16 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+# A real kernel mount. It needs /dev/fuse and CAP_SYS_ADMIN, so it is manual: run it in a VM or a
+# container as root with `bazel test //tests:mount_test`.
+sh_test(
+    name = "mount_test",
+    srcs = ["mount_test.sh"],
+    args = ["$(rootpath //crates/daemon:amber)"],
+    data = ["//crates/daemon:amber"],
+    tags = [
+        "exclusive",
+        "external",
+        "manual",
+        "no-sandbox",
+    ],
+)

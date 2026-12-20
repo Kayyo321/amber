@@ -1,0 +1,64 @@
+//! FUSE node IDs. Backing nodes and virtual `.amber` nodes get IDs from two disjoint ranges, so a
+//! virtual ID can never be mistaken for a backing one. No ID is ever a host inode number.
+
+/// FUSE's ID of the mount's root, which is the backing root.
+pub const ROOT: u64 = 1;
+
+/// Virtual IDs have this bit set, and backing IDs don't.
+pub const VIRTUAL_BIT: u64 = 0x8000_0000_0000_0000;
+
+/// The first backing ID after the root.
+pub const FIRST_BACKING: u64 = 2;
+
+/// Whether `id` is in the virtual range.
+#[total]
+pub fn is_virtual(id: u64) -> bool {
+    id >= VIRTUAL_BIT
+}
+
+/// Whether `id` is in the backing range, which includes the root but not 0.
+#[total]
+pub fn is_backing(id: u64) -> bool {
+    id != 0 && id < VIRTUAL_BIT
+}
+
+/// The backing ID with the given index, counting from the first after the root.
+#[total]
+pub fn backing_id(index: u64) -> Option<u64> {
+    if index < VIRTUAL_BIT - FIRST_BACKING {
+        Some(index + FIRST_BACKING)
+    } else {
+        None
+    }
+}
+
+/// The virtual ID with the given index.
+#[total]
+pub fn virtual_id(index: u64) -> Option<u64> {
+    if index < VIRTUAL_BIT {
+        Some(VIRTUAL_BIT + index)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranges_are_disjoint() {
+        assert!(is_backing(ROOT));
+        assert!(!is_virtual(ROOT));
+        assert!(!is_backing(0));
+        assert!(!is_virtual(0));
+        assert!(matches!(backing_id(0), Some(2)));
+        assert!(matches!(backing_id(VIRTUAL_BIT - 3), Some(0x7fff_ffff_ffff_ffff)));
+        assert!(matches!(backing_id(VIRTUAL_BIT - 2), None));
+        assert!(matches!(virtual_id(0), Some(VIRTUAL_BIT)));
+        assert!(matches!(virtual_id(VIRTUAL_BIT - 1), Some(0xffff_ffff_ffff_ffff)));
+        assert!(matches!(virtual_id(VIRTUAL_BIT), None));
+        assert!(is_virtual(VIRTUAL_BIT));
+        assert!(!is_backing(VIRTUAL_BIT));
+    }
+}

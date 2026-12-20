@@ -1,0 +1,10 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+# The audited C shim for mount(2) and umount2(2), which Rattle's std doesn't wrap. It is the only C
+# that the daemon links. See mount.c for each function's contract.
+cc_library(
+    name = "mountshim",
+    srcs = ["mount.c"],
+    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror"],
+    visibility = ["//visibility:public"],
+)
