@@ -198,5 +198,33 @@ start
 check "turns the unrecorded batch into a gap" bash -c "'$amber' status --state '$state' | grep -q '^known history gaps: $((gaps_before + 1))'"
 stop
 
+# Without CAP_SYS_ADMIN the daemon mounts through fusermount3. This part needs the helper, setpriv and
+# a /dev/fuse that ordinary users may open, as distributions ship it.
+if [ -x /usr/bin/fusermount3 ] && command -v setpriv >/dev/null && [ -r /dev/fuse ] && [ -w /dev/fuse ] &&
+    [ "$(stat -c %a /dev/fuse)" = 666 ] && id nobody >/dev/null 2>&1; then
+    user=$work/user
+    mkdir -p "$user/backing" "$user/mnt"
+    printf 'mine\n' > "$user/backing/file.txt"
+    cp "$amber" "$user/amber"
+    chown -R nobody "$user"
+    chmod 755 "$work"
+    as_user() { setpriv --reuid=nobody --regid="$(id -g nobody)" --clear-groups env HOME="$user" "$@"; }
+    as_user "$user/amber" mount --backing "$user/backing" --mountpoint "$user/mnt" --state "$user/state" --foreground 2>"$user/daemon.log" &
+    user_daemon=$!
+    for _ in $(seq 50); do
+        mountpoint -q "$user/mnt" && break
+        sleep 0.1
+    done
+    check "mounts without CAP_SYS_ADMIN through fusermount3" grep -q " $user/mnt [^-]*- fuse.amber $user/state " /proc/self/mountinfo
+    as_user bash -c "printf 'changed\n' > '$user/mnt/file.txt'"
+    check "records history for an ordinary user" test "$(as_user find "$user/mnt/.amber/by-file/children/file.txt/revisions" -type f | wc -l)" = 2
+    check "unmounts through fusermount3" as_user "$user/amber" unmount --mountpoint "$user/mnt"
+    wait "$user_daemon" 2>/dev/null || true
+    check "leaves an ordinary user's bytes in place" test "$(cat "$user/backing/file.txt")" = changed
+    umount -l "$user/mnt" 2>/dev/null || true
+else
+    echo "skip mounting without CAP_SYS_ADMIN: needs fusermount3, setpriv, the nobody user and /dev/fuse at mode 666"
+fi
+
 echo "$failures failed"
 [ "$failures" -eq 0 ]

@@ -171,14 +171,15 @@ impl Backing for LinuxBacking {
     }
 }
 
-/// `/dev/fuse`, mounted with mount(2) through the mount shim.
+/// `/dev/fuse`, mounted with mount(2) through the mount shim, or through the setuid helper
+/// fusermount3 when the user can't open `/dev/fuse` or call mount(2).
 pub struct LinuxFuse {
     fd: u32,
 }
 
 impl LinuxFuse {
-    pub fn open() -> Result<LinuxFuse, i32> {
-        Ok(LinuxFuse { fd: sys::open_absolute(b"/dev/fuse", sys::O_RDWR, 0)? })
+    pub fn new() -> LinuxFuse {
+        LinuxFuse { fd: u32::MAX }
     }
 }
 
@@ -186,7 +187,21 @@ impl VfsBackend for LinuxFuse {
     type Backing = LinuxBacking;
 
     fn mount(&mut self, source: &[u8], mountpoint: &[u8], uid: u32, gid: u32) -> Result<(), i32> {
-        mounting::mount(source, mountpoint, self.fd, uid, gid)
+        let direct = sys::open_absolute(b"/dev/fuse", sys::O_RDWR, 0).and_then(|fd| match mounting::mount(source, mountpoint, fd, uid, gid) {
+            Ok(()) => Ok(fd),
+            Err(errno) => {
+                sys::close(fd);
+                Err(errno)
+            }
+        });
+        self.fd = match direct {
+            Ok(fd) => fd,
+            // Without CAP_SYS_ADMIN, or without access to /dev/fuse, the helper opens it and hands it
+            // back mounted.
+            Err(sys::EPERM) | Err(sys::EACCES) => mounting::helper_mount(source, mountpoint)?,
+            Err(errno) => return Err(errno),
+        };
+        Ok(())
     }
 
     fn request_fd(&self) -> u32 {
@@ -212,6 +227,9 @@ impl VfsBackend for LinuxFuse {
     }
 
     fn unmount(mountpoint: &[u8]) -> Result<(), i32> {
-        mounting::unmount(mountpoint)
+        match mounting::unmount(mountpoint) {
+            Err(sys::EPERM) => mounting::helper_unmount(mountpoint),
+            other => other,
+        }
     }
 }

@@ -63,6 +63,7 @@ fn show(bytes: &[u8]) -> String {
 fn describe(errno: i32) -> &'static str {
     match errno {
         sys::EPERM => "operation not permitted",
+        sys::EACCES => "permission denied",
         sys::ENOENT => "no such file or directory",
         sys::EAGAIN => "resource temporarily unavailable",
         sys::EEXIST => "file exists",
@@ -349,19 +350,18 @@ fn mount(options: Options, foreground: bool) -> u8 {
         Err(errno) => return fail(&format!("can't listen on the control socket: {}", describe(errno))),
     };
 
-    let mut session = match LinuxFuse::open() {
-        Ok(it) => it,
-        Err(errno) => return fail(&format!("can't open /dev/fuse: {}", describe(errno))),
-    };
+    let mut session = LinuxFuse::new();
     let uid = sys::uid();
     let gid = sys::gid();
     // The mount's source is the state directory, so `amber unmount` can find the control socket.
     if let Err(errno) = session.mount(&state, &mountpoint, uid, gid) {
-        return fail(&format!(
-            "can't mount at {}: {} (this version calls mount(2) itself, so it needs CAP_SYS_ADMIN)",
-            show(&mountpoint),
-            describe(errno)
-        ));
+        let why = match errno {
+            sys::ENOENT => "mounting needs CAP_SYS_ADMIN, or fusermount3 installed".to_string(),
+            sys::EINVAL => "fusermount3 can't take a state path with a comma or backslash; choose another --state".to_string(),
+            sys::EPERM => "fusermount3 refused, and said why above".to_string(),
+            _ => describe(errno).to_string(),
+        };
+        return fail(&format!("can't mount at {}: {}", show(&mountpoint), why));
     }
     eprintln!("amber: mounted {} at {}", show(&backing), show(&mountpoint));
 

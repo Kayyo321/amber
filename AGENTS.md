@@ -31,9 +31,9 @@ Isolate C FFI behind **narrow, explicitly audited shims**:
 |---|---|
 | `libzstd` | Compress / decompress object payloads |
 | `libsqlite3` | WAL metadata index |
-| `crates/mountshim` (libc) | mount(2) and umount2(2), which Rattle's `std::os::linux` lacks |
+| `crates/mountshim` (libc) | mount(2) and umount2(2), and running `fusermount3` and receiving its descriptor, which Rattle's std lacks |
 
-`fusermount3` is an external mount helper, not a linked FFI data path. Until Rattle's std can start a process or pass a descriptor, the daemon mounts through the mount shim instead, which needs `CAP_SYS_ADMIN`. All other system calls go through `std::os::linux`, from `crates/daemon/src/sys.rt` only. The one exception is the control socket in `crates/daemon/src/control.rs`, which uses std's own `UnixListener` and `UnixStream`. The FUSE data path is Rattle framing on `/dev/fuse`. Do not route request parsing through `libfuse3`. Each foreign function needs a written contract; a false FFI axiom voids the proof.
+`fusermount3` is an external mount helper, not a linked FFI data path. The daemon tries mount(2) first, which needs `CAP_SYS_ADMIN`. When that is refused, the mount shim runs `fusermount3` from a pinned path and receives the mounted `/dev/fuse` descriptor over a socket pair, because Rattle's std can't yet start a process or receive a descriptor. Move both into Rattle when it can. All other system calls go through `std::os::linux`, from `crates/daemon/src/sys.rt` only. The one exception is the control socket in `crates/daemon/src/control.rs`, which uses std's own `UnixListener` and `UnixStream`. The FUSE data path is Rattle framing on `/dev/fuse`. Do not route request parsing through `libfuse3`. Each foreign function needs a written contract; a false FFI axiom voids the proof.
 
 ## Hard invariants
 
