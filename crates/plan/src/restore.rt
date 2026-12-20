@@ -177,6 +177,16 @@ pub fn may_apply(decision: Decision, selected: bool, choice: Choice, approval: A
     }
 }
 
+/// Whether the daemon lets a guarded step replace or remove a file: the bytes being put in place
+/// are the plan's, they came through the plan's own staging name, and the file still holds what the
+/// plan saw when it was approved. Anything else leaves the file alone.
+#[total]
+pub fn may_swap(staged_by_plan: bool, staged_is_target: bool, current_is_expected: bool) -> bool
+    ensures { result ≡ true → (staged_by_plan ≡ true) × (staged_is_target ≡ true) × (current_is_expected ≡ true) }
+{
+    staged_by_plan && staged_is_target && current_is_expected
+}
+
 /// Whether a step's target is one that a plan for `plan_workspace` may write: in that workspace, by a
 /// relative path that Amber tracks, outside the reserved history tree.
 #[total]
@@ -190,6 +200,12 @@ pub fn may_target(plan_workspace: &[u8], step_workspace: &[u8], relative: bool, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swaps_only_what_the_plan_saw() {
+        assert!(may_swap(true, true, true));
+        assert!(!may_swap(false, true, true) && !may_swap(true, false, true) && !may_swap(true, true, false));
+    }
 
     const DECISIONS: [Decision; 7] = [
         Decision::OtherWorkspace,

@@ -84,6 +84,9 @@ pub struct Change {
     pub session: Option<u64>,
     /// The restoration that made this change, if one did.
     pub restore: Option<u64>,
+    /// Whether the change was made outside the mount and found afterwards. Its time is when it was
+    /// found, and it has no writer.
+    pub external: bool,
 }
 
 /// What the path held right after the change.
@@ -488,6 +491,7 @@ mod tests {
             prior,
             session: None,
             restore: None,
+            external: false,
         }
     }
 
