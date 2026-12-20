@@ -480,3 +480,33 @@ pub fn poll_two(first: u32, second: u32) -> Result<(bool, bool), i32> {
     let ready = |at: usize| fds[at + 6] != 0 || fds[at + 7] != 0;
     Ok((ready(0), ready(8)))
 }
+
+/// Makes the symlink `name` in the directory `dir`, pointing at `target`.
+#[unconfined]
+pub fn symlink_at(target: &[u8], dir: u32, name: &[u8]) -> Result<(), i32> {
+    let to = match terminated(target) {
+        Some(it) => it,
+        None => return Err(ENAMETOOLONG),
+    };
+    let string = match terminated(name) {
+        Some(it) => it,
+        None => return Err(ENAMETOOLONG),
+    };
+    unit(linux::symlinkat(&to, dir, &string))
+}
+
+/// Reads the target of the symlink `name` in the directory `dir`. `EINVAL` if it isn't a symlink.
+#[unconfined]
+pub fn read_link_at(dir: u32, name: &[u8], buffer: &mut [u8; 4096]) -> Result<usize, i32> {
+    let string = match terminated(name) {
+        Some(it) => it,
+        None => return Err(ENAMETOOLONG),
+    };
+    answer(linux::readlinkat(dir, &string, buffer, 4096))
+}
+
+/// This process's ID, which names its temp files.
+#[unconfined]
+pub fn pid() -> u32 {
+    linux::getpid() as u32
+}

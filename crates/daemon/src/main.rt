@@ -19,6 +19,7 @@ mod mounting;
 mod sqlite;
 mod store;
 mod sys;
+mod workspace;
 mod zstd;
 
 use amber_blake3 as blake3;
@@ -32,7 +33,15 @@ const USAGE: &str = "usage:
   amber mount   --backing DIR --mountpoint DIR [--state DIR] [--foreground]
   amber unmount --mountpoint DIR [--state DIR]
   amber status  --state DIR
-  amber gc      --state DIR [--max-bytes N] [--grace SECS]";
+  amber gc      --state DIR [--max-bytes N] [--grace SECS]
+  amber workspace add DIR [--name NAME] [--mountpoint DIR] [--state DIR] [--automount] [--hide-history] [--application LABEL] [--git-exclude]
+  amber workspace list
+  amber workspace status [NAME]
+  amber workspace open NAME
+  amber workspace close NAME
+  amber workspace remove NAME
+  amber service install [NAME...]
+  amber service remove [NAME...]";
 
 struct Options {
     backing: Option<Vec<u8>>,
@@ -40,6 +49,8 @@ struct Options {
     state: Option<Vec<u8>>,
     max_bytes: Option<u64>,
     grace: u64,
+    /// Whether the mount hides `.amber`. A workspace carries it from the registry.
+    hide_history: bool,
 }
 
 /// How old a leftover temp file has to be before `gc` removes it, by default.
@@ -96,7 +107,13 @@ fn main() -> u8 {
         return 2;
     }
     let command = args[1].clone();
-    let mut options = Options { backing: None, mountpoint: None, state: None, max_bytes: None, grace: DEFAULT_GRACE };
+    // These two take words, not `--flag value` pairs.
+    match command.as_slice() {
+        b"workspace" => return workspace::workspace(&args[2..]),
+        b"service" => return workspace::service(&args[2..]),
+        _ => {}
+    }
+    let mut options = Options { backing: None, mountpoint: None, state: None, max_bytes: None, grace: DEFAULT_GRACE, hide_history: false };
     let mut foreground = false;
     let mut i = 2;
     while i < args.len() {

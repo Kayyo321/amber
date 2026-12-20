@@ -29,3 +29,18 @@ sh_test(
         "no-sandbox",
     ],
 )
+
+# The workspace registry, `amber workspace` and `amber service`, with real kernel mounts under a
+# scratch HOME. Manual for the same reasons.
+sh_test(
+    name = "workspace_test",
+    srcs = ["workspace_test.sh"],
+    args = ["$(rootpath //crates/daemon:amber)"],
+    data = ["//crates/daemon:amber"],
+    tags = [
+        "exclusive",
+        "external",
+        "manual",
+        "no-sandbox",
+    ],
+)

@@ -38,6 +38,8 @@ rattle_binary(
     deps = [
         "//crates/blake3:amber_blake3",
         "//crates/core:amber_core",
+        "//crates/plan:amber_plan",
+        "//crates/review:amber_review",
         "//crates/wire:amber_wire",
         "@rattle//library/std",
     ],
