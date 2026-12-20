@@ -576,7 +576,26 @@ fn add(args: &[Vec<u8>]) -> u8 {
         Some(it) => it,
         None => return usage("workspace add needs a DIR"),
     };
+    enroll(NewWorkspace { dir, name, mountpoint, state, application, automount, hide_history, git_exclude, parent: None })
+}
 
+/// A workspace to register.
+pub struct NewWorkspace {
+    pub dir: Vec<u8>,
+    pub name: Option<Vec<u8>>,
+    pub mountpoint: Option<Vec<u8>>,
+    pub state: Option<Vec<u8>>,
+    pub application: Option<Vec<u8>>,
+    pub automount: bool,
+    pub hide_history: bool,
+    pub git_exclude: bool,
+    /// For an experiment, the workspace that it was made from.
+    pub parent: Option<Vec<u8>>,
+}
+
+/// Checks a new workspace and registers it. A refusal changes nothing.
+pub fn enroll(new: NewWorkspace) -> u8 {
+    let NewWorkspace { dir, name, mountpoint, state, application, automount, hide_history, git_exclude, parent } = new;
     let (backing_fd, backing) = match canonical(&dir) {
         Ok(it) => it,
         Err(errno) => return fail(&format!("can't open the directory {}: {}", display(&dir), why(errno))),
@@ -625,7 +644,7 @@ fn add(args: &[Vec<u8>]) -> u8 {
                         state,
                         automount,
                         hide_history,
-                        parent: None,
+                        parent,
                         baseline: None,
                         application,
                     };
@@ -1086,7 +1105,7 @@ fn close(name: &[u8]) -> u8 {
 }
 
 /// `workspace remove`: drops the workspace from the registry, and nothing else.
-fn remove(name: &[u8]) -> u8 {
+pub fn remove(name: &[u8]) -> u8 {
     let mut registry = match lock_registry() {
         Ok(it) => it,
         Err(message) => return fail(&message),

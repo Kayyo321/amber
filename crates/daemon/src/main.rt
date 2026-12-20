@@ -16,6 +16,7 @@ mod cli_status;
 mod client;
 mod collection;
 mod control;
+mod experiment;
 mod fs;
 mod history;
 mod mcp;
@@ -283,6 +284,19 @@ pub struct Site {
     pub root_fd: u32,
     pub root: sys::Stat,
     pub capture: capture::Capture,
+    /// The state directory's lock. Closing it lets the lock go.
+    pub lock_fd: u32,
+}
+
+impl Site {
+    /// Lets go of the index and both locks, for a command that ran without a daemon.
+    pub fn close(self) {
+        let Site { state_dir, root_fd, capture, lock_fd, .. } = self;
+        drop(capture);
+        sys::close(root_fd);
+        sys::close(lock_fd);
+        sys::close(state_dir);
+    }
 }
 
 fn mount(options: Options, foreground: bool) -> u8 {
@@ -415,12 +429,13 @@ pub fn open_site(backing: &[u8], mountpoint: Option<&[u8]>, state: Option<Vec<u8
         Ok(gaps) => eprintln!("amber: {} interrupted changes are recorded as history gaps", gaps),
         Err(errno) => return Err(format!("can't recover the state directory: {}", describe(errno))),
     }
-    Ok(Site { backing, state, state_dir, root_fd, root, capture: capture::Capture::new(store, rules) })
+    Ok(Site { backing, state, state_dir, root_fd, root, capture: capture::Capture::new(store, rules), lock_fd: lock })
 }
 
 /// Mounts `site` at `mountpoint` and serves it until it is unmounted.
 fn serve_site(site: Site, mountpoint: &[u8], hide_history: bool, baseline: bool) -> u8 {
-    let Site { backing, state, state_dir, root_fd, root, mut capture } = site;
+    // The state lock stays held for as long as the daemon runs.
+    let Site { backing, state, state_dir, root_fd, root, mut capture, .. } = site;
     // Nothing carries over from the daemon before: its integrations are gone, its registered
     // sessions ended when it did, and a restoration that it left unfinished stays as it is.
     let epoch = capture
@@ -753,8 +768,9 @@ fn unmount(options: Options) -> u8 {
     }
 }
 
-/// Opens the state directory and takes its lock, or says that a daemon holds it.
-pub fn lock_state(state: &[u8]) -> Result<(u32, bool), String> {
+/// Opens the state directory and takes its lock, or says that a daemon holds it. The last number
+/// is the lock's descriptor: closing it lets the lock go.
+pub fn lock_state(state: &[u8]) -> Result<(u32, bool, u32), String> {
     let dir = sys::open_absolute(state, sys::O_PATH | sys::O_DIRECTORY, 0)
         .map_err(|errno| format!("can't open {}: {}", show(state), describe(errno)))?;
     check_filesystem(dir, "the state directory")?;
@@ -765,8 +781,8 @@ pub fn lock_state(state: &[u8]) -> Result<(u32, bool), String> {
     let lock = sys::open_beneath(dir, b"lock", sys::O_RDWR, 0)
         .map_err(|errno| format!("can't open the state lock: {}", describe(errno)))?;
     match sys::lock_exclusive(lock) {
-        Ok(()) => Ok((dir, false)),
-        Err(sys::EAGAIN) => Ok((dir, true)),
+        Ok(()) => Ok((dir, false, lock)),
+        Err(sys::EAGAIN) => Ok((dir, true, lock)),
         Err(errno) => Err(format!("can't lock the state directory: {}", describe(errno))),
     }
 }
@@ -776,7 +792,7 @@ fn status(options: Options) -> u8 {
         Some(it) => it,
         None => return fail("status needs --state"),
     };
-    let (dir, mounted) = match lock_state(&state) {
+    let (dir, mounted, _) = match lock_state(&state) {
         Ok(it) => it,
         Err(message) => return fail(&message),
     };
@@ -819,7 +835,7 @@ fn collect(options: Options) -> u8 {
         Some(it) => it,
         None => return fail("gc needs --state"),
     };
-    let (dir, mounted) = match lock_state(&state) {
+    let (dir, mounted, _) = match lock_state(&state) {
         Ok(it) => it,
         Err(message) => return fail(&message),
     };

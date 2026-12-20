@@ -151,7 +151,7 @@ pub fn workspaces() -> Result<Vec<Workspace>, String> {
     crate::workspace::read_registry()
 }
 
-fn target_of(workspace: &Workspace) -> Target {
+pub fn target_of(workspace: &Workspace) -> Target {
     Target {
         name: Some(workspace.name.clone()),
         state: workspace.state.clone(),
@@ -296,7 +296,10 @@ pub fn send(target: &Target, command: &Command) -> Result<(Vec<Vec<u8>>, u8), St
             None => recorded_backing(&target.state)?,
         };
         let mut site = crate::open_site(&backing, None, Some(target.state.clone()))?;
-        return match ops::on_site::<LinuxBacking>(&mut site.capture, site.root_fd, &[], command) {
+        let reply = ops::on_site::<LinuxBacking>(&mut site.capture, site.root_fd, &[], command);
+        // A command may send more than one request, so nothing stays held between them.
+        site.close();
+        return match reply {
             Some((reply, _)) => Ok(lines(reply)),
             None => Err("unknown request".to_string()),
         };
@@ -306,12 +309,15 @@ pub fn send(target: &Target, command: &Command) -> Result<(Vec<Vec<u8>>, u8), St
         None => return Err(format!("{} has no history yet; mount the workspace once", text::display(&target.state))),
     };
     sys::close(dir);
-    let (dir, held) = crate::lock_state(&target.state)?;
+    let (dir, held, lock) = crate::lock_state(&target.state)?;
     if held {
+        sys::close(lock);
         return Err("a daemon holds this state directory but doesn't answer on its control socket".to_string());
     }
-    let mut store = Store::open(dir, &target.state, false, false)?;
-    match ops::on_store(&mut store, command) {
+    let reply = Store::open(dir, &target.state, false, false).map(|mut store| ops::on_store(&mut store, command));
+    sys::close(lock);
+    sys::close(dir);
+    match reply? {
         Some(reply) => Ok(lines(reply)),
         None => Ok((vec![format!("amber: unknown request {}", text::display(&command.verb)).into_bytes()], 2)),
     }

@@ -37,7 +37,12 @@ pub const USAGE: &str = "  amber review REF                       what a session
                                          preview undoing a session, group or restoration; apply with the token
   amber restore REF [PATH]... [--apply TOKEN] [--all] [--select PATH]... [--keep PATH]...
                                          preview restoring a checkpoint (cN) or a revision (vN)
-  amber restores                         the restorations that were applied";
+  amber restores                         the restorations that were applied
+  amber experiment new NAME [--dir DIR] [--mountpoint DIR]
+                                         a workspace of its own for one attempt, from a checkpoint of this one
+  amber experiment list | review NAME | diff NAME [PATH]... | compare [NAME]... | discard NAME
+  amber experiment import NAME [PATH]... [--apply TOKEN] [--all] [--select PATH]... [--theirs PATH]... [--keep PATH]...
+                                         preview bringing an experiment's changes into the workspace it came from";
 
 /// Runs `command` if it is one of this family's, and returns its exit status.
 pub fn run(command: &[u8], args: &[Vec<u8>]) -> Option<u8> {
@@ -47,6 +52,7 @@ pub fn run(command: &[u8], args: &[Vec<u8>]) -> Option<u8> {
         b"undo" => change(args, true),
         b"restore" => change(args, false),
         b"restores" => restores(args),
+        b"experiment" => crate::experiment::run(args),
         _ => return None,
     };
     Some(match result {
@@ -70,7 +76,7 @@ impl From<String> for Problem {
     }
 }
 
-fn usage<T>(message: &str) -> Result<T, Problem> {
+pub fn usage<T>(message: &str) -> Result<T, Problem> {
     Err(Problem::Usage(message.to_string()))
 }
 
@@ -92,10 +98,14 @@ pub struct Planned {
     pub conflicts: usize,
     /// Why Amber offers what it offers.
     pub note: String,
+    /// The mode to make the file with, if the plan makes it. Otherwise it is made 0644.
+    pub mode: Option<u32>,
 }
 
 pub struct Plan {
     pub kind: i64,
+    /// The command that previews and applies it, such as `undo`.
+    pub command: String,
     /// What a command calls the plan's subject, such as `s4`.
     pub source: String,
     pub title: String,
@@ -104,7 +114,7 @@ pub struct Plan {
     pub files: Vec<Planned>,
 }
 
-fn is_plain_text(bytes: &Option<Vec<u8>>) -> bool {
+pub fn is_plain_text(bytes: &Option<Vec<u8>>) -> bool {
     match bytes {
         Some(bytes) => bytes.len() <= diff::MAX_TEXT && diff::is_text(bytes),
         None => false,
@@ -114,7 +124,7 @@ fn is_plain_text(bytes: &Option<Vec<u8>>) -> bool {
 /// What Amber offers for one file. `earlier` is what the plan would put there and `later` what the
 /// changes being undone left. `outside` says that someone else's change lies within those changes,
 /// or that the file changed outside the mount. `later_bytes` is read only if a merge is needed.
-fn judge(
+pub fn judge(
     root: &[u8],
     path: &[u8],
     earlier: State,
@@ -204,12 +214,12 @@ fn judge(
         }
         Decision::OtherWorkspace => "belongs to another workspace".to_string(),
     };
-    Planned { path: path.to_vec(), earlier, earlier_bytes, later, current, current_bytes, decision, merged, conflicts, note }
+    Planned { path: path.to_vec(), earlier, earlier_bytes, later, current, current_bytes, decision, merged, conflicts, note, mode: None }
 }
 
 /// Where a workspace's files are read: its mountpoint while it is mounted, or its backing
 /// directory, as the registry or the index names it.
-fn root_of(target: &Target, live: Option<&Live>, view: &View) -> Result<Vec<u8>, String> {
+pub fn root_of(target: &Target, live: Option<&Live>, view: &View) -> Result<Vec<u8>, String> {
     if let Some(live) = live {
         return Ok(live.mountpoint.clone());
     }
@@ -251,6 +261,7 @@ fn plan_undo(view: &View, root: &[u8], subject: &Subject, apart: bool, now_ns: i
     facts.extend(selection.notes.iter().map(|note| format!("  {}", note)));
     Ok(Plan {
         kind: records::RESTORE_UNDO,
+        command: "undo".to_string(),
         source: view::subject_name(subject),
         title: format!("Undo {}{}: {}", view::subject_name(subject), who, text::display(&selection.title)),
         facts,
@@ -271,6 +282,7 @@ fn plan_restoration(view: &View, root: &[u8], id: u64) -> Result<Plan, String> {
     }
     Ok(Plan {
         kind: records::RESTORE_UNDO,
+        command: "undo".to_string(),
         source: format!("r{}", id),
         title: format!("Undo restoration r{} ({})", id, text::display(&restore.source)),
         facts: vec![format!("it changed {} of its {} files", restore.applied, restore.steps)],
@@ -278,7 +290,7 @@ fn plan_restoration(view: &View, root: &[u8], id: u64) -> Result<Plan, String> {
     })
 }
 
-fn within(path: &[u8], filters: &[Vec<u8>]) -> bool {
+pub fn within(path: &[u8], filters: &[Vec<u8>]) -> bool {
     filters.is_empty()
         || filters.iter().any(|filter| {
             let filter = filter.strip_suffix(b"/").unwrap_or(filter);
@@ -347,6 +359,7 @@ fn plan_checkpoint(view: &View, root: &[u8], id: u64, filters: &[Vec<u8>]) -> Re
     }
     Ok(Plan {
         kind: records::RESTORE_CHECKPOINT,
+        command: "restore".to_string(),
         source: format!("c{}", id),
         title: format!("Restore checkpoint c{}{}", id, checkpoint.name.as_ref().map(|name| format!(": {}", text::display(name))).unwrap_or_default()),
         facts,
@@ -369,6 +382,7 @@ fn plan_revision(view: &View, root: &[u8], id: u64) -> Result<Plan, String> {
     }
     Ok(Plan {
         kind: records::RESTORE_FILE,
+        command: "restore".to_string(),
         source: format!("v{}", id),
         title: format!("Restore {} to revision v{}", text::display(&change.path), id),
         facts: vec![format!("recorded {} UTC", View::stamp(change.time_ns, 0))],
@@ -412,11 +426,12 @@ pub fn token(plan: &Plan) -> String {
 }
 
 /// What a step would do to a file, in a word, and how many lines it adds and removes.
-fn row_of(file: &Planned, target: State, target_bytes: &Option<Vec<u8>>) -> FileRow {
+fn row_of(file: &Planned, target: State, target_bytes: &Option<Vec<u8>>, file_is_import: bool) -> FileRow {
     let tag = match (file.current, target) {
         (State::Absent, _) => "create",
         (_, State::Absent) => "delete",
         _ if file.merged.is_some() && matches!(file.decision, Decision::Merged) => "merge",
+        _ if file_is_import => "update",
         _ => "restore",
     };
     let (added, removed) = if is_plain_text(&file.current_bytes) && is_plain_text(target_bytes) {
@@ -431,7 +446,8 @@ fn row_of(file: &Planned, target: State, target_bytes: &Option<Vec<u8>>) -> File
 }
 
 /// The preview of a plan: its files by what Amber offers for each, and how to apply it.
-pub fn preview(plan: &Plan, command: &str, style: &Style) -> String {
+pub fn preview(plan: &Plan, style: &Style) -> String {
+    let import = plan.kind == records::RESTORE_IMPORT;
     let mut out = String::new();
     out.push_str(&plan.title);
     out.push('\n');
@@ -439,13 +455,26 @@ pub fn preview(plan: &Plan, command: &str, style: &Style) -> String {
         out.push_str(fact);
         out.push('\n');
     }
+    let headings: [&str; 4] = if import {
+        [
+            "Brought over as they are, unless you keep yours (--keep PATH):",
+            "Need your choice (--select PATH, or --all):",
+            "Changed on both sides. Selecting one merges it and keeps both sides' changes; --theirs PATH takes the experiment's version instead:",
+            "Changed on both sides, and can't be merged. Only --theirs PATH replaces what the workspace holds now:",
+        ]
+    } else {
+        [
+            "Restored exactly, unless you keep them (--keep PATH):",
+            "Need your choice (--select PATH, or --all):",
+            "Changed since. Selecting one merges it and keeps the later changes; --earlier PATH takes the earlier version instead:",
+            "Changed since, and can't be merged. Only --earlier PATH replaces what they hold now:",
+        ]
+    };
     let sections: [(&str, fn(&Decision) -> bool); 4] = [
-        ("Restored exactly, unless you keep them (--keep PATH):", |it| matches!(it, Decision::Exact)),
-        ("Need your choice (--select PATH, or --all):", |it| matches!(it, Decision::Review)),
-        ("Changed since. Selecting one merges it and keeps the later changes; --earlier PATH takes the earlier version instead:", |it| {
-            matches!(it, Decision::Merged)
-        }),
-        ("Changed since, and can't be merged. Only --earlier PATH replaces what they hold now:", |it| matches!(it, Decision::Conflict)),
+        (headings[0], |it| matches!(it, Decision::Exact)),
+        (headings[1], |it| matches!(it, Decision::Review)),
+        (headings[2], |it| matches!(it, Decision::Merged)),
+        (headings[3], |it| matches!(it, Decision::Conflict)),
     ];
     let mut offered = 0;
     for (heading, belongs) in sections {
@@ -454,8 +483,8 @@ pub fn preview(plan: &Plan, command: &str, style: &Style) -> String {
             .iter()
             .filter(|file| belongs(&file.decision))
             .map(|file| match (&file.decision, &file.merged) {
-                (Decision::Merged, Some(merged)) => row_of(file, State::Present(amber_blake3::hash(merged)), &file.merged),
-                _ => row_of(file, file.earlier, &file.earlier_bytes),
+                (Decision::Merged, Some(merged)) => row_of(file, State::Present(amber_blake3::hash(merged)), &file.merged, import),
+                _ => row_of(file, file.earlier, &file.earlier_bytes, import),
             })
             .collect();
         if rows.is_empty() {
@@ -469,11 +498,11 @@ pub fn preview(plan: &Plan, command: &str, style: &Style) -> String {
     }
     let already = plan.files.iter().filter(|file| matches!(file.decision, Decision::AlreadyRestored)).count();
     if already > 0 {
-        out.push_str(&format!("\nAlready as they were: {} files.\n", already));
+        out.push_str(&format!("\n{}: {} {}.\n", if import { "Already the same" } else { "Already as they were" }, already, if already == 1 { "file" } else { "files" }));
     }
     let missing: Vec<&Planned> = plan.files.iter().filter(|file| matches!(file.decision, Decision::MissingHistory | Decision::OtherWorkspace)).collect();
     if !missing.is_empty() {
-        out.push_str("\nCan't be restored:\n");
+        out.push_str(if import { "\nCan't be brought over:\n" } else { "\nCan't be restored:\n" });
         for file in missing {
             out.push_str(&format!("  {} ({})\n", text::display(&file.path), file.note));
         }
@@ -483,7 +512,7 @@ pub fn preview(plan: &Plan, command: &str, style: &Style) -> String {
     } else {
         out.push_str(&format!(
             "\nNothing has changed. To apply what is listed, as chosen:\n  amber {} {} --apply {}\n",
-            command,
+            plan.command,
             plan.source,
             token(plan)
         ));
@@ -497,17 +526,17 @@ pub fn preview_text(target: &Target, subject: &Subject) -> Result<String, String
     let live = client::live(target);
     let view = View::load(target)?;
     let root = root_of(target, live.as_ref(), &view)?;
-    let (plan, command) = plan_for(&view, &root, target, subject, &[])?;
-    Ok(preview(&plan, command, &Style { width: 100, color: false, unicode: false }))
+    let plan = plan_for(&view, &root, target, subject, &[])?;
+    Ok(preview(&plan, &Style { width: 100, color: false, unicode: false }))
 }
 
-fn plan_for(view: &View, root: &[u8], target: &Target, subject: &Subject, filters: &[Vec<u8>]) -> Result<(Plan, &'static str), String> {
-    Ok(match subject {
-        Subject::Session(_) | Subject::Group(_) => (plan_undo(view, root, subject, is_apart(target), client::now_ns())?, "undo"),
-        Subject::Restoration(id) => (plan_restoration(view, root, *id)?, "undo"),
-        Subject::Checkpoint(id) => (plan_checkpoint(view, root, *id, filters)?, "restore"),
-        Subject::Revision(id) => (plan_revision(view, root, *id)?, "restore"),
-    })
+fn plan_for(view: &View, root: &[u8], target: &Target, subject: &Subject, filters: &[Vec<u8>]) -> Result<Plan, String> {
+    match subject {
+        Subject::Session(_) | Subject::Group(_) => plan_undo(view, root, subject, is_apart(target), client::now_ns()),
+        Subject::Restoration(id) => plan_restoration(view, root, *id),
+        Subject::Checkpoint(id) => plan_checkpoint(view, root, *id, filters),
+        Subject::Revision(id) => plan_revision(view, root, *id),
+    }
 }
 
 /// The file's path below `root`.
@@ -536,7 +565,7 @@ fn make_parents(root: &[u8], path: &[u8]) -> Result<(), i32> {
 /// Writes `bytes` under the step's staging name and renames that onto the file. The daemon lets
 /// the rename through only if these are the plan's bytes and the file still holds what the plan
 /// saw. A file that exists keeps its mode.
-fn put(root: &[u8], path: &[u8], staged: &[u8], bytes: &[u8], creates: bool) -> Result<(), i32> {
+fn put(root: &[u8], path: &[u8], staged: &[u8], bytes: &[u8], creates: bool, new_mode: Option<u32>) -> Result<(), i32> {
     let full = full_path(root, path);
     let staged = full_path(root, staged);
     if creates {
@@ -544,7 +573,7 @@ fn put(root: &[u8], path: &[u8], staged: &[u8], bytes: &[u8], creates: bool) -> 
     }
     let mode = match sys::stat_at(sys::AT_FDCWD, &full) {
         Ok(stat) => stat.mode & 0o7777,
-        Err(_) => 0o644,
+        Err(_) => new_mode.unwrap_or(0o644) & 0o777,
     };
     let _ = sys::unlink_at(sys::AT_FDCWD, &staged, false);
     let fd = sys::open_absolute(&staged, sys::O_WRONLY | sys::O_CREAT | sys::O_EXCL | sys::O_NOFOLLOW, 0o600)?;
@@ -577,10 +606,10 @@ struct Step<'a> {
 }
 
 /// Applies a plan with the user's choices. `given` is the token that the user passed.
-fn apply(target: &Target, live: Option<&Live>, plan: &Plan, args: &Args, given: &[u8], command: &str) -> Result<u8, Problem> {
+pub fn apply(target: &Target, live: Option<&Live>, plan: &Plan, args: &Args, given: &[u8]) -> Result<u8, Problem> {
     let shown = given == token(plan).as_bytes();
     if !shown {
-        println!("{}", preview(plan, command, &args.style()));
+        println!("{}", preview(plan, &args.style()));
         eprintln!("amber: that token is for another preview: the files or their history changed since. Nothing was changed; this is how it stands now.");
         return Ok(ops::STALE);
     }
@@ -601,7 +630,9 @@ fn apply(target: &Target, live: Option<&Live>, plan: &Plan, args: &Args, given: 
         }
         Ok(paths)
     };
-    let (selects, earlier, keeps) = (named(b"--select")?, named(b"--earlier")?, named(b"--keep")?);
+    let (selects, mut earlier, keeps) = (named(b"--select")?, named(b"--earlier")?, named(b"--keep")?);
+    // An import calls the version that it brings the experiment's.
+    earlier.extend(named(b"--theirs")?);
     let all = args.has(b"--all");
     // The user confirms here, at Amber's own interface, a preview that was shown.
     let approval = planner::approval(Party::User, Party::User, true, shown);
@@ -667,7 +698,7 @@ fn apply(target: &Target, live: Option<&Live>, plan: &Plan, args: &Args, given: 
         let path = &step.file.path;
         let result = match (step.target, step.bytes) {
             (State::Absent, _) => sys::unlink_at(sys::AT_FDCWD, &full_path(&live.mountpoint, path), false),
-            (_, Some(bytes)) => put(&live.mountpoint, path, &ops::staged_name(id, index, path), bytes, step.file.current == State::Absent),
+            (_, Some(bytes)) => put(&live.mountpoint, path, &ops::staged_name(id, index, path), bytes, step.file.current == State::Absent, step.file.mode),
             _ => Err(sys::EINVAL),
         };
         if let Err(errno) = result {
@@ -676,19 +707,24 @@ fn apply(target: &Target, live: Option<&Live>, plan: &Plan, args: &Args, given: 
     }
     let (lines, code) = client::send(target, &Command::new(b"restore-end", &[id.to_string().as_bytes()]))?;
     let mut applied = 0;
+    let mut left = 0;
     for line in &lines {
         let words: Vec<&[u8]> = line.split(|byte| *byte == b' ').collect();
         if let [b"step:", _, outcome, path] = words.as_slice() {
             let path = text::unescape(path).unwrap_or_default();
             if *outcome == b"applied" {
                 applied += 1;
-                println!("restored  {}", text::display(&path));
+                println!("{}  {}", if plan.kind == records::RESTORE_IMPORT { "imported" } else { "restored" }, text::display(&path));
             } else {
                 println!("left      {}  (changed since the preview, or couldn't be written)", text::display(&path));
+                left += 1;
             }
         }
     }
     println!("{} of {} files changed. Restoration r{}.", applied, steps.len(), id);
+    if left > 0 {
+        println!("{} {} left as {}.", left, if left == 1 { "file was" } else { "files were" }, if left == 1 { "it is" } else { "they are" });
+    }
     if let Some(checkpoint) = checkpoint {
         println!("What they held before is in checkpoint c{}: `amber undo r{}` previews taking this back.", checkpoint, id);
     }
@@ -725,16 +761,16 @@ fn change(args: &[Vec<u8>], undo: bool) -> Result<u8, Problem> {
     let live = client::live(&target);
     let view = View::load(&target)?;
     let root = root_of(&target, live.as_ref(), &view)?;
-    let (plan, command) = plan_for(&view, &root, &target, &subject, &filters)?;
+    let plan = plan_for(&view, &root, &target, &subject, &filters)?;
     match args.value(b"--apply") {
         Some(given) => {
             // The index is read-only here, but only one connection to it is open at a time.
             let given = given.to_vec();
             drop(view);
-            apply(&target, live.as_ref(), &plan, &args, &given, command)
+            apply(&target, live.as_ref(), &plan, &args, &given)
         }
         None => {
-            print!("{}", preview(&plan, command, &args.style()));
+            print!("{}", preview(&plan, &args.style()));
             if live.is_none() {
                 println!("The workspace isn't mounted: this is a preview only, and applying needs the mount.");
             }
@@ -753,7 +789,7 @@ fn label(state: State) -> String {
 }
 
 /// Prints one file's difference between two states.
-fn print_diff(path: &[u8], old: State, old_bytes: Option<Vec<u8>>, new: State, new_bytes: Option<Vec<u8>>, stat: bool) {
+pub fn print_diff(path: &[u8], old: State, old_bytes: Option<Vec<u8>>, new: State, new_bytes: Option<Vec<u8>>, stat: bool) {
     let shown = text::display(path);
     if old == State::Unknown || new == State::Unknown || old_bytes.is_none() || new_bytes.is_none() {
         println!("{}: one side isn't in history ({} -> {})", shown, label(old), label(new));

@@ -1128,7 +1128,7 @@ impl Store {
 }
 
 /// The names in a directory below `dir`, other than `.` and `..`.
-fn list_dir(dir: u32, path: &[u8]) -> Result<Vec<Vec<u8>>, i32> {
+pub fn list_dir(dir: u32, path: &[u8]) -> Result<Vec<Vec<u8>>, i32> {
     let fd = match sys::open_beneath(dir, path, sys::O_RDONLY | sys::O_DIRECTORY, 0) {
         Ok(fd) => fd,
         Err(sys::ENOENT) => return Ok(Vec::new()),
