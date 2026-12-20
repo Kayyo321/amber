@@ -442,10 +442,20 @@ fn serve_site(site: Site, mountpoint: &[u8], hide_history: bool, baseline: bool)
         .store
         .disconnect_adapters(None)
         .and_then(|()| capture.store.abandon_sessions(None))
-        .and_then(|()| capture.store.interrupt_restores())
+        .and_then(|()| {
+            // What an unfinished restoration staged and never renamed into place goes first.
+            for restore in capture.store.restores()?.iter().filter(|it| it.state == records::RESTORE_PREPARED) {
+                ops::sweep_staged::<backend::LinuxBacking>(&capture.store, root_fd, restore.id);
+            }
+            capture.store.interrupt_restores()
+        })
         .and_then(|interrupted| {
             if interrupted > 0 {
-                eprintln!("amber: {} restorations were interrupted; `amber restores` shows what each one changed", interrupted);
+                eprintln!(
+                    "amber: {} unfinished {} interrupted; `amber restores` shows what each one changed",
+                    interrupted,
+                    if interrupted == 1 { "restoration was" } else { "restorations were" }
+                );
             }
             capture.store.open_mount()
         });

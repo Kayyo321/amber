@@ -207,7 +207,7 @@ pub fn judge(
         Decision::AlreadyRestored => "already as it was".to_string(),
         Decision::MissingHistory => {
             if current == State::Unknown {
-                "isn't a single-link regular file now, or is too large".to_string()
+                "can't be read as a file now: a symlink is in its path, or it has several links, isn't regular or is too large".to_string()
             } else {
                 "what it held before isn't in history".to_string()
             }
@@ -539,44 +539,56 @@ fn plan_for(view: &View, root: &[u8], target: &Target, subject: &Subject, filter
     }
 }
 
-/// The file's path below `root`.
-fn full_path(root: &[u8], path: &[u8]) -> Vec<u8> {
-    let mut full = root.to_vec();
-    full.push(b'/');
-    full.extend_from_slice(path);
-    full
+/// The directory that `path` lies in, below the workspace's root, and the file's name in it. No
+/// symlink is followed on the way: a directory that became a symlink since the plan was made
+/// leads nowhere. With `make`, the directories that are missing are made, through the mount.
+fn parent_of<'a>(root: &[u8], path: &'a [u8], make: bool) -> Result<(u32, &'a [u8]), i32> {
+    let parts: Vec<&[u8]> = path.split(|byte| *byte == b'/').collect();
+    let name = parts[parts.len() - 1];
+    let mut at = sys::open_absolute(root, sys::O_RDONLY | sys::O_DIRECTORY, 0)?;
+    for part in &parts[..parts.len() - 1] {
+        let flags = sys::O_RDONLY | sys::O_DIRECTORY | sys::O_NOFOLLOW;
+        let next = match sys::open_beneath(at, part, flags, 0) {
+            Err(sys::ENOENT) if make => match sys::mkdir_at(at, part, 0o755) {
+                Ok(()) | Err(sys::EEXIST) => sys::open_beneath(at, part, flags, 0),
+                Err(errno) => Err(errno),
+            },
+            other => other,
+        };
+        sys::close(at);
+        at = next?;
+    }
+    Ok((at, name))
 }
 
-/// Makes the directories that `path` lies in, below `root`. Each is made through the mount.
-fn make_parents(root: &[u8], path: &[u8]) -> Result<(), i32> {
-    let mut at = root.to_vec();
-    let parts: Vec<&[u8]> = path.split(|byte| *byte == b'/').collect();
-    for part in &parts[..parts.len() - 1] {
-        at.push(b'/');
-        at.extend_from_slice(part);
-        match sys::mkdir_at(sys::AT_FDCWD, &at, 0o755) {
-            Ok(()) | Err(sys::EEXIST) => {}
-            Err(errno) => return Err(errno),
-        }
-    }
-    Ok(())
+/// Removes the file, through the mount. The daemon lets it through only if the file still holds
+/// what the plan saw.
+fn take_away(root: &[u8], path: &[u8]) -> Result<(), i32> {
+    let (dir, name) = parent_of(root, path, false)?;
+    let result = sys::unlink_at(dir, name, false);
+    sys::close(dir);
+    result
 }
 
 /// Writes `bytes` under the step's staging name and renames that onto the file. The daemon lets
 /// the rename through only if these are the plan's bytes and the file still holds what the plan
 /// saw. A file that exists keeps its mode.
 fn put(root: &[u8], path: &[u8], staged: &[u8], bytes: &[u8], creates: bool, new_mode: Option<u32>) -> Result<(), i32> {
-    let full = full_path(root, path);
-    let staged = full_path(root, staged);
-    if creates {
-        make_parents(root, path)?;
-    }
-    let mode = match sys::stat_at(sys::AT_FDCWD, &full) {
+    let (dir, name) = parent_of(root, path, creates)?;
+    // The staging name is in the file's own directory.
+    let staged = staged.rsplit(|byte| *byte == b'/').next().unwrap_or(staged);
+    let result = put_in(dir, name, staged, bytes, creates, new_mode);
+    sys::close(dir);
+    result
+}
+
+fn put_in(dir: u32, name: &[u8], staged: &[u8], bytes: &[u8], creates: bool, new_mode: Option<u32>) -> Result<(), i32> {
+    let mode = match sys::stat_at(dir, name) {
         Ok(stat) => stat.mode & 0o7777,
         Err(_) => new_mode.unwrap_or(0o644) & 0o777,
     };
-    let _ = sys::unlink_at(sys::AT_FDCWD, &staged, false);
-    let fd = sys::open_absolute(&staged, sys::O_WRONLY | sys::O_CREAT | sys::O_EXCL | sys::O_NOFOLLOW, 0o600)?;
+    let _ = sys::unlink_at(dir, staged, false);
+    let fd = sys::open_beneath(dir, staged, sys::O_WRONLY | sys::O_CREAT | sys::O_EXCL | sys::O_NOFOLLOW, 0o600)?;
     let mut written = 0;
     let mut result = Ok(());
     while written < bytes.len() && result.is_ok() {
@@ -589,9 +601,9 @@ fn put(root: &[u8], path: &[u8], staged: &[u8], bytes: &[u8], creates: bool, new
     }
     let result = result.and_then(|()| sys::fchmod(fd, mode)).and_then(|()| sys::fsync(fd, false));
     sys::close(fd);
-    let result = result.and_then(|()| sys::rename_at(sys::AT_FDCWD, &staged, sys::AT_FDCWD, &full, creates));
+    let result = result.and_then(|()| sys::rename_at(dir, staged, dir, name, creates));
     if result.is_err() {
-        let _ = sys::unlink_at(sys::AT_FDCWD, &staged, false);
+        let _ = sys::unlink_at(dir, staged, false);
     }
     result
 }
@@ -697,12 +709,16 @@ pub fn apply(target: &Target, live: Option<&Live>, plan: &Plan, args: &Args, giv
         }
         let path = &step.file.path;
         let result = match (step.target, step.bytes) {
-            (State::Absent, _) => sys::unlink_at(sys::AT_FDCWD, &full_path(&live.mountpoint, path), false),
+            (State::Absent, _) => take_away(&live.mountpoint, path),
             (_, Some(bytes)) => put(&live.mountpoint, path, &ops::staged_name(id, index, path), bytes, step.file.current == State::Absent, step.file.mode),
             _ => Err(sys::EINVAL),
         };
         if let Err(errno) = result {
-            eprintln!("amber: left {} alone: {}", text::display(path), if errno == sys::EBUSY { "it changed since the preview" } else { crate::describe(errno) });
+            eprintln!("amber: left {} alone: {}", text::display(path), match errno {
+                sys::EBUSY => "it changed since the preview",
+                sys::ELOOP | sys::EXDEV => "a symlink or another filesystem is in its path",
+                _ => crate::describe(errno),
+            });
         }
     }
     let (lines, code) = client::send(target, &Command::new(b"restore-end", &[id.to_string().as_bytes()]))?;

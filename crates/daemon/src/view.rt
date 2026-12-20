@@ -605,10 +605,15 @@ impl View {
 /// What a live file holds, read where the workspace's files are. `Unknown` for anything but a
 /// regular file with one link, or one too large to record.
 pub fn current_state(root: &[u8], path: &[u8]) -> (State, Option<Vec<u8>>) {
-    let mut full = root.to_vec();
-    full.push(b'/');
-    full.extend_from_slice(path);
-    let fd = match sys::open_absolute(&full, sys::O_RDONLY | sys::O_NONBLOCK | sys::O_NOFOLLOW, 0) {
+    // A directory of the path may have become a symlink since the history was written. Nothing
+    // outside the workspace is read through one.
+    let root_fd = match sys::open_absolute(root, sys::O_PATH | sys::O_DIRECTORY, 0) {
+        Ok(fd) => fd,
+        Err(_) => return (State::Unknown, None),
+    };
+    let opened = sys::open_beneath(root_fd, path, sys::O_RDONLY | sys::O_NONBLOCK | sys::O_NOFOLLOW, 0);
+    sys::close(root_fd);
+    let fd = match opened {
         Ok(fd) => fd,
         Err(sys::ENOENT) | Err(sys::ENOTDIR) => return (State::Absent, Some(Vec::new())),
         Err(_) => return (State::Unknown, None),
@@ -623,4 +628,15 @@ pub fn current_state(root: &[u8], path: &[u8]) -> (State, Option<Vec<u8>>) {
         }
         None => (State::Unknown, None),
     }
+}
+
+/// The permission bits of the file at `path` below `root`, if one is there. No symlink is followed.
+pub fn mode_at(root: &[u8], path: &[u8]) -> Option<u32> {
+    let root_fd = sys::open_absolute(root, sys::O_PATH | sys::O_DIRECTORY, 0).ok()?;
+    let opened = sys::open_beneath(root_fd, path, sys::O_PATH | sys::O_NOFOLLOW, 0);
+    sys::close(root_fd);
+    let fd = opened.ok()?;
+    let stat = sys::fstat(fd);
+    sys::close(fd);
+    stat.ok().map(|stat| stat.mode & 0o777)
 }

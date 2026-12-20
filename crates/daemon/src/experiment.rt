@@ -161,10 +161,7 @@ fn survey(entry: &Workspace, filters: &[Vec<u8>], name: &[u8], load: bool) -> Re
                 }
             }
             if is != State::Absent {
-                let mut full = entry.backing.clone();
-                full.push(b'/');
-                full.extend_from_slice(path);
-                delta.mode = sys::stat_at(sys::AT_FDCWD, &full).ok().map(|stat| stat.mode & 0o777);
+                delta.mode = crate::view::mode_at(&entry.backing, path);
             }
             survey.deltas.push(delta);
         }
@@ -298,14 +295,58 @@ fn new(args: &Args) -> Result<u8, Problem> {
     if !whole {
         println!("  it is incomplete: `amber checkpoint show c{}` lists the files that it couldn't hold", start);
     }
+    if !filled {
+        workspace::make_dirs(&dir, 0o700).map_err(|errno| format!("can't make {}: {}", text::display(&dir), crate::describe(errno)))?;
+    }
+    // Without the directory that this made, a refusal leaves nothing behind.
+    let give_up = |message: String| -> Result<u8, Problem> {
+        if !filled {
+            let _ = sys::unlink_at(sys::AT_FDCWD, &dir, true);
+        }
+        failed(message)
+    };
+    let (dir_fd, resolved) = match crate::canonical(&dir) {
+        Ok(it) => it,
+        Err(errno) => return give_up(format!("can't open {}: {}", text::display(&dir), crate::describe(errno))),
+    };
+    sys::close(dir_fd);
+    // Files inside the workspace's own tree are the workspace's: written through the experiment's
+    // mount, they would be changes that the workspace's mount never saw.
+    let inside = |path: &[u8], root: &[u8]| path == root || (path.len() > root.len() && path.starts_with(root) && path[root.len()] == b'/');
+    if inside(&resolved, &main_entry.backing) || inside(&main_entry.backing, &resolved) || inside(&resolved, &main_entry.mountpoint) {
+        return give_up(format!(
+            "{} overlaps the workspace {}; an experiment's directory lies outside the workspace it is made from",
+            text::display(&resolved),
+            text::display(&main_entry.name)
+        ));
+    }
+    let code = workspace::enroll(workspace::NewWorkspace {
+        dir: dir.clone(),
+        name: Some(name.clone()),
+        mountpoint: args.value(b"--mountpoint").map(|it| it.to_vec()),
+        state: None,
+        application: None,
+        automount: false,
+        hide_history: main_entry.hide_history,
+        git_exclude: false,
+        parent: Some(main_entry.name.clone()),
+    });
+    if code != 0 {
+        if !filled {
+            let _ = sys::unlink_at(sys::AT_FDCWD, &dir, true);
+        }
+        return Ok(code);
+    }
     if filled {
         // A directory with files in it is the user's, such as a Git worktree. It is used as it is.
         println!("{} has files, and is used as it is", text::display(&dir));
     } else {
-        workspace::make_dirs(&dir, 0o700).map_err(|errno| format!("can't make {}: {}", text::display(&dir), crate::describe(errno)))?;
-        let view = View::load(&main)?;
-        let files = view.store.checkpoint_files(start).map_err(|errno| format!("can't read checkpoint c{}: {}", start, crate::describe(errno)))?;
-        let root = cli_restore::root_of(&main, None, &view)?;
+        let partial = |message: String| {
+            format!("{}; the experiment is registered with part of its files: `amber experiment discard {}`, delete {}, and make it again", message, shown, text::display(&dir))
+        };
+        let view = View::load(&main).map_err(&partial)?;
+        let files = view.store.checkpoint_files(start).map_err(|errno| partial(format!("can't read checkpoint c{}: {}", start, crate::describe(errno))))?;
+        let root = cli_restore::root_of(&main, None, &view).map_err(&partial)?;
         let mut made: Vec<u8> = Vec::new();
         let (mut copied, mut skipped) = (0, 0);
         for file in &files {
@@ -327,15 +368,12 @@ fn new(args: &Args) -> Result<u8, Problem> {
             full.extend_from_slice(&file.path);
             let parent = full[..full.len() - file.path.rsplit(|byte| *byte == b'/').next().map(|it| it.len() + 1).unwrap_or(0)].to_vec();
             if parent != made {
-                workspace::make_dirs(&parent, 0o755).map_err(|errno| format!("can't make {}: {}", text::display(&parent), crate::describe(errno)))?;
+                workspace::make_dirs(&parent, 0o755).map_err(|errno| partial(format!("can't make {}: {}", text::display(&parent), crate::describe(errno))))?;
                 made = parent;
             }
             // The checkpoint holds no modes. The file's mode in the workspace now is the best there is.
-            let mut source = root.clone();
-            source.push(b'/');
-            source.extend_from_slice(&file.path);
-            let mode = sys::stat_at(sys::AT_FDCWD, &source).map(|stat| stat.mode & 0o777).unwrap_or(0o644);
-            write_new(&full, &bytes, mode).map_err(|errno| format!("can't write {}: {}", text::display(&full), crate::describe(errno)))?;
+            let mode = crate::view::mode_at(&root, &file.path).unwrap_or(0o644);
+            write_new(&full, &bytes, mode).map_err(|errno| partial(format!("can't write {}: {}", text::display(&full), crate::describe(errno))))?;
             copied += 1;
         }
         println!("copied {} tracked files into {}", copied, text::display(&dir));
@@ -344,20 +382,6 @@ fn new(args: &Args) -> Result<u8, Problem> {
         }
         println!("  ignored and untracked files, such as build output and .git, aren't copied; for a Git work tree,");
         println!("  make a worktree yourself and pass it with --dir");
-    }
-    let code = workspace::enroll(workspace::NewWorkspace {
-        dir: dir.clone(),
-        name: Some(name.clone()),
-        mountpoint: args.value(b"--mountpoint").map(|it| it.to_vec()),
-        state: None,
-        application: None,
-        automount: false,
-        hide_history: main_entry.hide_history,
-        git_exclude: false,
-        parent: Some(main_entry.name.clone()),
-    });
-    if code != 0 {
-        return Ok(code);
     }
     // The baseline says what the experiment started from, in its own history.
     let all = client::workspaces()?;

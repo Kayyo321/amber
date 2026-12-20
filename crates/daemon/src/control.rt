@@ -9,7 +9,7 @@
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use amber_core::control::{self, Request};
 use amber_review::protocol::{self, Command};
@@ -52,8 +52,11 @@ impl Server {
     pub fn accept(&self) -> Option<Connection> {
         let (stream, _) = self.listener.accept().ok()?;
         stream.set_nonblocking(false).ok()?;
-        stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
-        Some(Connection { stream, buffered: Vec::new() })
+        // The daemon serves one client at a time, between filesystem requests. A client sends its
+        // whole request at once, so one that is slower than this is stalled, and it is dropped.
+        let deadline = Instant::try_now().ok()?.checked_add(Duration::from_secs(REQUEST_SECONDS))?;
+        stream.set_write_timeout(Some(Duration::from_secs(REPLY_SECONDS))).ok()?;
+        Some(Connection { stream, buffered: Vec::new(), deadline })
     }
 
     /// Removes the socket, so clients find no daemon instead of a dead one.
@@ -62,10 +65,16 @@ impl Server {
     }
 }
 
+/// How long a client has to send its whole request, and to take the reply.
+const REQUEST_SECONDS: u64 = 2;
+const REPLY_SECONDS: u64 = 5;
+
 pub struct Connection {
     stream: UnixStream,
     /// Bytes read from the client and not yet used.
     buffered: Vec<u8>,
+    /// When the request has to be complete.
+    deadline: Instant,
 }
 
 /// What a client asked: one of the first three requests, or a command in the second form.
@@ -89,6 +98,9 @@ impl Connection {
             if self.buffered.len() >= limit {
                 return None;
             }
+            // However the client paces its bytes, the request as a whole has one deadline.
+            let left = self.deadline.checked_duration_since(Instant::try_now().ok()?).filter(|left| !left.is_zero())?;
+            self.stream.set_read_timeout(Some(left)).ok()?;
             let mut chunk = [0u8; 4096];
             match self.stream.read(&mut chunk) {
                 Ok(count) if count > 0 => self.buffered.extend_from_slice(&chunk[..count]),

@@ -409,6 +409,26 @@ pub fn staged_name(id: u64, index: usize, path: &[u8]) -> Vec<u8> {
     name
 }
 
+/// Removes what a restoration's command staged and never renamed into place: the command was
+/// killed, or its step was refused. The backing directory keeps none of Amber's files.
+pub fn sweep_staged<B: Backing>(store: &Store, root_fd: u32, id: u64) {
+    let steps = match store.restore_steps(id) {
+        Ok(steps) => steps,
+        Err(_) => return,
+    };
+    for step in steps.iter().filter(|step| step.outcome != records::STEP_APPLIED && step.target != State::Absent) {
+        let staged = staged_name(id, step.step as usize, &step.path);
+        let (dir, name): (&[u8], &[u8]) = match staged.iter().rposition(|byte| *byte == b'/') {
+            Some(at) => (&staged[..at], &staged[at + 1..]),
+            None => (b".", &staged),
+        };
+        if let Ok(fd) = B::open_beneath(root_fd, dir, sys::O_PATH | sys::O_DIRECTORY, 0) {
+            let _ = B::unlink_at(fd, name, false);
+            B::close(fd);
+        }
+    }
+}
+
 /// What the file at `path` holds now. Its bytes become an object, so a checkpoint can hold them.
 fn current_state<B: Backing>(capture: &mut Capture, root_fd: u32, path: &[u8]) -> Result<State, i32> {
     let fd = match B::open_beneath(root_fd, path, sys::O_PATH | sys::O_NOFOLLOW, 0) {
@@ -616,6 +636,7 @@ fn restore_begin<B: Backing>(fs: &mut Fs<B>, command: &Command, peer: Option<Pee
         let id = restoring.id;
         let _ = fs.capture.store.end_restore(id, records::RESTORE_INTERRUPTED);
         fs.restoring = None;
+        sweep_staged::<B>(&fs.capture.store, fs.root_fd, id);
     }
     if fs.capture.check_open().is_err() {
         return refuse("capture is suspended until the next mount, so nothing can be restored now");
@@ -709,6 +730,7 @@ fn restore_end<B: Backing>(fs: &mut Fs<B>, command: &Command) -> Reply {
     if let Err(errno) = fs.capture.store.end_restore(id, records::RESTORE_FINISHED) {
         return failed("record the restoration's end", errno);
     }
+    sweep_staged::<B>(&fs.capture.store, fs.root_fd, id);
     let steps = match fs.capture.store.restore_steps(id) {
         Ok(steps) => steps,
         Err(errno) => return failed("read the restoration's steps", errno),
