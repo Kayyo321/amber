@@ -1,19 +1,938 @@
-//! Review, diff, undo, restore and experiments.
+//! Review, diff, undo and restore.
+//!
+//! Every change to the user's files starts as a plan: for each file, what it holds now, what it
+//! would hold, and what Amber offers for it. The plan is printed first, with a token that names
+//! exactly what was shown. Applying needs that token, so nothing is applied that wasn't previewed,
+//! and a plan whose files have changed since is shown again instead. What Amber offers for a file
+//! comes from `amber_plan::restore`, whose contracts are proved: a file is restored without being
+//! selected only if its attribution is confirmed, its history is complete and it still holds
+//! what the changes left; a file that changed since is merged or left alone unless the user asks
+//! for the earlier version by name.
+//!
+//! This command never writes a file itself where the daemon can't see it. Each step goes through
+//! the mount, as a staged file renamed into place or an unlink, and the daemon lets it through
+//! only if the file still holds what the plan saw. See `ops::restore_begin`.
 
 #![dialect(Rust)]
 
+use amber_plan::evidence::Confidence;
+use amber_plan::restore::{self as planner, Choice, Current, Decision, Merge, Party};
+use amber_plan::session::Coverage;
+use amber_review::activity::{self, State};
+use amber_review::merge::{self, Merged};
+use amber_review::protocol::{self, Command};
+use amber_review::{diff, text};
+use amber_term::render::{self, FileRow, Style};
+
+use crate::client::{self, Args, Live, Target};
+use crate::ops;
+use crate::records;
+use crate::sys;
+use crate::view::{self, Subject, View};
+
 /// This family's lines of `amber`'s usage.
-pub const USAGE: &str = "";
+pub const USAGE: &str = "  amber review REF                       what a session or group changed
+  amber diff REF [PATH] [--stat]         its changes as a diff; for a checkpoint, what changed since
+  amber undo REF [--apply TOKEN] [--all] [--select PATH]... [--earlier PATH]... [--keep PATH]...
+                                         preview undoing a session, group or restoration; apply with the token
+  amber restore REF [PATH]... [--apply TOKEN] [--all] [--select PATH]... [--keep PATH]...
+                                         preview restoring a checkpoint (cN) or a revision (vN)
+  amber restores                         the restorations that were applied";
 
 /// Runs `command` if it is one of this family's, and returns its exit status.
 pub fn run(command: &[u8], args: &[Vec<u8>]) -> Option<u8> {
-    let _ = (command, args);
-    None
+    let result = match command {
+        b"review" => review(args),
+        b"diff" => difference(args),
+        b"undo" => change(args, true),
+        b"restore" => change(args, false),
+        b"restores" => restores(args),
+        _ => return None,
+    };
+    Some(match result {
+        Ok(code) => code,
+        Err(Problem::Usage(message)) => {
+            eprintln!("amber: {}\nusage:\n{}", message, USAGE);
+            2
+        }
+        Err(Problem::Failed(message)) => crate::fail(&message),
+    })
+}
+
+pub enum Problem {
+    Usage(String),
+    Failed(String),
+}
+
+impl From<String> for Problem {
+    fn from(message: String) -> Problem {
+        Problem::Failed(message)
+    }
+}
+
+fn usage<T>(message: &str) -> Result<T, Problem> {
+    Err(Problem::Usage(message.to_string()))
+}
+
+/// One file of a plan.
+pub struct Planned {
+    pub path: Vec<u8>,
+    /// What the plan would put there.
+    pub earlier: State,
+    pub earlier_bytes: Option<Vec<u8>>,
+    /// What the changes being undone left there.
+    pub later: State,
+    /// What the file holds now.
+    pub current: State,
+    pub current_bytes: Option<Vec<u8>>,
+    pub decision: Decision,
+    /// The file with the changes taken out and everything since kept, if that merges cleanly.
+    pub merged: Option<Vec<u8>>,
+    /// How many places overlap, if it doesn't.
+    pub conflicts: usize,
+    /// Why Amber offers what it offers.
+    pub note: String,
+}
+
+pub struct Plan {
+    pub kind: i64,
+    /// What a command calls the plan's subject, such as `s4`.
+    pub source: String,
+    pub title: String,
+    /// Lines under the title: attribution, coverage and why either falls short.
+    pub facts: Vec<String>,
+    pub files: Vec<Planned>,
+}
+
+fn is_plain_text(bytes: &Option<Vec<u8>>) -> bool {
+    match bytes {
+        Some(bytes) => bytes.len() <= diff::MAX_TEXT && diff::is_text(bytes),
+        None => false,
+    }
+}
+
+/// What Amber offers for one file. `earlier` is what the plan would put there and `later` what the
+/// changes being undone left. `outside` says that someone else's change lies within those changes,
+/// or that the file changed outside the mount. `later_bytes` is read only if a merge is needed.
+fn judge(
+    root: &[u8],
+    path: &[u8],
+    earlier: State,
+    earlier_bytes: Option<Vec<u8>>,
+    later: State,
+    later_bytes: &dyn Fn() -> Option<Vec<u8>>,
+    confidence: Confidence,
+    coverage_complete: bool,
+    outside: bool,
+) -> Planned {
+    let (current, current_bytes) = view::current_state(root, path);
+    // The earlier bytes have to be at hand, or there is nothing to put back.
+    let known = earlier != State::Unknown && later != State::Unknown && current != State::Unknown && (earlier == State::Absent || earlier_bytes.is_some());
+    let related = if known {
+        planner::relate(&activity::state_bytes(current), &activity::state_bytes(earlier), &activity::state_bytes(later))
+    } else {
+        Current::Differs
+    };
+    let mut merged = None;
+    let mut conflicts = 0;
+    let mut merge_found = Merge::Unmergeable;
+    if known && matches!(related, Current::Differs) {
+        // Taking the changes out of the file as it is now: from what they left, one side went on
+        // to what the file holds, and the other goes back to what it held before them.
+        let all_present = earlier != State::Absent && later != State::Absent && current != State::Absent;
+        if all_present && is_plain_text(&earlier_bytes) && is_plain_text(&current_bytes) {
+            let base = later_bytes();
+            if is_plain_text(&base) {
+                match merge::merge(
+                    base.as_deref().unwrap_or(b""),
+                    current_bytes.as_deref().unwrap_or(b""),
+                    earlier_bytes.as_deref().unwrap_or(b""),
+                    "as it is now",
+                    "the earlier version",
+                ) {
+                    Merged::Clean(bytes) => {
+                        merge_found = Merge::Clean;
+                        merged = Some(bytes);
+                    }
+                    Merged::Conflicts { count, .. } => {
+                        merge_found = Merge::Overlapping;
+                        conflicts = count;
+                    }
+                    Merged::Unmergeable => {}
+                }
+            }
+        }
+    }
+    // If taking the changes out leaves the file as it is, they are already out of it.
+    let related = match (&merged, &current_bytes) {
+        (Some(merged), Some(current)) if merged == current => Current::IsBefore,
+        _ => related,
+    };
+    let decision = planner::decide(confidence, true, known, coverage_complete, outside, related, merge_found);
+    let note = match decision {
+        Decision::Exact => "restores exactly".to_string(),
+        Decision::Review => {
+            if outside {
+                "someone else's change, or one outside the mount, lies within these".to_string()
+            } else if !matches!(confidence, Confidence::Confirmed) {
+                "who made these changes isn't confirmed".to_string()
+            } else if !coverage_complete {
+                "history of this time isn't complete".to_string()
+            } else {
+                "needs your choice".to_string()
+            }
+        }
+        Decision::Merged => "changed since; merging keeps the later changes".to_string(),
+        Decision::Conflict => {
+            if conflicts > 0 {
+                if conflicts == 1 { "changed since, and one place overlaps".to_string() } else { format!("changed since, and {} places overlap", conflicts) }
+            } else if current == State::Absent {
+                "deleted since".to_string()
+            } else if earlier == State::Absent {
+                "changed since; undoing would delete it with those changes".to_string()
+            } else {
+                "changed since, and can't be merged by lines".to_string()
+            }
+        }
+        Decision::AlreadyRestored => "already as it was".to_string(),
+        Decision::MissingHistory => {
+            if current == State::Unknown {
+                "isn't a single-link regular file now, or is too large".to_string()
+            } else {
+                "what it held before isn't in history".to_string()
+            }
+        }
+        Decision::OtherWorkspace => "belongs to another workspace".to_string(),
+    };
+    Planned { path: path.to_vec(), earlier, earlier_bytes, later, current, current_bytes, decision, merged, conflicts, note }
+}
+
+/// Where a workspace's files are read: its mountpoint while it is mounted, or its backing
+/// directory, as the registry or the index names it.
+fn root_of(target: &Target, live: Option<&Live>, view: &View) -> Result<Vec<u8>, String> {
+    if let Some(live) = live {
+        return Ok(live.mountpoint.clone());
+    }
+    if let Some(backing) = &target.backing {
+        return Ok(backing.clone());
+    }
+    match view.store.backing() {
+        Ok(Some((_, _, path))) => Ok(path),
+        _ => Err("the state directory doesn't say where its files are".to_string()),
+    }
+}
+
+fn is_apart(target: &Target) -> bool {
+    target.entry.as_ref().map(|it| it.parent.is_some()).unwrap_or(false)
+}
+
+/// The plan that undoes a session's or a group's changes.
+fn plan_undo(view: &View, root: &[u8], subject: &Subject, apart: bool, now_ns: i64) -> Result<Plan, String> {
+    let selection = view.select(subject, apart, now_ns)?;
+    let complete = matches!(selection.coverage, Coverage::Complete);
+    let mut files = Vec::new();
+    for file in activity::files(&view.changes, &selection.members) {
+        if file.is_unchanged() {
+            continue;
+        }
+        // A change found outside the mount after these began says that this file's history
+        // has a hole in it.
+        let first = file.members[0];
+        let outside = file.interleaved || view.changes[first..].iter().any(|it| it.external && it.path == file.path);
+        let after = file.after;
+        files.push(judge(root, &file.path, file.before, view.bytes(file.before), after, &|| view.bytes(after), selection.confidence, complete, outside));
+    }
+    let who = if selection.who.is_empty() { String::new() } else { format!(" · {}", text::display(&selection.who)) };
+    let mut facts = vec![format!(
+        "attribution {} · coverage {}",
+        view::confidence_words(selection.confidence),
+        view::coverage_words(selection.coverage)
+    )];
+    facts.extend(selection.notes.iter().map(|note| format!("  {}", note)));
+    Ok(Plan {
+        kind: records::RESTORE_UNDO,
+        source: view::subject_name(subject),
+        title: format!("Undo {}{}: {}", view::subject_name(subject), who, text::display(&selection.title)),
+        facts,
+        files,
+    })
+}
+
+/// The plan that takes back what a restoration changed. Only the steps that it applied: a step
+/// that it left alone left someone's later change in place, and that stays.
+fn plan_restoration(view: &View, root: &[u8], id: u64) -> Result<Plan, String> {
+    let restore = view.restores.iter().find(|it| it.id == id).ok_or(format!("no restoration r{} in this workspace", id))?;
+    let steps = view.store.restore_steps(id).map_err(|errno| format!("can't read the restoration's steps: {}", crate::describe(errno)))?;
+    let mut files = Vec::new();
+    for step in steps.iter().filter(|step| step.outcome == records::STEP_APPLIED) {
+        let target = step.target;
+        // Amber made this change itself, to a file that it had just compared.
+        files.push(judge(root, &step.path, step.expected, view.bytes(step.expected), target, &|| view.bytes(target), Confidence::Confirmed, true, false));
+    }
+    Ok(Plan {
+        kind: records::RESTORE_UNDO,
+        source: format!("r{}", id),
+        title: format!("Undo restoration r{} ({})", id, text::display(&restore.source)),
+        facts: vec![format!("it changed {} of its {} files", restore.applied, restore.steps)],
+        files,
+    })
+}
+
+fn within(path: &[u8], filters: &[Vec<u8>]) -> bool {
+    filters.is_empty()
+        || filters.iter().any(|filter| {
+            let filter = filter.strip_suffix(b"/").unwrap_or(filter);
+            path == filter || (path.len() > filter.len() && path.starts_with(filter) && path[filter.len()] == b'/')
+        })
+}
+
+/// The plan that brings files back to what a checkpoint holds. Whatever a file holds now is what
+/// the user asked to replace, so every file needs selecting. For a checkpoint of the whole
+/// workspace, a tracked file that was made since is removed.
+fn plan_checkpoint(view: &View, root: &[u8], id: u64, filters: &[Vec<u8>]) -> Result<Plan, String> {
+    let checkpoint = view.checkpoint(id).ok_or(format!("no checkpoint c{} in this workspace", id))?;
+    let held = view.store.checkpoint_files(id).map_err(|errno| format!("can't read the checkpoint: {}", crate::describe(errno)))?;
+    let mut files = Vec::new();
+    for file in held.iter().filter(|file| within(&file.path, filters)) {
+        if file.state == State::Unknown {
+            let mut planned = judge(root, &file.path, State::Unknown, None, State::Unknown, &|| None, Confidence::Observed, false, false);
+            planned.note = format!("the checkpoint doesn't hold it: {}", text::display(file.reason.as_deref().unwrap_or(b"unknown")));
+            files.push(planned);
+            continue;
+        }
+        let (current, _) = view::current_state(root, &file.path);
+        if current == file.state {
+            continue;
+        }
+        let mut planned = judge(root, &file.path, file.state, view.bytes(file.state), current, &|| None, Confidence::Observed, false, false);
+        if matches!(planned.decision, Decision::Review) {
+            planned.note = "replaces what it holds now".to_string();
+        }
+        files.push(planned);
+    }
+    if !checkpoint.scoped {
+        // What the index holds as present now and the checkpoint doesn't list was made since.
+        let mut latest: Vec<(&[u8], State)> = Vec::new();
+        let mut order: Vec<usize> = (0..view.changes.len()).collect();
+        order.sort_by(|x, y| view.changes[*x].path.cmp(&view.changes[*y].path).then(x.cmp(y)));
+        for index in order {
+            let change = &view.changes[index];
+            match latest.last_mut() {
+                Some(last) if last.0 == change.path.as_slice() => last.1 = activity::after(change),
+                _ => latest.push((&change.path, activity::after(change))),
+            }
+        }
+        for (path, state) in latest {
+            if state == State::Absent || !within(path, filters) || held.binary_search_by(|file| file.path.as_slice().cmp(path)).is_ok() {
+                continue;
+            }
+            let (current, _) = view::current_state(root, path);
+            if current == State::Absent {
+                continue;
+            }
+            let mut planned = judge(root, path, State::Absent, None, current, &|| None, Confidence::Observed, false, false);
+            if matches!(planned.decision, Decision::Review) {
+                planned.note = "made since the checkpoint; restoring removes it".to_string();
+            }
+            files.push(planned);
+        }
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut facts = vec![format!("made {}", View::stamp(checkpoint.time_ns, 0) + " UTC")];
+    if !checkpoint.complete {
+        facts.push(format!("incomplete: it couldn't hold {} files", checkpoint.uncovered));
+    }
+    if checkpoint.scoped {
+        facts.push("it holds only the files that a restoration was about to change".to_string());
+    }
+    Ok(Plan {
+        kind: records::RESTORE_CHECKPOINT,
+        source: format!("c{}", id),
+        title: format!("Restore checkpoint c{}{}", id, checkpoint.name.as_ref().map(|name| format!(": {}", text::display(name))).unwrap_or_default()),
+        facts,
+        files,
+    })
+}
+
+/// The plan that brings one file back to what a revision left.
+fn plan_revision(view: &View, root: &[u8], id: u64) -> Result<Plan, String> {
+    let change = view.changes.iter().find(|it| it.id == id).ok_or(format!("no revision v{} in this workspace", id))?;
+    let wanted = activity::after(change);
+    let (current, _) = view::current_state(root, &change.path);
+    let mut files = Vec::new();
+    if current != wanted {
+        let mut planned = judge(root, &change.path, wanted, view.bytes(wanted), current, &|| None, Confidence::Observed, false, false);
+        if matches!(planned.decision, Decision::Review) {
+            planned.note = "replaces what it holds now".to_string();
+        }
+        files.push(planned);
+    }
+    Ok(Plan {
+        kind: records::RESTORE_FILE,
+        source: format!("v{}", id),
+        title: format!("Restore {} to revision v{}", text::display(&change.path), id),
+        facts: vec![format!("recorded {} UTC", View::stamp(change.time_ns, 0))],
+        files,
+    })
+}
+
+fn decision_number(decision: Decision) -> u8 {
+    match decision {
+        Decision::OtherWorkspace => 0,
+        Decision::MissingHistory => 1,
+        Decision::AlreadyRestored => 2,
+        Decision::Exact => 3,
+        Decision::Review => 4,
+        Decision::Merged => 5,
+        Decision::Conflict => 6,
+    }
+}
+
+/// A name for exactly what a plan's preview shows: every file, what it holds, what it would hold
+/// and what Amber offers. A file that changes after the preview changes the token.
+pub fn token(plan: &Plan) -> String {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(plan.source.as_bytes());
+    bytes.push(0);
+    bytes.push(plan.kind as u8);
+    for file in &plan.files {
+        bytes.extend_from_slice(&(file.path.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&file.path);
+        for state in [file.earlier, file.later, file.current] {
+            bytes.extend_from_slice(&protocol::state_word(state));
+            bytes.push(0);
+        }
+        bytes.push(decision_number(file.decision));
+        match &file.merged {
+            Some(merged) => bytes.extend_from_slice(&amber_blake3::hash(merged)),
+            None => bytes.push(0),
+        }
+    }
+    String::from_utf8_lossy(&text::hex(&amber_blake3::hash(&bytes))[..16]).to_string()
+}
+
+/// What a step would do to a file, in a word, and how many lines it adds and removes.
+fn row_of(file: &Planned, target: State, target_bytes: &Option<Vec<u8>>) -> FileRow {
+    let tag = match (file.current, target) {
+        (State::Absent, _) => "create",
+        (_, State::Absent) => "delete",
+        _ if file.merged.is_some() && matches!(file.decision, Decision::Merged) => "merge",
+        _ => "restore",
+    };
+    let (added, removed) = if is_plain_text(&file.current_bytes) && is_plain_text(target_bytes) {
+        let old = diff::lines(file.current_bytes.as_deref().unwrap_or(b""));
+        let new = diff::lines(target_bytes.as_deref().unwrap_or(b""));
+        let (added, removed) = diff::count(&diff::hunks(&old, &new));
+        (Some(added), Some(removed))
+    } else {
+        (None, None)
+    };
+    FileRow { path: file.path.clone(), tag: tag.to_string(), added, removed, note: file.note.clone() }
+}
+
+/// The preview of a plan: its files by what Amber offers for each, and how to apply it.
+pub fn preview(plan: &Plan, command: &str, style: &Style) -> String {
+    let mut out = String::new();
+    out.push_str(&plan.title);
+    out.push('\n');
+    for fact in &plan.facts {
+        out.push_str(fact);
+        out.push('\n');
+    }
+    let sections: [(&str, fn(&Decision) -> bool); 4] = [
+        ("Restored exactly, unless you keep them (--keep PATH):", |it| matches!(it, Decision::Exact)),
+        ("Need your choice (--select PATH, or --all):", |it| matches!(it, Decision::Review)),
+        ("Changed since. Selecting one merges it and keeps the later changes; --earlier PATH takes the earlier version instead:", |it| {
+            matches!(it, Decision::Merged)
+        }),
+        ("Changed since, and can't be merged. Only --earlier PATH replaces what they hold now:", |it| matches!(it, Decision::Conflict)),
+    ];
+    let mut offered = 0;
+    for (heading, belongs) in sections {
+        let rows: Vec<FileRow> = plan
+            .files
+            .iter()
+            .filter(|file| belongs(&file.decision))
+            .map(|file| match (&file.decision, &file.merged) {
+                (Decision::Merged, Some(merged)) => row_of(file, State::Present(amber_blake3::hash(merged)), &file.merged),
+                _ => row_of(file, file.earlier, &file.earlier_bytes),
+            })
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        offered += rows.len();
+        out.push('\n');
+        out.push_str(heading);
+        out.push('\n');
+        out.push_str(&render::files(&rows, style));
+    }
+    let already = plan.files.iter().filter(|file| matches!(file.decision, Decision::AlreadyRestored)).count();
+    if already > 0 {
+        out.push_str(&format!("\nAlready as they were: {} files.\n", already));
+    }
+    let missing: Vec<&Planned> = plan.files.iter().filter(|file| matches!(file.decision, Decision::MissingHistory | Decision::OtherWorkspace)).collect();
+    if !missing.is_empty() {
+        out.push_str("\nCan't be restored:\n");
+        for file in missing {
+            out.push_str(&format!("  {} ({})\n", text::display(&file.path), file.note));
+        }
+    }
+    if offered == 0 {
+        out.push_str("\nThere is nothing to change.\n");
+    } else {
+        out.push_str(&format!(
+            "\nNothing has changed. To apply what is listed, as chosen:\n  amber {} {} --apply {}\n",
+            command,
+            plan.source,
+            token(plan)
+        ));
+    }
+    out
 }
 
 /// What undoing or restoring `subject` in the workspace would change, as text: the same preview
 /// that `amber undo` and `amber restore` print. It changes nothing.
-pub fn preview_text(target: &crate::client::Target, subject: &crate::view::Subject) -> Result<String, String> {
-    let _ = (target, subject);
-    Err("previews aren't available yet".to_string())
+pub fn preview_text(target: &Target, subject: &Subject) -> Result<String, String> {
+    let live = client::live(target);
+    let view = View::load(target)?;
+    let root = root_of(target, live.as_ref(), &view)?;
+    let (plan, command) = plan_for(&view, &root, target, subject, &[])?;
+    Ok(preview(&plan, command, &Style { width: 100, color: false, unicode: false }))
+}
+
+fn plan_for(view: &View, root: &[u8], target: &Target, subject: &Subject, filters: &[Vec<u8>]) -> Result<(Plan, &'static str), String> {
+    Ok(match subject {
+        Subject::Session(_) | Subject::Group(_) => (plan_undo(view, root, subject, is_apart(target), client::now_ns())?, "undo"),
+        Subject::Restoration(id) => (plan_restoration(view, root, *id)?, "undo"),
+        Subject::Checkpoint(id) => (plan_checkpoint(view, root, *id, filters)?, "restore"),
+        Subject::Revision(id) => (plan_revision(view, root, *id)?, "restore"),
+    })
+}
+
+/// The file's path below `root`.
+fn full_path(root: &[u8], path: &[u8]) -> Vec<u8> {
+    let mut full = root.to_vec();
+    full.push(b'/');
+    full.extend_from_slice(path);
+    full
+}
+
+/// Makes the directories that `path` lies in, below `root`. Each is made through the mount.
+fn make_parents(root: &[u8], path: &[u8]) -> Result<(), i32> {
+    let mut at = root.to_vec();
+    let parts: Vec<&[u8]> = path.split(|byte| *byte == b'/').collect();
+    for part in &parts[..parts.len() - 1] {
+        at.push(b'/');
+        at.extend_from_slice(part);
+        match sys::mkdir_at(sys::AT_FDCWD, &at, 0o755) {
+            Ok(()) | Err(sys::EEXIST) => {}
+            Err(errno) => return Err(errno),
+        }
+    }
+    Ok(())
+}
+
+/// Writes `bytes` under the step's staging name and renames that onto the file. The daemon lets
+/// the rename through only if these are the plan's bytes and the file still holds what the plan
+/// saw. A file that exists keeps its mode.
+fn put(root: &[u8], path: &[u8], staged: &[u8], bytes: &[u8], creates: bool) -> Result<(), i32> {
+    let full = full_path(root, path);
+    let staged = full_path(root, staged);
+    if creates {
+        make_parents(root, path)?;
+    }
+    let mode = match sys::stat_at(sys::AT_FDCWD, &full) {
+        Ok(stat) => stat.mode & 0o7777,
+        Err(_) => 0o644,
+    };
+    let _ = sys::unlink_at(sys::AT_FDCWD, &staged, false);
+    let fd = sys::open_absolute(&staged, sys::O_WRONLY | sys::O_CREAT | sys::O_EXCL | sys::O_NOFOLLOW, 0o600)?;
+    let mut written = 0;
+    let mut result = Ok(());
+    while written < bytes.len() && result.is_ok() {
+        match sys::write(fd, &bytes[written..]) {
+            Ok(0) => result = Err(sys::EIO),
+            Ok(count) => written += count,
+            Err(sys::EINTR) => {}
+            Err(errno) => result = Err(errno),
+        }
+    }
+    let result = result.and_then(|()| sys::fchmod(fd, mode)).and_then(|()| sys::fsync(fd, false));
+    sys::close(fd);
+    let result = result.and_then(|()| sys::rename_at(sys::AT_FDCWD, &staged, sys::AT_FDCWD, &full, creates));
+    if result.is_err() {
+        let _ = sys::unlink_at(sys::AT_FDCWD, &staged, false);
+    }
+    result
+}
+
+/// One step that the user's choices call for.
+struct Step<'a> {
+    file: &'a Planned,
+    selected: bool,
+    choice: Choice,
+    target: State,
+    bytes: Option<&'a [u8]>,
+}
+
+/// Applies a plan with the user's choices. `given` is the token that the user passed.
+fn apply(target: &Target, live: Option<&Live>, plan: &Plan, args: &Args, given: &[u8], command: &str) -> Result<u8, Problem> {
+    let shown = given == token(plan).as_bytes();
+    if !shown {
+        println!("{}", preview(plan, command, &args.style()));
+        eprintln!("amber: that token is for another preview: the files or their history changed since. Nothing was changed; this is how it stands now.");
+        return Ok(ops::STALE);
+    }
+    let live = match live {
+        Some(live) => live,
+        None => {
+            eprintln!("amber: the workspace isn't mounted. Amber changes files only through its mount, where each change is checked and recorded; `amber workspace open NAME` mounts it.");
+            return Ok(ops::UNMOUNTED);
+        }
+    };
+    let named = |flag: &[u8]| -> Result<Vec<Vec<u8>>, Problem> {
+        let mut paths = Vec::new();
+        for value in args.values(flag) {
+            if !plan.files.iter().any(|file| file.path == value) {
+                return Err(Problem::Failed(format!("{} isn't a file of this plan", text::display(value))));
+            }
+            paths.push(value.to_vec());
+        }
+        Ok(paths)
+    };
+    let (selects, earlier, keeps) = (named(b"--select")?, named(b"--earlier")?, named(b"--keep")?);
+    let all = args.has(b"--all");
+    // The user confirms here, at Amber's own interface, a preview that was shown.
+    let approval = planner::approval(Party::User, Party::User, true, shown);
+    let mut steps: Vec<Step> = Vec::new();
+    for file in &plan.files {
+        let takes_earlier = earlier.contains(&file.path);
+        let selected = all || takes_earlier || selects.contains(&file.path);
+        let choice = if keeps.contains(&file.path) {
+            Choice::KeepCurrent
+        } else if takes_earlier {
+            Choice::TakeEarlier
+        } else {
+            match file.decision {
+                Decision::Exact | Decision::Review => Choice::TakeEarlier,
+                Decision::Merged => Choice::TakeMerged,
+                _ => Choice::Undecided,
+            }
+        };
+        // Whether the step runs is decided again once its checkpoint is durable.
+        if !planner::may_apply(file.decision, selected, choice, approval, true) {
+            continue;
+        }
+        let (target, bytes) = match (choice, &file.merged) {
+            (Choice::TakeMerged, Some(merged)) => (State::Present(amber_blake3::hash(merged)), Some(merged.as_slice())),
+            (Choice::TakeMerged, None) => continue,
+            _ => (file.earlier, file.earlier_bytes.as_deref()),
+        };
+        if target == file.current || (target != State::Absent && bytes.is_none()) {
+            continue;
+        }
+        steps.push(Step { file, selected, choice, target, bytes });
+    }
+    if steps.is_empty() {
+        println!("Nothing was selected, so nothing was changed.");
+        return Ok(0);
+    }
+    let kind: &[u8] = match plan.kind {
+        records::RESTORE_UNDO => b"undo",
+        records::RESTORE_CHECKPOINT => b"checkpoint",
+        records::RESTORE_FILE => b"file",
+        _ => b"import",
+    };
+    let mut begin = Command::new(b"restore-begin", &[kind, plan.source.as_bytes()]);
+    for step in &steps {
+        begin.lines.push(vec![step.file.path.clone(), protocol::state_word(step.file.current), protocol::state_word(step.target)]);
+    }
+    let (lines, code) = client::send(target, &begin)?;
+    if code != 0 {
+        client::print_reply(&lines);
+        return Ok(code);
+    }
+    let id = protocol::value_of(&lines, b"restore").and_then(text::number);
+    let checkpoint = protocol::value_of(&lines, b"checkpoint").and_then(text::number);
+    let id = match id {
+        Some(id) => id,
+        None => return Err(Problem::Failed("the daemon didn't name the restoration".to_string())),
+    };
+    for (index, step) in steps.iter().enumerate() {
+        // The daemon recorded what these files held before it armed anything.
+        if !planner::may_apply(step.file.decision, step.selected, step.choice, approval, checkpoint.is_some()) {
+            continue;
+        }
+        let path = &step.file.path;
+        let result = match (step.target, step.bytes) {
+            (State::Absent, _) => sys::unlink_at(sys::AT_FDCWD, &full_path(&live.mountpoint, path), false),
+            (_, Some(bytes)) => put(&live.mountpoint, path, &ops::staged_name(id, index, path), bytes, step.file.current == State::Absent),
+            _ => Err(sys::EINVAL),
+        };
+        if let Err(errno) = result {
+            eprintln!("amber: left {} alone: {}", text::display(path), if errno == sys::EBUSY { "it changed since the preview" } else { crate::describe(errno) });
+        }
+    }
+    let (lines, code) = client::send(target, &Command::new(b"restore-end", &[id.to_string().as_bytes()]))?;
+    let mut applied = 0;
+    for line in &lines {
+        let words: Vec<&[u8]> = line.split(|byte| *byte == b' ').collect();
+        if let [b"step:", _, outcome, path] = words.as_slice() {
+            let path = text::unescape(path).unwrap_or_default();
+            if *outcome == b"applied" {
+                applied += 1;
+                println!("restored  {}", text::display(&path));
+            } else {
+                println!("left      {}  (changed since the preview, or couldn't be written)", text::display(&path));
+            }
+        }
+    }
+    println!("{} of {} files changed. Restoration r{}.", applied, steps.len(), id);
+    if let Some(checkpoint) = checkpoint {
+        println!("What they held before is in checkpoint c{}: `amber undo r{}` previews taking this back.", checkpoint, id);
+    }
+    Ok(code)
+}
+
+fn subject_of(args: &Args) -> Result<Subject, Problem> {
+    match args.positional.first() {
+        Some(word) => match view::parse_subject(word) {
+            Some(subject) => Ok(subject),
+            None => usage("name a session sN, a group gN, a checkpoint cN, a restoration rN or a revision vN"),
+        },
+        None => usage("name what to act on, such as s4; `amber status` shows the names"),
+    }
+}
+
+/// `amber undo REF` and `amber restore REF [PATH]...`: the preview, or with `--apply TOKEN` the
+/// change.
+fn change(args: &[Vec<u8>], undo: bool) -> Result<u8, Problem> {
+    let args = Args::parse(args, &[b"--apply", b"--select", b"--earlier", b"--keep"], &[b"--all"])?;
+    let subject = subject_of(&args)?;
+    match (undo, &subject) {
+        (true, Subject::Checkpoint(_)) | (true, Subject::Revision(_)) => return usage("a checkpoint or a revision is restored: `amber restore REF`"),
+        (false, Subject::Session(_)) | (false, Subject::Group(_)) | (false, Subject::Restoration(_)) => {
+            return usage("a session, a group or a restoration is undone: `amber undo REF`")
+        }
+        _ => {}
+    }
+    let filters: Vec<Vec<u8>> = args.positional[1..].to_vec();
+    if !filters.is_empty() && !matches!(subject, Subject::Checkpoint(_)) {
+        return usage("only a checkpoint's restore takes paths; use --select PATH to choose files");
+    }
+    let target = client::resolve(&args, None)?;
+    let live = client::live(&target);
+    let view = View::load(&target)?;
+    let root = root_of(&target, live.as_ref(), &view)?;
+    let (plan, command) = plan_for(&view, &root, &target, &subject, &filters)?;
+    match args.value(b"--apply") {
+        Some(given) => {
+            // The index is read-only here, but only one connection to it is open at a time.
+            let given = given.to_vec();
+            drop(view);
+            apply(&target, live.as_ref(), &plan, &args, &given, command)
+        }
+        None => {
+            print!("{}", preview(&plan, command, &args.style()));
+            if live.is_none() {
+                println!("The workspace isn't mounted: this is a preview only, and applying needs the mount.");
+            }
+            Ok(0)
+        }
+    }
+}
+
+/// What two versions of a file are, for a diff's header.
+fn label(state: State) -> String {
+    match state {
+        State::Absent => "absent".to_string(),
+        State::Unknown => "unknown".to_string(),
+        State::Present(digest) => String::from_utf8_lossy(&text::hex(&digest)[..12]).to_string(),
+    }
+}
+
+/// Prints one file's difference between two states.
+fn print_diff(path: &[u8], old: State, old_bytes: Option<Vec<u8>>, new: State, new_bytes: Option<Vec<u8>>, stat: bool) {
+    let shown = text::display(path);
+    if old == State::Unknown || new == State::Unknown || old_bytes.is_none() || new_bytes.is_none() {
+        println!("{}: one side isn't in history ({} -> {})", shown, label(old), label(new));
+        return;
+    }
+    if !is_plain_text(&old_bytes) || !is_plain_text(&new_bytes) {
+        println!("{}: binary or too large to show ({} -> {})", shown, label(old), label(new));
+        return;
+    }
+    let old_bytes = old_bytes.unwrap_or_default();
+    let new_bytes = new_bytes.unwrap_or_default();
+    let a = diff::lines(&old_bytes);
+    let b = diff::lines(&new_bytes);
+    let hunks = diff::hunks(&a, &b);
+    let (added, removed) = diff::count(&hunks);
+    if stat {
+        println!("{}  +{} -{}", shown, added, removed);
+        return;
+    }
+    println!("--- {} ({})", shown, label(old));
+    println!("+++ {} ({})", shown, label(new));
+    print!("{}", String::from_utf8_lossy(&diff::unified(&a, &b, &hunks, 3, true)));
+}
+
+/// `amber diff REF [PATH] [--stat]`: what a session, a group or a revision changed, what a
+/// restoration put in place, or what changed since a checkpoint.
+fn difference(args: &[Vec<u8>]) -> Result<u8, Problem> {
+    let args = Args::parse(args, &[], &[b"--stat"])?;
+    let subject = subject_of(&args)?;
+    let filters: Vec<Vec<u8>> = args.positional[1..].to_vec();
+    let stat = args.has(b"--stat");
+    let target = client::resolve(&args, None)?;
+    let live = client::live(&target);
+    let view = View::load(&target)?;
+    let mut count = 0;
+    match subject {
+        Subject::Session(_) | Subject::Group(_) => {
+            let selection = view.select(&subject, is_apart(&target), client::now_ns())?;
+            for file in activity::files(&view.changes, &selection.members) {
+                if file.is_unchanged() || !within(&file.path, &filters) {
+                    continue;
+                }
+                count += 1;
+                print_diff(&file.path, file.before, view.bytes(file.before), file.after, view.bytes(file.after), stat);
+            }
+        }
+        Subject::Revision(id) => {
+            let change = view.changes.iter().find(|it| it.id == id).ok_or(format!("no revision v{} in this workspace", id))?;
+            let (before, after) = (activity::before(change), activity::after(change));
+            count += 1;
+            print_diff(&change.path, before, view.bytes(before), after, view.bytes(after), stat);
+        }
+        Subject::Restoration(id) => {
+            if !view.restores.iter().any(|it| it.id == id) {
+                return Err(Problem::Failed(format!("no restoration r{} in this workspace", id)));
+            }
+            let steps = view.store.restore_steps(id).map_err(|errno| format!("can't read the restoration's steps: {}", crate::describe(errno)))?;
+            for step in steps.iter().filter(|step| step.outcome == records::STEP_APPLIED && within(&step.path, &filters)) {
+                count += 1;
+                print_diff(&step.path, step.expected, view.bytes(step.expected), step.target, view.bytes(step.target), stat);
+            }
+        }
+        Subject::Checkpoint(id) => {
+            let root = root_of(&target, live.as_ref(), &view)?;
+            let plan = plan_checkpoint(&view, &root, id, &filters)?;
+            for file in &plan.files {
+                if file.earlier == State::Unknown {
+                    println!("{}: {}", text::display(&file.path), file.note);
+                    continue;
+                }
+                count += 1;
+                print_diff(&file.path, file.earlier, file.earlier_bytes.clone(), file.current, file.current_bytes.clone(), stat);
+            }
+        }
+    }
+    if count == 0 {
+        println!("No differences.");
+    }
+    Ok(0)
+}
+
+/// `amber review REF`: what a session or a group is, what Amber may claim about it, and its files.
+fn review(args: &[Vec<u8>]) -> Result<u8, Problem> {
+    let args = Args::parse(args, &[], &[])?;
+    let subject = subject_of(&args)?;
+    if !matches!(subject, Subject::Session(_) | Subject::Group(_)) {
+        return usage("review takes a session sN or a group gN; `amber diff REF` shows the others");
+    }
+    let target = client::resolve(&args, None)?;
+    let view = View::load(&target)?;
+    let offset = args.offset()?;
+    let selection = view.select(&subject, is_apart(&target), client::now_ns())?;
+    let who = if selection.who.is_empty() { String::new() } else { format!(" · {}", text::display(&selection.who)) };
+    println!("{}{}: {}", view::subject_name(&subject), who, text::display(&selection.title));
+    println!(
+        "{} to {} ({})",
+        View::stamp(selection.from_ns, offset),
+        View::stamp(selection.to_ns, offset),
+        amber_review::when::zone(offset)
+    );
+    println!("{}", view.summary(&selection.members));
+    println!("attribution: {}", view::confidence_words(selection.confidence));
+    println!("coverage: {}", view::coverage_words(selection.coverage));
+    for note in &selection.notes {
+        println!("  {}", note);
+    }
+    let mut rows = Vec::new();
+    for file in activity::files(&view.changes, &selection.members) {
+        let tag = match (file.before, file.after) {
+            _ if file.is_unchanged() => "unchanged",
+            (State::Unknown, _) | (_, State::Unknown) => "changed",
+            (State::Absent, _) => "created",
+            (_, State::Absent) => "deleted",
+            _ => "modified",
+        };
+        let (old, new) = (view.bytes(file.before), view.bytes(file.after));
+        let (added, removed) = if file.before != State::Unknown && is_plain_text(&old) && is_plain_text(&new) {
+            let (a, b) = (old.unwrap_or_default(), new.unwrap_or_default());
+            let (added, removed) = diff::count(&diff::hunks(&diff::lines(&a), &diff::lines(&b)));
+            (Some(added), Some(removed))
+        } else {
+            (None, None)
+        };
+        let mut notes = vec![format!("{} {}", file.revisions, if file.revisions == 1 { "revision" } else { "revisions" })];
+        if file.before == State::Unknown {
+            notes.push("what it held before isn't known".to_string());
+        }
+        if file.interleaved {
+            notes.push("someone else changed it in between".to_string());
+        }
+        if file.later > 0 {
+            notes.push(format!("{} later {}", file.later, if file.later == 1 { "change" } else { "changes" }));
+        }
+        if let Some(from) = &file.moved_from {
+            notes.push(format!("moved from {}", text::display(from)));
+        }
+        rows.push(FileRow { path: file.path.clone(), tag: tag.to_string(), added, removed, note: notes.join(", ") });
+    }
+    if !rows.is_empty() {
+        println!();
+        print!("{}", render::files(&rows, &args.style()));
+    }
+    println!("\nCompare: amber diff {}   Undo: amber undo {}", view::subject_name(&subject), view::subject_name(&subject));
+    Ok(0)
+}
+
+/// `amber restores`: what was applied, and where what it replaced is held.
+fn restores(args: &[Vec<u8>]) -> Result<u8, Problem> {
+    let args = Args::parse(args, &[], &[])?;
+    let target = client::resolve(&args, None)?;
+    let view = View::load(&target)?;
+    let offset = args.offset()?;
+    let mut rows = Vec::new();
+    for restore in view.restores.iter().rev() {
+        let state = match restore.state {
+            records::RESTORE_FINISHED => "finished",
+            records::RESTORE_INTERRUPTED => "interrupted",
+            _ => "in progress",
+        };
+        rows.push(vec![
+            format!("r{}", restore.id),
+            View::stamp(restore.time_ns, offset),
+            match restore.kind {
+                records::RESTORE_UNDO => "undo",
+                records::RESTORE_CHECKPOINT => "checkpoint",
+                records::RESTORE_FILE => "file",
+                _ => "import",
+            }
+            .to_string(),
+            text::display(&restore.source),
+            format!("{} of {}", restore.applied, restore.steps),
+            state.to_string(),
+            restore.checkpoint.map(|id| format!("c{}", id)).unwrap_or_default(),
+        ]);
+    }
+    if rows.is_empty() {
+        println!("Nothing has been restored in this workspace.");
+    } else {
+        print!("{}", render::table(&["", &format!("when ({})", amber_review::when::zone(offset)), "kind", "of", "changed", "state", "before"], &rows, &args.style()));
+    }
+    Ok(0)
 }
