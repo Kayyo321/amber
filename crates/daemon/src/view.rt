@@ -343,17 +343,37 @@ impl View {
         }
     }
 
+    /// How many files changed outside the mount since it was mounted, as far as the daemon has found.
+    pub fn outside_since_mount(&self) -> u64 {
+        let since = match self.mounted_since() {
+            Some(since) => since,
+            None => return 0,
+        };
+        let mut paths: Vec<&[u8]> = self.changes.iter().filter(|it| it.external && it.time_ns >= since).map(|it| it.path.as_slice()).collect();
+        paths.sort();
+        paths.dedup();
+        paths.len() as u64
+    }
+
     /// The status to show for the workspace, and why it isn't protected, one line each. `live` is
     /// what its daemon said, if one answers.
     pub fn protection(&self, target: &Target, live: Option<&Live>) -> (Protection, Vec<String>) {
         let mounted_at = crate::client::mountpoint_of(&target.state);
         let mut notes = Vec::new();
         // A workspace that isn't registered is protected where it is mounted, and nowhere else.
-        let at_its_place = match (&target.mountpoint, &mounted_at) {
+        let mut at_its_place = match (&target.mountpoint, &mounted_at) {
             (Some(registered), Some(found)) => registered == found,
             (None, Some(_)) => true,
             _ => false,
         };
+        // A state directory could have been given to a mount of some other directory while it was
+        // new. The index says which tree its history is of.
+        if let (true, Some(backing)) = (at_its_place, &target.backing) {
+            if !crate::workspace::is_tree(self.store.backing().ok().flatten(), backing) {
+                at_its_place = false;
+                notes.push("the mount records history for another backing directory".to_string());
+            }
+        }
         match (&mounted_at, &target.mountpoint) {
             (None, _) => notes.push("not mounted: changes are not being recorded".to_string()),
             (Some(found), Some(registered)) if found != registered => notes.push(format!(
@@ -375,10 +395,7 @@ impl View {
         if pending > 0 {
             notes.push(format!("{} interrupted changes await recovery at the next mount", pending));
         }
-        let outside = match self.mounted_since() {
-            Some(since) if live.is_some() => self.changes.iter().filter(|it| it.external && it.time_ns >= since).count() as u64,
-            _ => 0,
-        };
+        let outside = if live.is_some() { self.outside_since_mount() } else { 0 };
         if outside > 0 {
             notes.push(format!("{} files changed outside the mount since it was mounted; edit through the mountpoint", outside));
         }

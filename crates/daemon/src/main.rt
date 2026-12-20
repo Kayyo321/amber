@@ -27,6 +27,7 @@ mod sqlite;
 mod store;
 mod sys;
 mod view;
+mod workspace;
 mod zstd;
 
 use amber_blake3 as blake3;
@@ -40,7 +41,15 @@ const USAGE: &str = "usage:
   amber mount   --backing DIR --mountpoint DIR [--state DIR] [--foreground]
   amber unmount --mountpoint DIR [--state DIR]
   amber status  --state DIR
-  amber gc      --state DIR [--max-bytes N] [--grace SECS]";
+  amber gc      --state DIR [--max-bytes N] [--grace SECS]
+  amber workspace add DIR [--name NAME] [--mountpoint DIR] [--state DIR] [--automount] [--hide-history] [--application LABEL] [--git-exclude]
+  amber workspace list
+  amber workspace status [NAME]
+  amber workspace open NAME
+  amber workspace close NAME
+  amber workspace remove NAME
+  amber service install [NAME...]
+  amber service remove [NAME...]";
 
 pub struct Options {
     pub backing: Option<Vec<u8>>,
@@ -111,6 +120,12 @@ fn main() -> u8 {
         return 2;
     }
     let command = args[1].clone();
+    // These two take words, not `--flag value` pairs.
+    match command.as_slice() {
+        b"workspace" => return workspace::workspace(&args[2..]),
+        b"service" => return workspace::service(&args[2..]),
+        _ => {}
+    }
     // The interface's commands take their own arguments. What they leave is the daemon's.
     let families: [fn(&[u8], &[Vec<u8>]) -> Option<u8>; 3] = [cli_status::run, cli_restore::run, mcp::run];
     for family in families {

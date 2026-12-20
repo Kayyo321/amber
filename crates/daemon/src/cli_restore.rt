@@ -330,7 +330,7 @@ fn plan_checkpoint(view: &View, root: &[u8], id: u64, filters: &[Vec<u8>]) -> Re
             if current == State::Absent {
                 continue;
             }
-            let mut planned = judge(root, path, State::Absent, None, current, &|| None, Confidence::Observed, false, false);
+            let mut planned = judge(root, path, State::Absent, Some(Vec::new()), current, &|| None, Confidence::Observed, false, false);
             if matches!(planned.decision, Decision::Review) {
                 planned.note = "made since the checkpoint; restoring removes it".to_string();
             }

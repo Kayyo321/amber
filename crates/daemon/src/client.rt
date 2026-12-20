@@ -148,17 +148,7 @@ pub fn read_file(path: &[u8], limit: u64) -> Result<Option<Vec<u8>>, i32> {
 
 /// The registered workspaces. None are registered if the registry doesn't exist yet.
 pub fn workspaces() -> Result<Vec<Workspace>, String> {
-    let mut path = state_home().ok_or("set HOME or XDG_STATE_HOME to find the workspace registry")?;
-    path.extend_from_slice(b"/workspaces");
-    match read_file(&path, 4 << 20) {
-        Ok(Some(bytes)) => registry::parse(&bytes).map_err(|error| match error {
-            registry::ParseError::Format => format!("{} isn't a workspace registry", text::display(&path)),
-            registry::ParseError::Line(line) => format!("{} line {} isn't a workspace", text::display(&path), line),
-            registry::ParseError::Duplicate(line) => format!("{} line {} repeats a name", text::display(&path), line),
-        }),
-        Ok(None) => Ok(Vec::new()),
-        Err(errno) => Err(format!("can't read {}: {}", text::display(&path), crate::describe(errno))),
-    }
+    crate::workspace::read_registry()
 }
 
 fn target_of(workspace: &Workspace) -> Target {
