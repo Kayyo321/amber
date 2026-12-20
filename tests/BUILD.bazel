@@ -14,3 +14,18 @@ sh_test(
         "no-sandbox",
     ],
 )
+
+# The release gates of docs/amber.md section 9 that mount_test doesn't cover, including a killed
+# daemon. Manual for the same reasons.
+sh_test(
+    name = "release_gates",
+    srcs = ["release_gates.sh"],
+    args = ["$(rootpath //crates/daemon:amber)"],
+    data = ["//crates/daemon:amber"],
+    tags = [
+        "exclusive",
+        "external",
+        "manual",
+        "no-sandbox",
+    ],
+)

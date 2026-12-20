@@ -1,0 +1,64 @@
+# Amber's checks. Rattle has no prebuilt compiler, and building one takes hours, so the full build runs
+# only when started by hand, on a runner you choose. The shim check runs on every push and pull request.
+name: ci
+
+on:
+  push:
+    branches: [origin]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "Runner label for the full build. It needs about 32 GB of memory, and root with /dev/fuse for the mount tests."
+        default: self-hosted
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  shims:
+    name: C shims compile cleanly
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the libraries the shims link
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev libzstd-dev
+      - name: Compile the mount and SQLite shims with every warning as an error
+        run: |
+          gcc -std=c11 -Wall -Wextra -Werror -c crates/mountshim/mount.c -o /tmp/mount.o
+          gcc -std=c11 -Wall -Wextra -Werror -c crates/native/sqlite_shim.c -o /tmp/sqlite_shim.o
+      - name: Check the test scripts' syntax
+        run: bash -n tests/mount_test.sh && bash -n tests/release_gates.sh
+
+  build:
+    name: Build, prove and test
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 720
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read the pinned Rattle commit
+        id: pin
+        run: echo "commit=$(cat RATTLE_COMMIT)" >> "$GITHUB_OUTPUT"
+      - name: Restore a Rattle built at that commit
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ~/rattle
+          key: rattle-${{ steps.pin.outputs.commit }}-${{ runner.os }}-${{ runner.arch }}
+      - name: Build Rattle
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          git clone https://github.com/anthropics/rattle ~/rattle
+          git -C ~/rattle checkout "${{ steps.pin.outputs.commit }}"
+          cd ~/rattle/rattle && ./bootstrap.sh
+      - name: Point Bazel at it
+        run: echo "common --override_module=rattle=$HOME/rattle/rattle" > user.bazelrc
+      - name: Build Amber with its proofs
+        run: bazel build //:amber
+      - name: Run the unit tests
+        run: bazel test //crates/...
+      - name: Run the mount test and the release gates
+        run: bazel test //tests:mount_test //tests:release_gates --run_under=sudo

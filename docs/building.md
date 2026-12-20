@@ -24,6 +24,7 @@ Then:
 bazel build //:amber                  # the command, with every crate's proofs
 bazel test //crates/...               # each crate's #[test] functions
 bazel test //tests:mount_test         # a real kernel mount (Linux, root, /dev/fuse)
+bazel test //tests:release_gates      # the release gates it doesn't cover, including a killed daemon
 ```
 
 ## Proofs
@@ -39,6 +40,13 @@ contract so far:
 - `amber_wire`: bounded reads, header and name parsing, version negotiation, batch forgets, writes, and the
   sizes of every reply it encodes.
 - `amber_blake3`: the hex encoding. The hash is checked against the published test vectors, not proved.
+
+## CI
+
+`.github/workflows/ci.yml` compiles the C shims with every warning as an error on each push and pull request.
+The full build, proofs and tests need a compiler that takes hours to bootstrap, so that job runs only when you
+start it by hand (Actions, ci, Run workflow) on a runner you name. It caches the built Rattle by its commit, so
+later runs skip the bootstrap.
 
 ## Running
 

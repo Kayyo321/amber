@@ -79,14 +79,18 @@ impl Capture {
     }
 
     /// Publishes `bytes` and records them at `path` as `kind`, unless they are what the path's latest
-    /// revision already holds. Returns what it committed.
-    pub fn record_content(&mut self, path: &[u8], bytes: &[u8], kind: Kind, who: &Attribution) -> Result<Vec<Revision>, i32> {
+    /// revision already holds. Settles `operation`, the batch's intent, either way. Returns what it
+    /// committed.
+    pub fn record_content(&mut self, operation: Option<i64>, path: &[u8], bytes: &[u8], kind: Kind, who: &Attribution) -> Result<Vec<Revision>, i32> {
         let published = self.store.publish(bytes)?;
         if self.store.latest(path) == Some(published.digest) {
+            if operation.is_some() {
+                self.store.finish(operation, OperationKind::Write, &[], &[])?;
+            }
             return Ok(Vec::new());
         }
         self.store.finish(
-            None,
+            operation,
             OperationKind::Write,
             &[published],
             &[NewRevision {
@@ -124,10 +128,20 @@ impl Capture {
         eprintln!("amber: {}; tracked changes are suspended until the next mount", reason);
     }
 
-    /// Records a gap that leaves the backing tree as history says.
-    pub fn gap(&mut self, paths: &[&[u8]], reason: &str) {
-        if self.store.record_gap(None, OperationKind::Write, paths, reason).is_err() {
+    /// Records a gap that leaves the backing tree as history says. `operation` is the intent that the
+    /// gap settles, if there is one.
+    pub fn gap(&mut self, operation: Option<i64>, paths: &[&[u8]], reason: &str) {
+        if self.store.record_gap(operation, OperationKind::Write, paths, reason).is_err() {
             self.suspended = true;
+        }
+    }
+
+    /// Settles an intent whose batch changed nothing that history needs.
+    pub fn settle(&mut self, operation: Option<i64>) {
+        if let Some(id) = operation {
+            if self.store.finish(Some(id), OperationKind::Write, &[], &[]).is_err() {
+                self.suspended = true;
+            }
         }
     }
 

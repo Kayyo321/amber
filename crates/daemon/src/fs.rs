@@ -75,6 +75,9 @@ struct Batch {
     /// right after a shell's open, isn't an eligible capture point.
     wrote: bool,
     who: Attribution,
+    /// The batch's intent, open from its first change until its bytes are captured. If Amber stops in
+    /// between, the next mount turns it into a gap, so history never claims more than it holds.
+    operation: Option<i64>,
 }
 
 enum Handle {
@@ -200,7 +203,7 @@ impl<B: Backing> Fs<B> {
             .handles
             .iter()
             .filter_map(|(fh, handle)| match handle {
-                Handle::File { batch: Some(batch), .. } if batch.tracked && batch.dirty => Some(*fh),
+                Handle::File { batch: Some(batch), .. } if batch.tracked && (batch.dirty || batch.operation.is_some()) => Some(*fh),
                 _ => None,
             })
             .collect();
@@ -208,11 +211,9 @@ impl<B: Backing> Fs<B> {
         let mut failed = Vec::new();
         for fh in fhs {
             if self.capture_batch(fh).is_err() {
-                let path = match self.handles.get(&fh) {
-                    Some(Handle::File { batch: Some(batch), .. }) => batch.path.clone(),
-                    _ => Vec::new(),
-                };
-                self.capture.gap(&[&path], reason);
+                let (path, operation) = self.batch_intent(fh);
+                self.capture.gap(operation, &[&path], reason);
+                self.clear_intent(fh);
                 failed.push(path);
             }
         }
@@ -661,33 +662,55 @@ impl<B: Backing> Fs<B> {
         Ok(())
     }
 
-    /// Before a batch's first change: checks that tracked mutations aren't suspended, and records the
-    /// file's preimage from the handle.
+    /// Before each change through a tracked batch: checks that tracked mutations aren't suspended,
+    /// records the file's preimage the first time, and opens the batch's intent if none is open.
     fn before_change(&mut self, fh: u64) -> Result<(), i32> {
-        let (fd, path, who) = match self.handles.get(&fh) {
-            Some(Handle::File { fd, batch: Some(batch), .. }) if batch.tracked && !batch.preimage_done => {
-                (*fd, batch.path.clone(), batch.who.clone())
+        let (fd, path, who, preimage_done, open) = match self.handles.get(&fh) {
+            Some(Handle::File { fd, batch: Some(batch), .. }) if batch.tracked => {
+                (*fd, batch.path.clone(), batch.who.clone(), batch.preimage_done, batch.operation.is_some())
             }
             _ => return Ok(()),
         };
         self.capture.check_open()?;
-        let bytes = match Capture::snapshot::<B>(fd) {
-            Ok(bytes) => bytes,
-            Err(crate::store::EFBIG) => {
-                // Too large to record: the change goes through, and history says why it lacks it.
-                self.capture.gap(&[&path], "a file was larger than the capture limit");
-                self.untrack(fh);
-                return Ok(());
+        if !preimage_done {
+            let bytes = match Capture::snapshot::<B>(fd) {
+                Ok(bytes) => bytes,
+                Err(crate::store::EFBIG) => {
+                    // Too large to record: the change goes through, and history says why it lacks it.
+                    self.capture.gap(None, &[&path], "a file was larger than the capture limit");
+                    self.untrack(fh);
+                    return Ok(());
+                }
+                Err(errno) => return Err(errno),
+            };
+            let committed = self.capture.record_content(None, &path, &bytes, Kind::Preimage, &who).map_err(|_| sys::EIO)?;
+            let store = &self.capture.store;
+            self.history.add(&committed, |digest| store.logical_size(digest));
+            if let Some(Handle::File { batch: Some(batch), .. }) = self.handles.get_mut(&fh) {
+                batch.preimage_done = true;
             }
-            Err(errno) => return Err(errno),
-        };
-        let committed = self.capture.record_content(&path, &bytes, Kind::Preimage, &who).map_err(|_| sys::EIO)?;
-        let store = &self.capture.store;
-        self.history.add(&committed, |digest| store.logical_size(digest));
-        if let Some(Handle::File { batch: Some(batch), .. }) = self.handles.get_mut(&fh) {
-            batch.preimage_done = true;
+        }
+        if !open {
+            let id = self.capture.store.begin_operation(OperationKind::Write, &[&path], &[]).map_err(|_| sys::EIO)?;
+            if let Some(Handle::File { batch: Some(batch), .. }) = self.handles.get_mut(&fh) {
+                batch.operation = Some(id);
+            }
         }
         Ok(())
+    }
+
+    /// A batch's path and open intent.
+    fn batch_intent(&self, fh: u64) -> (Vec<u8>, Option<i64>) {
+        match self.handles.get(&fh) {
+            Some(Handle::File { batch: Some(batch), .. }) => (batch.path.clone(), batch.operation),
+            _ => (Vec::new(), None),
+        }
+    }
+
+    fn clear_intent(&mut self, fh: u64) {
+        if let Some(Handle::File { batch: Some(batch), .. }) = self.handles.get_mut(&fh) {
+            batch.operation = None;
+        }
     }
 
     fn untrack(&mut self, fh: u64) {
@@ -707,26 +730,38 @@ impl<B: Backing> Fs<B> {
         }
     }
 
-    /// Records a dirty batch's bytes. Returns an error if they couldn't be recorded.
+    /// Records a dirty batch's bytes and settles its intent. A clean batch's open intent, left by a
+    /// change that failed, is settled with nothing to record. Returns an error if the bytes couldn't
+    /// be recorded; the intent then stays open for the caller to turn into a gap.
     fn capture_batch(&mut self, fh: u64) -> Result<(), i32> {
-        let (fd, path, who) = match self.handles.get(&fh) {
-            Some(Handle::File { fd, batch: Some(batch), .. }) if batch.tracked && batch.dirty => (*fd, batch.path.clone(), batch.who.clone()),
+        let (fd, path, who, operation) = match self.handles.get(&fh) {
+            Some(Handle::File { fd, batch: Some(batch), .. }) if batch.tracked && batch.dirty => {
+                (*fd, batch.path.clone(), batch.who.clone(), batch.operation)
+            }
+            Some(Handle::File { batch: Some(batch), .. }) if batch.operation.is_some() => {
+                let operation = batch.operation;
+                self.capture.settle(operation);
+                self.clear_intent(fh);
+                return Ok(());
+            }
             _ => return Ok(()),
         };
         let bytes = match Capture::snapshot::<B>(fd) {
             Ok(bytes) => bytes,
             Err(crate::store::EFBIG) => {
-                self.capture.gap(&[&path], "a file was larger than the capture limit");
+                self.capture.gap(operation, &[&path], "a file was larger than the capture limit");
+                self.clear_intent(fh);
                 self.untrack(fh);
                 return Ok(());
             }
             Err(errno) => return Err(errno),
         };
-        let committed = self.capture.record_content(&path, &bytes, Kind::Capture, &who)?;
+        let committed = self.capture.record_content(operation, &path, &bytes, Kind::Capture, &who)?;
         let store = &self.capture.store;
         self.history.add(&committed, |digest| store.logical_size(digest));
         if let Some(Handle::File { batch: Some(batch), .. }) = self.handles.get_mut(&fh) {
             batch.dirty = false;
+            batch.operation = None;
         }
         Ok(())
     }
@@ -778,31 +813,45 @@ impl<B: Backing> Fs<B> {
             // The existing bytes are the preimage of this truncate.
             let (preimage, bytes) = self.capture.publish_path::<B>(self.root_fd, &path)?;
             let _ = preimage;
-            let committed = self.capture.record_content(&path, &bytes, Kind::Preimage, &who).map_err(|_| sys::EIO)?;
+            let committed = self.capture.record_content(None, &path, &bytes, Kind::Preimage, &who).map_err(|_| sys::EIO)?;
             let store = &self.capture.store;
             self.history.add(&committed, |digest| store.logical_size(digest));
         }
+        // Creating or truncating changes the file, so the batch's intent opens before the backing
+        // tree changes.
+        let operation = if tracked && writable && (!existed || truncating) {
+            Some(self.capture.store.begin_operation(OperationKind::Write, &[&path], &[]).map_err(|_| sys::EIO)?)
+        } else {
+            None
+        };
         // A tracked writer reads its own bytes for capture.
         let mut access = create.flags & sys::O_ACCMODE;
         if tracked && access == sys::O_WRONLY {
             access = sys::O_RDWR;
         }
         let flags = sys::O_CREAT | access | (create.flags & (sys::O_EXCL | sys::O_TRUNC | sys::O_APPEND | sys::O_DSYNC | sys::O_SYNC | sys::O_NOATIME));
-        let fd = B::open_beneath(self.root_fd, &path, flags, create.mode & 0o7777)?;
-        let stat = match B::fstat(fd) {
-            Ok(it) => it,
+        let opened = B::open_beneath(self.root_fd, &path, flags, create.mode & 0o7777).and_then(|fd| match B::fstat(fd) {
+            Ok(stat) if is_regular(&stat) && stat.nlink <= 1 => Ok((fd, stat)),
+            Ok(_) => {
+                B::close(fd);
+                Err(sys::EOPNOTSUPP)
+            }
             Err(errno) => {
                 B::close(fd);
+                Err(errno)
+            }
+        });
+        let (fd, stat) = match opened {
+            Ok(it) => it,
+            Err(errno) => {
+                // Nothing that history needs changed, or the kernel reports the failure.
+                self.capture.settle(operation);
                 return Err(errno);
             }
         };
-        if !is_regular(&stat) || stat.nlink > 1 {
-            B::close(fd);
-            return Err(sys::EOPNOTSUPP);
-        }
         let id = self.remember(path.clone(), &stat)?;
         let batch = if writable {
-            Some(Batch { path, tracked, preimage_done: !existed || truncating, dirty: !existed || truncating, wrote: false, who })
+            Some(Batch { path, tracked, preimage_done: !existed || truncating, dirty: !existed || truncating, wrote: false, who, operation })
         } else {
             None
         };
@@ -1018,7 +1067,7 @@ impl<B: Backing> Fs<B> {
         }
         let batch = if writable {
             let who = if tracked { capture::observe(h.pid) } else { Attribution::unknown() };
-            Some(Batch { path, tracked, preimage_done: false, dirty: false, wrote: false, who })
+            Some(Batch { path, tracked, preimage_done: false, dirty: false, wrote: false, who, operation: None })
         } else {
             None
         };
@@ -1143,11 +1192,8 @@ impl<B: Backing> Fs<B> {
     fn release(&mut self, h: &InHeader, body: &[u8]) -> Reply {
         let fh = decode::parse_release(body).map_err(bad)?;
         if self.capture_batch(fh).is_err() {
-            let path = match self.handles.get(&fh) {
-                Some(Handle::File { batch: Some(batch), .. }) => batch.path.clone(),
-                _ => Vec::new(),
-            };
-            self.capture.gap(&[&path], "a file's last changes couldn't be recorded when it was closed");
+            let (path, operation) = self.batch_intent(fh);
+            self.capture.gap(operation, &[&path], "a file's last changes couldn't be recorded when it was closed");
         }
         self.close_handle(fh);
         Ok(encode::finish(encode::begin(h.unique)))
