@@ -1,11 +1,96 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
--- The default tactic tries every goal that no proof below answers. Most of this crate's goals are
--- case splits on enums and Bools, which it closes. Loops get their invariants in Invariants.antt.
-
 from Rattle.core.specs.Lemmas.Auto use auto, with_lists
-from native.List use elements, lengths
-from std.List use append-nil, append_assoc
+from Rattle.amber_core.specs use has_digest, member, same_bytes
+from RattleGenerated.Prelude use List, Some, [], false, length, refl, true, ℕ, ◌+◌, ◌++◌, ◌∷◌, ◌≡◌, ◌||◌
+from native.List use elements, lengths, get_elem?
+from std.List use Permᴰ, append-nil, append_assoc
+use std.List.Permᴰ
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, Err, ◌≢◌, ◌-◌
+from Rattle.core.specs.Sequences.Search use Finds
+from Rattle.core.specs.Traits.Cmp use IsSorted, Equal, list_cmp, is_eq, nat_cmp
+from Rattle.core.specs.Lemmas.Traits.CmpLists use list_cmp_itself
+from Rattle.core.specs.Lemmas.Text.Pattern use same_bytes as equal_bytes
+from Rattle.alloc.specs.Lists use dedup_onto
+from Rattle.amber_core.crate.needs use gc-unreferenced-loop-object-preserved-goal, retention-plan-returns-clause-protected-goal
+from RattleGenerated.Prelude use inl, inr
 
-pub ruleset default_tactic = (auto, with_lists, elements, lengths, append-nil, append_assoc)
+pub member_append : (x : ℕ) (a b : List ℕ) → member x (a ++ b) ≡ (member x a || member x b)
+member_append x [] b = refl
+member_append x (h ∷ t) b = grind only (member_append x t b)
+
+pub digest_append : (x : List ℕ) (a b : List (List ℕ))
+    → has_digest x (a ++ b) ≡ (has_digest x a || has_digest x b)
+digest_append x [] b = refl
+digest_append x (h ∷ t) b = grind only (digest_append x t b)
+
+pub member_perm : (x : ℕ) {a b : List ℕ} → Permᴰ a b → member x a ≡ member x b
+member_perm x Permᴰ.nil = refl
+member_perm x (Permᴰ.cons same rest) = grind only (same, member_perm x rest)
+member_perm x (Permᴰ.swap down up) = grind only (down, up)
+member_perm x (Permᴰ.trans p q) = grind only (member_perm x p, member_perm x q)
+
+pub digest_perm : (x : List ℕ) {a b : List (List ℕ)} → Permᴰ a b → has_digest x a ≡ has_digest x b
+digest_perm x Permᴰ.nil = refl
+digest_perm x (Permᴰ.cons same rest) = grind only (same, digest_perm x rest)
+digest_perm x (Permᴰ.swap down up) = grind only (down, up)
+digest_perm x (Permᴰ.trans p q) = grind only (digest_perm x p, digest_perm x q)
+-- A failed search partitions the roots into strictly smaller and strictly larger keys.
+abbrev Missing : List ℕ → List (List ℕ) → Type 0
+Missing x roots = (i : ℕ) → get_elem? roots i ≢ Some x
+
+pub absent : (x : List ℕ) (roots : List (List ℕ)) → Missing x roots → has_digest x roots ≡ false
+absent x [] _ = refl
+absent x (h ∷ t) missing =
+    let ne : x ≢ h = grind only (missing 0) in
+    let tail = absent x t (λ i. missing (suc i)) in
+    grind only (ne, tail, equal_bytes x h)
+
+pub searched : (x : List ℕ) (roots : List (List ℕ)) (k : ℕ)
+    → Finds (λ y. list_cmp nat_cmp y x) roots (Err k) → has_digest x roots ≡ false
+searched x roots k found =
+    let same : list_cmp nat_cmp x x ≡ Equal = list_cmp_itself nat_cmp x (λ n. grind) in
+    absent x roots (λ i hit. grind only (same, hit, found.0 i x, found.1 i x))
+
+-- Deduplication only discards an ID that already occurs in the output.
+pub member_at : (x : ℕ) (xs : List ℕ) (i : ℕ) → get_elem? xs i ≡ Some x → member x xs ≡ true
+member_at x [] i = grind
+member_at x (h ∷ t) zero = grind
+member_at x (h ∷ t) (suc i) = grind only (member_at x t i)
+
+abbrev same_id : ℕ → ℕ → Bool
+same_id x y = is_eq (nat_cmp x y)
+
+pub retain : (x : ℕ) (kept xs : List ℕ)
+    → member x (dedup_onto same_id kept xs) ≡ (member x kept || member x xs)
+retain x kept [] = grind
+retain x kept (h ∷ t) =
+    let found = member_at h kept (length kept - 1) in
+    grind only (found, member_append x kept [ h ], retain x kept t, retain x (kept ++ [ h ]) t)
+
+
+pub ruleset default_tactic = (auto, with_lists, elements, lengths, append-nil, append_assoc,
+    member_append, digest_append, member_perm, digest_perm, searched, retain, equal_bytes)
+
+pub retention-plan-returns-clause-protected {𝓁} : retention-plan-returns-clause-protected-goal {𝓁}
+retention-plan-returns-clause-protected known x protected =
+    let sorted = member_perm x known.sort-2.ensures.moves in
+    let kept = retain x [] known.borrow-deref_mut-2.new in
+    grind (default_tactic)
+
+pub gc-unreferenced-loop-object-preserved {𝓁} : gc-unreferenced-loop-object-preserved-goal {𝓁}
+gc-unreferenced-loop-object-preserved known x hit =
+    let sorted = digest_perm x known.sort.ensures.moves in
+    let previous = known.loop-object.invariant x in
+    elim known.after-match-binary_search.branch [
+      inl way ↦
+        let key = known.in-Some.field-0.now.digest in
+        let order : IsSorted (list_cmp nat_cmp) known.deref.result.now = grind only (known.sort.ensures.sorts.0, known.deref.ensures.value, known.deref_mut.ensures.after) in
+        let found = known.binary_search.ensures.finds order in
+        let failed : Finds (λ y. list_cmp nat_cmp y key) known.deref.result.now (Err way.in-Err.field-0) = rw way.in-Err.is at found in
+        let miss = searched key known.deref.result.now way.in-Err.field-0 failed in
+        grind (default_tactic)
+    | inr way ↦ grind
+    ]

@@ -91,7 +91,7 @@ pub fn from_number(number: u32) -> Opcode {
 /// `INTERRUPT`, which Amber ignores since it handles one request at a time.
 #[total]
 pub fn has_no_reply(opcode: Opcode) -> bool
-    ensures { result ≡ true → (opcode ≡ types.Opcode.Forget) ⊎ (opcode ≡ types.Opcode.BatchForget) ⊎ (opcode ≡ types.Opcode.Interrupt) }
+    ensures { result ≡ true → (opcode ≡ types.Forget) ⊎ (opcode ≡ types.BatchForget) ⊎ (opcode ≡ types.Interrupt) }
 {
     matches!(opcode, Opcode::Forget | Opcode::BatchForget | Opcode::Interrupt)
 }

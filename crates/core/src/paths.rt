@@ -41,17 +41,7 @@ pub fn components(path: &[u8]) -> Option<Vec<Vec<u8>>>
 pub fn contains(outer: &[Vec<u8>], inner: &[Vec<u8>]) -> bool
     ensures { result ≡ specs.is_prefix outer.now inner.now }
 {
-    if outer.len() > inner.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < outer.len() {
-        if outer[i] != inner[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
+    inner.starts_with(outer)
 }
 
 /// Whether two paths are the same or one is below the other.
@@ -75,7 +65,7 @@ pub enum LayoutError {
 /// paths, none inside another.
 pub fn check_layout(backing: &[u8], state: &[u8], mountpoint: &[u8]) -> Result<(), LayoutError>
     ensures {
-        result ≡ Ok ()
+        result ≡ Ok tt
         → (b s m : List (List ℕ))
         → specs.split backing.now ≡ Some b → specs.split state.now ≡ Some s → specs.split mountpoint.now ≡ Some m
         → (specs.is_prefix b s ≡ false) × (specs.is_prefix s b ≡ false)

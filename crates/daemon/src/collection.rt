@@ -3,6 +3,8 @@
 //! history open. Either way the steps are the same: plan, drop and queue in one transaction, unlink,
 //! then verify.
 
+#![dialect(Rust)]
+
 use amber_core::{gc, retention};
 
 use crate::store::{self, Digest, Store};
@@ -14,6 +16,7 @@ pub struct Report {
     pub reclaimed: u64,
     /// Objects still queued for deletion, because unlinking them failed.
     pub pending: u64,
+    pub pending_bytes: Option<u64>,
     /// Whether protected history alone is over the byte cap.
     pub impossible: bool,
     /// Referenced objects that are missing or damaged.
@@ -27,6 +30,10 @@ impl Report {
             format!("reachable bytes: {}", self.reachable),
             format!("reclaimed bytes: {}", self.reclaimed),
             format!("pending objects: {}", self.pending),
+            match self.pending_bytes {
+                Some(bytes) => format!("pending bytes: {}", bytes),
+                None => "pending bytes: unknown".to_string(),
+            },
         ];
         if self.impossible {
             lines.push("the byte cap can't be met: protected history alone is larger".to_string());
@@ -39,13 +46,16 @@ impl Report {
 
     /// 0, or 1 if verification found damage.
     pub fn code(&self) -> u8 {
-        if self.broken > 0 { 1 } else { 0 }
+        if self.broken > 0 || self.pending > 0 { 1 } else { 0 }
     }
 }
 
 /// Plans and collects. `pinned` holds objects that open history handles read; they and the refs of
 /// unresolved intents stay, whatever retention says.
 pub fn run(store: &mut Store, max_bytes: Option<u64>, grace: u64, pinned: &[Digest]) -> Result<Report, i32> {
+    // Retry older work first. A digest awaiting deletion must not be reused.
+    store.replay_deletions()?;
+    store.clean_staging(grace)?;
     let revisions = store.revisions()?;
     let live = store.live_revisions()?;
     let now = store::now_ns();
@@ -53,10 +63,12 @@ pub fn run(store: &mut Store, max_bytes: Option<u64>, grace: u64, pinned: &[Dige
         revisions.iter().map(|it| retention::Candidate { id: it.id, path: it.path.clone(), time_ns: it.time_ns }).collect();
     let keep = retention::plan(&candidates, now, &live);
     let mut dropped: Vec<u64> = revisions.iter().map(|it| it.id).filter(|id| keep.binary_search(id).is_err()).collect();
+    let mut roots = pinned.to_vec();
+    roots.extend(store.intent_objects()?);
     let mut impossible = false;
     if let Some(max_bytes) = max_bytes {
         let objects = store.objects()?;
-        let holders: Vec<gc::Holder> = revisions
+        let mut holders: Vec<gc::Holder> = revisions
             .iter()
             .filter(|it| keep.binary_search(&it.id).is_ok())
             .filter_map(|it| {
@@ -68,6 +80,10 @@ pub fn run(store: &mut Store, max_bytes: Option<u64>, grace: u64, pinned: &[Dige
                 })
             })
             .collect();
+        // Open pins and intent preimages may have no remaining revision.
+        for digest in &roots {
+            holders.push(gc::Holder { id: 0, time_ns: 0, digest: *digest, protected: true });
+        }
         let cap = gc::plan_cap(&holders, &objects, max_bytes);
         dropped.extend_from_slice(&cap.drop);
         impossible = cap.impossible;
@@ -75,21 +91,21 @@ pub fn run(store: &mut Store, max_bytes: Option<u64>, grace: u64, pinned: &[Dige
     dropped.sort();
     dropped.dedup();
 
-    let mut roots = pinned.to_vec();
-    roots.extend(store.intent_objects()?);
-    let (queued, reclaimed) = store.drop_and_queue(&dropped, &roots)?;
+    let (queued, mut reclaimed) = store.drop_and_queue(&dropped, &roots)?;
     let pending = match store.replay_deletions() {
         Ok(_) => 0,
         Err(errno) => {
             eprintln!("amber: some deletions are still queued: {}", crate::describe(errno));
-            queued
+            // Do not claim unconfirmed physical reclamation.
+            reclaimed = 0;
+            store.counts().map(|counts| counts[5] as u64).unwrap_or(queued)
         }
     };
-    let _ = store.remove_temps(grace);
+    let pending_bytes = store.pending_bytes().ok();
     let reachable = match store.counts() {
         Ok(counts) => counts[2],
         Err(_) => -1,
     };
     let broken = store.verify()?.len() as u64;
-    Ok(Report { dropped, reachable, reclaimed, pending, impossible, broken })
+    Ok(Report { dropped, reachable, reclaimed, pending, pending_bytes, impossible, broken })
 }

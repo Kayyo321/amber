@@ -51,6 +51,12 @@ cleanup() {
 trap cleanup EXIT
 
 check "it mounts" mountpoint -q "$mnt"
+mountpoint -q "$mnt" || exit 1
+check "locks the backing tree even with a different state directory" fails_with "another Amber daemon" \
+    timeout 5 "$amber" mount --backing "$backing" --mountpoint "$work/mnt2" --state "$work/other-state" --foreground
+check "refuses to drain a different state" fails_with "does not match" \
+    "$amber" unmount --mountpoint "$mnt" --state "$work"
+check "refuses a non-Amber unmount" fails_with "not an Amber mount" "$amber" unmount --mountpoint "$work"
 check "reads a backing file" test "$(cat "$mnt/src/main.rt")" = hello
 check "lists the backing tree and .amber" bash -c "ls -a '$mnt' | grep -qx src && ls -a '$mnt' | grep -qx .amber"
 check "lists the history views" test "$(ls "$mnt/.amber" | sort | tr '\n' ' ')" = "by-file by-proc by-time deleted "
@@ -106,10 +112,12 @@ latest() { revisions "$1" | tail -1; }
 printf 'one\n' > "$mnt/src/story.txt"
 printf 'two\n' > "$mnt/src/story.txt"
 check "records each save" test "$(revisions by-file/children/src/children/story.txt/revisions | wc -l)" -ge 2
-check "keeps the earlier bytes" grep -qx one $(revisions by-file/children/src/children/story.txt/revisions)
+check "keeps the earlier bytes" grep -rqx one "$mnt/.amber/by-file/children/src/children/story.txt/revisions"
 check "shows the latest bytes last" test "$(cat "$(latest by-file/children/src/children/story.txt/revisions)")" = two
 check "lists saves by time" bash -c "find '$mnt/.amber/by-time' -path '*/src/story.txt' | grep -q ."
-check "attributes saves to the process" bash -c "ls '$mnt/.amber/by-proc' | grep -q '^n-'"
+check "attributes saves to the process" bash -c "ls '$mnt/.amber/by-proc' | grep '^n-' >/dev/null"
+check "refuses a hard link from history into backing" fails_with "Read-only file system" \
+    ln "$(latest by-file/children/src/children/story.txt/revisions)" "$mnt/copy"
 check "refuses writing history" fails_with "Read-only file system" bash -c "echo x > '$(latest by-file/children/src/children/story.txt/revisions)'"
 rm "$mnt/src/story.txt"
 check "keeps what an unlink removed" test "$(cat "$(latest deleted/children/src/children/story.txt/revisions)")" = two
@@ -125,23 +133,23 @@ check "records nothing for ignored files" test -z "$(revisions by-file/children/
 mv "$mnt/src/save.rt" "$mnt/src/kept.rt"
 check "records a rename's arrival" test "$(cat "$(latest by-file/children/src/children/kept.rt/revisions)")" = saved
 check "records a rename's departure" bash -c "find '$mnt/.amber/deleted/children/src/children/save.rt' -type f | xargs grep -lx saved | grep -q ."
-check "counts revisions in status" bash -c "'$amber' status --state '$state' | grep -Eq '^revisions: [1-9]'"
+check "counts revisions in status" bash -c "'$amber' status --state '$state' | grep -E '^revisions: [1-9]' >/dev/null"
 
 check "refuses a backing tree on a FUSE filesystem" fails_with "FUSE filesystem" \
     "$amber" mount --backing "$mnt/src" --mountpoint "$work/mnt2" --state "$work/state2" --foreground
 check "refuses a second daemon on the same state" fails_with "another Amber daemon" \
     "$amber" mount --backing "$backing" --mountpoint "$work/mnt2" --state "$state" --foreground
 
-check "reports status" bash -c "'$amber' status --state '$state' | grep -q 'mounted: yes'"
+check "reports status" bash -c "'$amber' status --state '$state' | grep 'mounted: yes' >/dev/null"
 
 # The control channel: status, collection and draining go through the running daemon.
 check "lists the state directory as the mount's source" grep -q " $mnt [^-]*- fuse.amber $state " /proc/self/mountinfo
-check "reports open handles through the daemon" bash -c "'$amber' status --state '$state' | grep -q '^open files: 0'"
-check "collects while mounted" bash -c "'$amber' gc --state '$state' | grep -q '^reachable bytes: [1-9]'"
+check "reports open handles through the daemon" bash -c "'$amber' status --state '$state' | grep '^open files: 0' >/dev/null"
+check "collects while mounted" bash -c "'$amber' gc --state '$state' | grep '^reachable bytes: [1-9]' >/dev/null"
 check "still shows history after collecting" test "$(cat "$(latest by-file/children/src/children/kept.rt/revisions)")" = saved
 exec 4<"$mnt/src/main.rt"
 check "refuses to unmount while a file is open" fails_with "busy" "$amber" unmount --mountpoint "$mnt"
-check "names the open file" bash -c "'$amber' unmount --mountpoint '$mnt' 2>/dev/null | grep -q 'open: src/main.rt'"
+check "names the open file" bash -c "'$amber' unmount --mountpoint '$mnt' 2>/dev/null | grep 'open: src/main.rt' >/dev/null"
 check "stays mounted when busy" mountpoint -q "$mnt"
 exec 4<&-
 exec 5>>"$mnt/src/drain.rt"
@@ -149,14 +157,18 @@ printf 'pending\n' >&5
 "$amber" unmount --mountpoint "$mnt" >/dev/null 2>&1 || true
 check "records a pending batch when draining" test "$(cat "$(latest by-file/children/src/children/drain.rt/revisions)")" = pending
 exec 5>&-
+pinned=$(latest deleted/children/src/children/story.txt/revisions)
+exec 6<"$pinned"
 check "trims history to a byte cap while mounted" "$amber" gc --state "$state" --max-bytes 0
+check "an open deletion preimage survives collection" test "$(cat <&6)" = two
+exec 6<&-
 check "keeps the latest content of live files under a cap" test "$(cat "$(latest by-file/children/src/children/kept.rt/revisions)")" = saved
 check "unmounts" "$amber" unmount --mountpoint "$mnt"
 wait "$daemon" || true
 check "leaves the backing tree intact" test "$(cat "$backing/src/main.rt")" = hello -a -f "$backing/.amberignore"
 check "keeps state out of the backing tree" test ! -e "$backing/lock" -a ! -e "$backing/amber.db"
 check "collects offline and finds every object intact" "$amber" gc --state "$state"
-check "keeps recent history through collection" bash -c "'$amber' status --state '$state' | grep -Eq '^revisions: [1-9]'"
+check "keeps recent history through collection" bash -c "'$amber' status --state '$state' | grep -E '^revisions: [1-9]' >/dev/null"
 
 "$amber" mount --backing "$backing" --mountpoint "$mnt" --state "$state" --foreground &
 daemon=$!
@@ -176,7 +188,7 @@ db = sqlite3.connect('$state/amber.db')
 db.execute(\"INSERT INTO operations (kind, paths, stage, time_ns) VALUES (2, x'737263', 0, 0)\")
 db.commit()
 "
-check "reports pending recovery" bash -c "'$amber' status --state '$state' | grep -q 'pending recovery: 1'"
+check "reports pending recovery" bash -c "'$amber' status --state '$state' | grep 'pending recovery: 1' >/dev/null"
 "$amber" mount --backing "$backing" --mountpoint "$mnt" --state "$state" --foreground 2>"$work/recovery.log" &
 daemon=$!
 for _ in $(seq 50); do
@@ -186,7 +198,7 @@ done
 check "turns an interrupted change into a gap" grep -q "recorded as history gaps" "$work/recovery.log"
 "$amber" unmount --mountpoint "$mnt"
 wait "$daemon" || true
-check "shows the gap in status" bash -c "'$amber' status --state '$state' | grep -q 'known history gaps: 1'"
+check "shows the gap in status" bash -c "'$amber' status --state '$state' | grep 'known history gaps: 1' >/dev/null"
 
 mkdir -p "$work/other"
 check "refuses a state directory that belongs to another tree" fails_with "another backing tree" \
@@ -209,6 +221,12 @@ rmdir "$backing/.amber"
 printf '[ab]\n' > "$backing/.amberignore"
 check "refuses an unreadable .amberignore" fails_with ".amberignore line 1" "$amber" mount --backing "$backing" --mountpoint "$mnt" --state "$state" --foreground
 check "refuses overlapping state" fails_with "overlap" "$amber" mount --backing "$backing" --mountpoint "$mnt" --state "$backing/state" --foreground
+
+check "leaves the backing tree untouched on layout refusal" test ! -e "$backing/state"
+ln -s "$backing" "$work/alias"
+check "refuses an overlapping state through an existing alias" fails_with "overlap" \
+    "$amber" mount --backing "$backing" --mountpoint "$mnt" --state "$work/alias/state" --foreground
+check "does not create state via an alias" test ! -e "$backing/state"
 
 echo "$failures failed"
 [ "$failures" -eq 0 ]

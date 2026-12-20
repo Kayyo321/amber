@@ -128,12 +128,12 @@ pub fn is_ephemeral(name: &[u8]) -> bool
 
 fn parse_into(rules: &mut Vec<Rule>, text: &[u8]) -> Result<(), ParseError> {
     let mut line = Vec::new();
-    let mut number = 1;
+    let mut number: usize = 1;
     for &byte in text {
         if byte == b'\n' {
             parse_line(rules, &line, number)?;
             line = Vec::new();
-            number += 1;
+            number = number.checked_add(1).unwrap();
         } else {
             line.push(byte);
         }
@@ -239,61 +239,70 @@ fn rule_matches(rule: &Rule, components: &[Vec<u8>], is_dir: bool) -> bool {
     }
 }
 
-/// Whether the segments match exactly these components. `**` matches any number of them, but a
-/// trailing `**` matches at least one, so `a/**` matches what is inside `a` and not `a` itself.
-fn match_segments(segments: &[Segment], components: &[Vec<u8>]) -> bool {
-    let rows = segments.len();
-    let columns = components.len() + 1;
-    // table[i * columns + j]: whether segments[i..] match components[j..].
-    let mut table = vec![false; (rows + 1) * columns];
-    table[rows * columns + columns - 1] = true;
-    let mut i = rows;
-    while i > 0 {
-        i -= 1;
-        let mut j = columns;
-        while j > 0 {
-            j -= 1;
-            let more = j + 1 < columns;
-            let value = match &segments[i] {
-                Segment::Globstar => {
-                    if i + 1 == rows {
-                        more
-                    } else {
-                        table[(i + 1) * columns + j] || (more && table[i * columns + j + 1])
+// The table indices use Rattle's checked arithmetic and checked indexing.
+mod matcher {
+    #![dialect(Rust)]
+
+    use super::{Segment, Token};
+
+    /// Whether the segments match exactly these components. `**` matches any number of them, but a
+    /// trailing `**` matches at least one, so `a/**` matches what is inside `a` and not `a` itself.
+    pub(super) fn match_segments(segments: &[Segment], components: &[Vec<u8>]) -> bool {
+        let rows = segments.len();
+        let columns = components.len() + 1;
+        // table[i * columns + j]: whether segments[i..] match components[j..].
+        let mut table = vec![false; (rows + 1) * columns];
+        table[rows * columns + columns - 1] = true;
+        let mut i = rows;
+        while i > 0 {
+            i -= 1;
+            let mut j = columns;
+            while j > 0 {
+                j -= 1;
+                let more = j + 1 < columns;
+                let value = match &segments[i] {
+                    Segment::Globstar => {
+                        if i + 1 == rows {
+                            more
+                        } else {
+                            table[(i + 1) * columns + j] || (more && table[i * columns + j + 1])
+                        }
                     }
-                }
-                Segment::Glob(tokens) => more && match_glob(tokens, &components[j]) && table[(i + 1) * columns + j + 1],
-            };
-            table[i * columns + j] = value;
+                    Segment::Glob(tokens) => more && match_glob(tokens, &components[j]) && table[(i + 1) * columns + j + 1],
+                };
+                table[i * columns + j] = value;
+            }
         }
+        table[0]
     }
-    table[0]
+
+    /// Whether the tokens match all of `name`.
+    pub(super) fn match_glob(tokens: &[Token], name: &[u8]) -> bool {
+        let rows = tokens.len();
+        let columns = name.len() + 1;
+        // table[i * columns + j]: whether tokens[i..] match name[j..].
+        let mut table = vec![false; (rows + 1) * columns];
+        table[rows * columns + columns - 1] = true;
+        let mut i = rows;
+        while i > 0 {
+            i -= 1;
+            let mut j = columns;
+            while j > 0 {
+                j -= 1;
+                let more = j + 1 < columns;
+                let value = match tokens[i] {
+                    Token::Star => table[(i + 1) * columns + j] || (more && table[i * columns + j + 1]),
+                    Token::One => more && table[(i + 1) * columns + j + 1],
+                    Token::Byte(byte) => more && name[j] == byte && table[(i + 1) * columns + j + 1],
+                };
+                table[i * columns + j] = value;
+            }
+        }
+        table[0]
+    }
 }
 
-/// Whether the tokens match all of `name`.
-fn match_glob(tokens: &[Token], name: &[u8]) -> bool {
-    let rows = tokens.len();
-    let columns = name.len() + 1;
-    // table[i * columns + j]: whether tokens[i..] match name[j..].
-    let mut table = vec![false; (rows + 1) * columns];
-    table[rows * columns + columns - 1] = true;
-    let mut i = rows;
-    while i > 0 {
-        i -= 1;
-        let mut j = columns;
-        while j > 0 {
-            j -= 1;
-            let more = j + 1 < columns;
-            let value = match tokens[i] {
-                Token::Star => table[(i + 1) * columns + j] || (more && table[i * columns + j + 1]),
-                Token::One => more && table[(i + 1) * columns + j + 1],
-                Token::Byte(byte) => more && name[j] == byte && table[(i + 1) * columns + j + 1],
-            };
-            table[i * columns + j] = value;
-        }
-    }
-    table[0]
-}
+use matcher::{match_glob, match_segments};
 
 #[cfg(test)]
 mod tests {

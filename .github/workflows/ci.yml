@@ -54,10 +54,19 @@ jobs:
           git clone https://github.com/anthropics/rattle ~/rattle
           git -C ~/rattle checkout "${{ steps.pin.outputs.commit }}"
           cd ~/rattle/rattle && ./bootstrap.sh
-      - name: Point Bazel at it
-        run: echo "common --override_module=rattle=$HOME/rattle/rattle" > user.bazelrc
+      - name: Check the compiler checkout and Linux target
+        run: |
+          test "$(uname -sm)" = "Linux x86_64"
+          test "$(git -C "$HOME/rattle" rev-parse HEAD)" = "$(cat RATTLE_COMMIT)"
+          git -C "$HOME/rattle" diff --exit-code HEAD
+          test -x "$HOME/rattle/rattle/build/rattle"
+          echo "common --override_module=rattle=$HOME/rattle/rattle" > user.bazelrc
       - name: Build Amber with its proofs
-        run: bazel build //:amber
+        run: |
+          bazel build //:amber //crates/core:amber_core //crates/wire:amber_wire //crates/blake3:amber_blake3
+          awk '/fn [[:alnum:]_]+\(/ { fn=$0 }
+               /^[[:space:]]*(requires|ensures) / { print FILENAME, fn, $0 }' crates/*/src/*.rt
+          cat bazel-bin/crates/daemon/amber.verdict.axioms
       - name: Run the unit tests
         run: bazel test //crates/...
       - name: Run the mount test and the release gates

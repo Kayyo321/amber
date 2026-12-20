@@ -29,24 +29,30 @@ pub struct InHeader {
 }
 
 /// Reads little-endian numbers from the front of a byte string.
+#[derive(Drop)]
 pub struct Reader<'a> {
     rest: &'a [u8],
 }
 
 impl<'a> Reader<'a> {
     #[total]
-    pub fn new(bytes: &'a [u8]) -> Reader<'a> {
+    pub fn new(bytes: &'a [u8]) -> Reader<'a>
+        ensures { result.rest.now ≡ bytes.now }
+    {
         Reader { rest: bytes }
     }
 
     /// The bytes that are left.
     #[total]
-    pub fn rest(&self) -> &'a [u8] {
+    pub fn rest(&self) -> &'a [u8]
+        ensures { result.now ≡ self.now.rest.now }
+    {
         self.rest
     }
 
     #[total]
     pub fn take(&mut self, count: usize) -> Result<&'a [u8], WireError>
+        ensures suffix { (front : List ℕ) → specs.ok_bytes result ≡ Some front → self.new.rest.now ≡ drop count self.old.rest.now }
         ensures taken { (front : List ℕ) → specs.ok_bytes result ≡ Some front → (length front ≡ count) × (front ++ self.new.rest.now ≡ self.old.rest.now) }
         ensures short { specs.ok_bytes result ≡ None → (length self.old.rest.now < count) × (self.new.rest.now ≡ self.old.rest.now) }
     {
@@ -59,13 +65,16 @@ impl<'a> Reader<'a> {
     }
 
     #[total]
-    pub fn u16(&mut self) -> Result<u16, WireError> {
+    pub fn u16(&mut self) -> Result<u16, WireError>
+        ensures { (n : ℕ) → result ≡ Ok n → 2 + length self.new.rest.now ≡ length self.old.rest.now }
+    {
         let b = self.take(2)?;
         Ok(u16::from_le_bytes([b[0], b[1]]))
     }
 
     #[total]
     pub fn u32(&mut self) -> Result<u32, WireError>
+        ensures suffix { (n : ℕ) → result ≡ Ok n → self.new.rest.now ≡ drop 4 self.old.rest.now }
         ensures { (n : ℕ) → result ≡ Ok n → (4 + length self.new.rest.now ≡ length self.old.rest.now) × (n ≡ specs.le_number (take 4 self.old.rest.now)) }
     {
         let b = self.take(4)?;
@@ -74,6 +83,7 @@ impl<'a> Reader<'a> {
 
     #[total]
     pub fn u64(&mut self) -> Result<u64, WireError>
+        ensures suffix { (n : ℕ) → result ≡ Ok n → self.new.rest.now ≡ drop 8 self.old.rest.now }
         ensures { (n : ℕ) → result ≡ Ok n → (8 + length self.new.rest.now ≡ length self.old.rest.now) × (n ≡ specs.le_number (take 8 self.old.rest.now)) }
     {
         let b = self.take(8)?;
@@ -171,8 +181,8 @@ pub enum Negotiation {
 
 #[total]
 pub fn negotiate(init: &InitIn) -> Negotiation
-    ensures { result ≡ types.Negotiation.Accept → (init.now.major ≡ 7) × (31 ≤ init.now.minor) }
-    ensures newer { 7 < init.now.major → result ≡ types.Negotiation.OfferMajor }
+    ensures { result ≡ types.Accept → (init.now.major ≡ 7) × (31 ≤ init.now.minor) }
+    ensures newer { 7 < init.now.major → result ≡ types.OfferMajor }
 {
     if init.major > MAJOR {
         Negotiation::OfferMajor
@@ -363,7 +373,7 @@ pub struct WriteIn<'a> {
 
 #[total]
 pub fn parse_write(body: &[u8]) -> Result<WriteIn<'_>, WireError>
-    ensures { (data : List ℕ) → specs.write_data result ≡ Some data → (length data + 40 ≡ length body.now) × (length data ≡ specs.le_number (take 4 (drop 16 body.now))) }
+    ensures { (payload : List ℕ) → specs.write_data result ≡ Some payload → (length payload + 40 ≡ length body.now) × (length payload ≡ specs.le_number (take 4 (drop 16 body.now))) }
 {
     let mut r = Reader::new(body);
     let fh = r.u64()?;
@@ -415,6 +425,7 @@ mod tests {
 
     fn frame(opcode: u32, unique: u64, nodeid: u64, body: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
+        assert!(body.len() <= u32::MAX as usize - IN_HEADER_LEN);
         push_u32(&mut out, (IN_HEADER_LEN + body.len()) as u32);
         push_u32(&mut out, opcode);
         push_u64(&mut out, unique);
@@ -442,6 +453,7 @@ mod tests {
     #[test]
     fn refuses_short_and_mislabeled_frames() {
         let bytes = frame(1, 7, 1, b"src\0");
+        assert!(bytes.len() == 44);
         assert!(matches!(parse_header(bytes.split_at(39).0), Err(WireError::Short)));
         assert!(matches!(parse_header(bytes.split_at(41).0), Err(WireError::BadLength)));
         assert!(matches!(parse_header(&[]), Err(WireError::Short)));

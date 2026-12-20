@@ -154,7 +154,9 @@ mod tests {
 
     #[test]
     fn reads_end_lines() {
-        assert!(parse_end(&encode_end(3)[..5]) == Some(3));
+        let line = encode_end(3);
+        assert!(line.len() == 6);
+        assert!(parse_end(&line[..5]) == Some(3));
         assert!(parse_end(b"end 255") == Some(255));
         assert!(parse_end(b"end 256") == None);
         assert!(parse_end(b"end") == None);

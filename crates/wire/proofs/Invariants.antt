@@ -1,0 +1,17 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.amber_wire.crate.given use decode-take_name-given, decode-parse_batch_forget-given
+from Rattle.amber_wire.specs use has_zero
+from RattleGenerated.Prelude use false, length, take, ◌-◌, ◌≡◌, ◌≤◌, ◌+◌, ◌*◌
+
+abbrev pub decode-take_name {𝓁} : decode-take_name-given {𝓁, _}
+decode-take_name = record {
+    loop-i = λ now. (now.i ≤ length now.bytes.now) × (has_zero (take now.i now.bytes.now) ≡ false);
+    loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub decode-parse_batch_forget {𝓁} : decode-parse_batch_forget-given {𝓁, _}
+decode-parse_batch_forget = record {
+    loop-i = λ now. 8 + 16 * length now.forgets + length now.r.rest.now ≡ length now.body.now;
+}

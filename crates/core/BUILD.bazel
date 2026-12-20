@@ -1,4 +1,4 @@
-load("@rattle//bazel:rules.bzl", "rattle_library")
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 # The pure planners: names, the reserved namespace, node IDs, ignore rules and rename coalescing.
 # Nothing here makes a system call.
@@ -6,4 +6,9 @@ rattle_library(
     name = "amber_core",
     visibility = ["//visibility:public"],
     deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "amber_core_test",
+    crate = ":amber_core",
 )

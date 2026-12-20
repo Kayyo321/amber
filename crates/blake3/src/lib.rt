@@ -141,8 +141,8 @@ struct ChunkState {
     chaining_value: [u32; 8],
     chunk_counter: u64,
     block: [u8; BLOCK_LEN],
-    block_len: usize,
-    blocks_compressed: usize,
+    block_len: u8,
+    blocks_compressed: u8,
     flags: u32,
 }
 
@@ -160,7 +160,7 @@ impl ChunkState {
     }
 
     fn len(&self) -> usize {
-        BLOCK_LEN * self.blocks_compressed + self.block_len
+        BLOCK_LEN * self.blocks_compressed as usize + self.block_len as usize
     }
 
     fn start_flag(&self) -> u32 {
@@ -170,7 +170,7 @@ impl ChunkState {
     /// Takes at most what is left of the chunk.
     fn update(&mut self, mut input: &[u8]) {
         while input.len() > 0 {
-            if self.block_len == BLOCK_LEN {
+            if self.block_len as usize == BLOCK_LEN {
                 let block_words = words_from_le_bytes(&self.block);
                 self.chaining_value = first_8_words(compress(
                     &self.chaining_value,
@@ -179,19 +179,21 @@ impl ChunkState {
                     BLOCK_LEN as u32,
                     self.flags | self.start_flag(),
                 ));
-                self.blocks_compressed += 1;
+                self.blocks_compressed = self.blocks_compressed.checked_add(1).unwrap();
                 self.block = [0; BLOCK_LEN];
                 self.block_len = 0;
             }
-            let want = BLOCK_LEN - self.block_len;
+            let start = self.block_len as usize;
+            assert!(start < BLOCK_LEN);
+            let want = BLOCK_LEN - start;
             let take = if want < input.len() { want } else { input.len() };
             let (now, rest) = input.split_at(take);
             let mut i = 0;
             while i < take {
-                self.block[self.block_len + i] = now[i];
+                self.block[start + i] = now[i];
                 i += 1;
             }
-            self.block_len += take;
+            self.block_len = (start + take) as u8;
             input = rest;
         }
     }
@@ -253,11 +255,13 @@ impl Hasher {
         while input.len() > 0 {
             if self.chunk_state.len() == CHUNK_LEN {
                 let chunk_cv = self.chunk_state.output().chaining_value();
-                let total_chunks = self.chunk_state.chunk_counter + 1;
+                let total_chunks = self.chunk_state.chunk_counter.checked_add(1).unwrap();
                 self.add_chunk_chaining_value(chunk_cv, total_chunks);
                 self.chunk_state = ChunkState::new(self.key_words, total_chunks, self.flags);
             }
-            let want = CHUNK_LEN - self.chunk_state.len();
+            let used = self.chunk_state.len();
+            assert!(used < CHUNK_LEN);
+            let want = CHUNK_LEN - used;
             let take = if want < input.len() { want } else { input.len() };
             let (now, rest) = input.split_at(take);
             self.chunk_state.update(now);
@@ -267,10 +271,8 @@ impl Hasher {
 
     pub fn finalize(&self) -> [u8; OUT_LEN] {
         let mut output = self.chunk_state.output();
-        let mut remaining = self.cv_stack.len();
-        while remaining > 0 {
-            remaining -= 1;
-            output = parent_output(self.cv_stack[remaining], output.chaining_value(), self.key_words, self.flags);
+        for &left in self.cv_stack.iter().rev() {
+            output = parent_output(left, output.chaining_value(), self.key_words, self.flags);
         }
         output.root_hash()
     }
@@ -283,16 +285,23 @@ pub fn hash(input: &[u8]) -> [u8; OUT_LEN] {
     hasher.finalize()
 }
 
+#[total]
+fn hex_digit(n: u8) -> u8
+    requires { n < 16 }
+    ensures { specs.is_hex_digit result ≡ true }
+{
+    if n < 10 { b'0' + n } else { b'a' + (n - 10) }
+}
+
 /// The digest as 64 lowercase hex characters, as CAS object names use it.
 #[total]
 pub fn to_hex(digest: &[u8; OUT_LEN]) -> [u8; 2 * OUT_LEN]
-    ensures { specs.all_hex result ≡ true }
+    ensures { specs.HexPrefix result 64 }
 {
-    let digits = b"0123456789abcdef";
     let mut out = [0; 2 * OUT_LEN];
     for i in 0..OUT_LEN {
-        out[2 * i] = digits[(digest[i] / 16) as usize];
-        out[2 * i + 1] = digits[(digest[i] % 16) as usize];
+        out[2 * i] = hex_digit(digest[i] / 16);
+        out[2 * i + 1] = hex_digit(digest[i] % 16);
     }
     out
 }
@@ -362,6 +371,7 @@ mod tests {
         let input = pattern(5121);
         let whole = hash(&input);
         for cut in [0, 1, 63, 64, 1023, 1024, 1025, 4096, 5121] {
+            assert!(cut <= input.len());
             let (left, right) = input.split_at(cut);
             let mut hasher = Hasher::new();
             hasher.update(left);

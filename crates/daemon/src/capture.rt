@@ -1,6 +1,8 @@
 //! The capture engine's shared state: the store, the mount's ignore rules, process attribution, pins
 //! on objects that open history handles read, and whether tracked mutations are suspended.
 
+#![dialect(Rust)]
+
 use std::collections::HashMap;
 
 use amber_core::{ignore::Rules, procfs};
@@ -113,7 +115,7 @@ impl Capture {
     /// Reads and publishes the bytes of `path` below the backing root, for a preimage.
     pub fn publish_path<B: Backing>(&mut self, root_fd: u32, path: &[u8]) -> Result<(Published, Vec<u8>), i32> {
         let fd = B::open_beneath(root_fd, path, sys::O_RDONLY, 0)?;
-        let bytes = Capture::snapshot::<B>(fd);
+        let bytes = B::fsync(fd, false).and_then(|()| Capture::snapshot::<B>(fd));
         B::close(fd);
         let bytes = bytes?;
         let published = self.store.publish(&bytes)?;

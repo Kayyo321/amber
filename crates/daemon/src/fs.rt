@@ -11,6 +11,8 @@
 //! first `flush`, and at `release` as a last resort. Unlink, rename and truncate by path record an
 //! intent with their preimages before they touch the backing tree, and their revisions after.
 
+#![dialect(Rust)]
+
 use std::collections::HashMap;
 use std::marker::PhantomData;
 
@@ -83,9 +85,9 @@ struct Batch {
 enum Handle {
     /// `pid` is the process that opened it, as the kernel reported it.
     File { fd: u32, node: u64, writable: bool, pid: u32, batch: Option<Batch> },
-    Dir { entries: Vec<DirEntry> },
+    Dir { node: u64, entries: Vec<(u64, DirEntry)> },
     /// A historical file's bytes, read and checked at open. Its object is pinned while it is open.
-    Past { bytes: Vec<u8>, digest: Digest },
+    Past { node: u64, bytes: Vec<u8>, digest: Digest },
 }
 
 pub struct Fs<B: Backing> {
@@ -195,7 +197,6 @@ impl<B: Backing> Fs<B> {
         }
     }
 
-    /// Handles one frame from `/dev/fuse`, and returns the reply to write, if the request has one.
     /// Records every batch that changed since its last capture, as `fsync` would. Returns the paths
     /// whose bytes couldn't be recorded. Each of those is also a gap.
     pub fn capture_pending(&mut self, reason: &str) -> Vec<Vec<u8>> {
@@ -212,8 +213,11 @@ impl<B: Backing> Fs<B> {
         for fh in fhs {
             if self.capture_batch(fh).is_err() {
                 let (path, operation) = self.batch_intent(fh);
-                self.capture.gap(operation, &[&path], reason);
-                self.clear_intent(fh);
+                self.capture.fail_after_mutation(operation, OperationKind::Write, &[&path], reason);
+                if let Some(Handle::File { batch: Some(batch), .. }) = self.handles.get_mut(&fh) {
+                    batch.operation = None;
+                    batch.dirty = false;
+                }
                 failed.push(path);
             }
         }
@@ -298,6 +302,7 @@ impl<B: Backing> Fs<B> {
             Opcode::Rename2 => self.rename(h, decode::parse_rename2(body).map_err(bad)?),
             Opcode::Open => self.open(h, body),
             Opcode::Read => self.read(h, body),
+            Opcode::Write if nodes::is_virtual(h.nodeid) => Err(sys::EROFS),
             Opcode::Write => self.write(h, body),
             Opcode::Flush => self.flush(h, body),
             Opcode::Fsync => self.fsync(h, body),
@@ -309,7 +314,21 @@ impl<B: Backing> Fs<B> {
             Opcode::Statfs => self.statfs(h),
             // Symlinks, hard links, special files, extended attributes and preallocation aren't
             // supported in v1, so they fail plainly instead of passing through.
-            Opcode::Symlink | Opcode::Link | Opcode::Mknod | Opcode::Readlink => self.refuse_unsupported(h),
+            Opcode::Link | Opcode::Symlink | Opcode::Mknod => {
+                let mut reader = decode::Reader::new(body);
+                let source = match op {
+                    Opcode::Link => route::space_of_node(reader.u64().map_err(bad)?),
+                    Opcode::Mknod => {
+                        reader.take(16).map_err(bad)?;
+                        Space::Backing
+                    }
+                    _ => Space::Backing,
+                };
+                let (name, _) = decode::take_name(reader.rest()).map_err(bad)?;
+                let dest = route::space_of_child(h.nodeid, name);
+                Err(if route::allows(route::check_pair(source, dest)) { sys::EOPNOTSUPP } else { sys::EROFS })
+            }
+            Opcode::Readlink => Err(sys::EOPNOTSUPP),
             Opcode::Setxattr | Opcode::Removexattr | Opcode::Fallocate => self.refuse_unsupported(h),
             Opcode::Getxattr | Opcode::Listxattr => Err(sys::EOPNOTSUPP),
             // The kernel then checks access itself, and seeks and copies by itself.
@@ -358,6 +377,10 @@ impl<B: Backing> Fs<B> {
     }
 
     fn drop_lookups(&mut self, id: u64, count: u64) {
+        if nodes::is_virtual(id) {
+            self.history.forget(id, count);
+            return;
+        }
         if id == nodes::ROOT || !nodes::is_backing(id) {
             return;
         }
@@ -368,7 +391,7 @@ impl<B: Backing> Fs<B> {
             }
             None => false,
         };
-        if gone {
+        if gone && !self.has_writer(id) {
             if let Some(node) = self.nodes.remove(&id) {
                 if self.by_path.get(&node.path) == Some(&id) {
                     self.by_path.remove(&node.path);
@@ -392,10 +415,10 @@ impl<B: Backing> Fs<B> {
         Ok(Fd::new(B::open_beneath(self.root_fd, path, flags, mode)?))
     }
 
-    /// Opens a backing directory to use as the parent of a mutation.
+    /// Pin the mutation parent with a descriptor that supports fsync. O_PATH cannot sync.
     fn open_dir(&self, id: u64) -> Result<(Fd<B>, Vec<u8>), i32> {
         let path = self.path_of(id)?;
-        let fd = self.open_path(&path, sys::O_PATH | sys::O_DIRECTORY, 0)?;
+        let fd = self.open_path(&path, sys::O_RDONLY | sys::O_DIRECTORY, 0)?;
         Ok((fd, path))
     }
 
@@ -493,11 +516,16 @@ impl<B: Backing> Fs<B> {
         if let Space::Virtual = route::space_of_child(parent, name) {
             let (id, found) = self.history.lookup(parent, name).ok_or(sys::ENOENT)?;
             let attr = self.past_attr(id, found).ok_or(sys::ENOENT)?;
+            self.history.remember(id);
             return Ok(self.entry_reply(h.unique, id, &attr));
         }
         check_name(name)?;
-        let (dir, parent_path) = self.open_dir(parent)?;
+        let parent_path = self.path_of(parent)?;
+        let dir = self.open_path(&parent_path, sys::O_PATH | sys::O_DIRECTORY, 0)?;
         let stat = B::stat_at(dir.0, name)?;
+        if !is_dir(&stat) && (!is_regular(&stat) || stat.nlink != 1) {
+            return Err(sys::EOPNOTSUPP);
+        }
         let id = self.remember(child_path(&parent_path, name), &stat)?;
         Ok(self.entry_reply(h.unique, id, &attr_of(id, &stat)))
     }
@@ -635,7 +663,7 @@ impl<B: Backing> Fs<B> {
             let _ = self.capture.store.finish(Some(operation), OperationKind::Truncate, &[], &[]);
             return Err(errno);
         }
-        let after = Capture::snapshot::<B>(fd.0).and_then(|bytes| self.capture.store.publish(&bytes));
+        let after = B::fsync(fd.0, false).and_then(|()| Capture::snapshot::<B>(fd.0)).and_then(|bytes| self.capture.store.publish(&bytes));
         let result = match after {
             Ok(postimage) => {
                 let mut revisions = Vec::new();
@@ -734,6 +762,14 @@ impl<B: Backing> Fs<B> {
     /// change that failed, is settled with nothing to record. Returns an error if the bytes couldn't
     /// be recorded; the intent then stays open for the caller to turn into a gap.
     fn capture_batch(&mut self, fh: u64) -> Result<(), i32> {
+        let result = self.try_capture_batch(fh);
+        if result.is_err() {
+            self.capture.suspended = true;
+        }
+        result
+    }
+
+    fn try_capture_batch(&mut self, fh: u64) -> Result<(), i32> {
         let (fd, path, who, operation) = match self.handles.get(&fh) {
             Some(Handle::File { fd, batch: Some(batch), .. }) if batch.tracked && batch.dirty => {
                 (*fd, batch.path.clone(), batch.who.clone(), batch.operation)
@@ -746,6 +782,7 @@ impl<B: Backing> Fs<B> {
             }
             _ => return Ok(()),
         };
+        B::fsync(fd, false)?;
         let bytes = match Capture::snapshot::<B>(fd) {
             Ok(bytes) => bytes,
             Err(crate::store::EFBIG) => {
@@ -788,6 +825,9 @@ impl<B: Backing> Fs<B> {
         let (dir, parent_path) = self.open_dir(h.nodeid)?;
         let path = child_path(&parent_path, name);
         let writable = create.flags & sys::O_ACCMODE != sys::O_RDONLY;
+        if !writable && create.flags & sys::O_TRUNC != 0 {
+            return Err(sys::EINVAL);
+        }
         if let Some(&existing) = self.by_path.get(&path) {
             if self.has_writer(existing) && writable {
                 return Err(sys::EBUSY);
@@ -819,7 +859,7 @@ impl<B: Backing> Fs<B> {
         }
         // Creating or truncating changes the file, so the batch's intent opens before the backing
         // tree changes.
-        let operation = if tracked && writable && (!existed || truncating) {
+        let operation = if tracked && (!existed || truncating) {
             Some(self.capture.store.begin_operation(OperationKind::Write, &[&path], &[]).map_err(|_| sys::EIO)?)
         } else {
             None
@@ -849,8 +889,13 @@ impl<B: Backing> Fs<B> {
                 return Err(errno);
             }
         };
+        if !existed && tracked && B::fsync(dir.0, false).is_err() {
+            B::close(fd);
+            self.capture.fail_after_mutation(operation, OperationKind::Write, &[&path], "couldn't sync the new directory entry");
+            return Err(sys::EIO);
+        }
         let id = self.remember(path.clone(), &stat)?;
-        let batch = if writable {
+        let batch = if writable || operation.is_some() {
             Some(Batch { path, tracked, preimage_done: !existed || truncating, dirty: !existed || truncating, wrote: false, who, operation })
         } else {
             None
@@ -887,7 +932,8 @@ impl<B: Backing> Fs<B> {
         }
         let tracked_file = !directory
             && match B::stat_at(dir.0, name) {
-                Ok(stat) => is_regular(&stat) && self.capture.is_tracked(&path, false),
+                Ok(stat) if is_regular(&stat) && stat.nlink == 1 => self.capture.is_tracked(&path, false),
+                Ok(_) => return Err(sys::EOPNOTSUPP),
                 Err(errno) => return Err(errno),
             };
         if !tracked_file {
@@ -906,10 +952,14 @@ impl<B: Backing> Fs<B> {
             return Err(errno);
         }
         self.by_path.remove(&path);
-        let _ = B::fsync(dir.0, false);
+        if B::fsync(dir.0, false).is_err() {
+            self.capture.fail_after_mutation(Some(operation), OperationKind::Unlink, &[&path], "couldn't sync the unlink");
+            return Err(sys::EIO);
+        }
         let deletion = revision(Kind::Delete, &path, Some(preimage.digest), &who, Some(false));
         if self.commit(Some(operation), OperationKind::Unlink, &[preimage], &[deletion]).is_err() {
             self.capture.fail_after_mutation(Some(operation), OperationKind::Unlink, &[&path], "an unlink's history couldn't be recorded");
+            return Err(sys::EIO);
         }
         Ok(encode::finish(encode::begin(h.unique)))
     }
@@ -970,8 +1020,6 @@ impl<B: Backing> Fs<B> {
             }
             return Err(errno);
         }
-        let _ = B::fsync(from_dir.0, false);
-        let _ = B::fsync(to_dir.0, false);
 
         // The destination's old node, if any, no longer has a path. The source's node moves.
         self.by_path.remove(&to_path);
@@ -983,8 +1031,12 @@ impl<B: Backing> Fs<B> {
         }
 
         if let Some((operation, objects, revisions)) = operation {
-            if self.commit(Some(operation), OperationKind::Rename, &objects, &revisions).is_err() {
+            let synced = B::fsync(to_dir.0, false).and_then(|()| {
+                if h.nodeid == rename.new_parent { Ok(()) } else { B::fsync(from_dir.0, false) }
+            });
+            if synced.and_then(|()| self.commit(Some(operation), OperationKind::Rename, &objects, &revisions)).is_err() {
                 self.capture.fail_after_mutation(Some(operation), OperationKind::Rename, &[&from_path, &to_path], "a rename's history couldn't be recorded");
+                return Err(sys::EIO);
             }
         }
         Ok(encode::finish(encode::begin(h.unique)))
@@ -1027,7 +1079,10 @@ impl<B: Backing> Fs<B> {
         let flags = decode::parse_open(body).map_err(bad)?;
         let writable = flags & sys::O_ACCMODE != sys::O_RDONLY;
         if nodes::is_virtual(id) {
-            return self.open_past(h, writable);
+            return self.open_past(h, writable || flags & sys::O_TRUNC != 0);
+        }
+        if !writable && flags & sys::O_TRUNC != 0 {
+            return Err(sys::EINVAL);
         }
         if writable && self.has_writer(id) {
             return Err(sys::EBUSY);
@@ -1042,7 +1097,7 @@ impl<B: Backing> Fs<B> {
             access = sys::O_RDWR;
         }
         // Open without truncating first, so a file that turns out to be unsupported is left as it was.
-        let kept = access | (flags & (sys::O_APPEND | sys::O_DSYNC | sys::O_SYNC | sys::O_NOATIME | sys::O_NONBLOCK));
+        let kept = access | sys::O_NONBLOCK | (flags & (sys::O_APPEND | sys::O_DSYNC | sys::O_SYNC | sys::O_NOATIME));
         let fd = B::open_beneath(self.root_fd, &path, kept, 0)?;
         let stat = match B::fstat(fd) {
             Ok(it) => it,
@@ -1100,7 +1155,8 @@ impl<B: Backing> Fs<B> {
         self.capture.pin(digest);
         let fh = self.next_fh;
         self.next_fh += 1;
-        self.handles.insert(fh, Handle::Past { bytes, digest });
+        self.history.pin(h.nodeid);
+        self.handles.insert(fh, Handle::Past { node: h.nodeid, bytes, digest });
         let mut out = encode::begin(h.unique);
         // FOPEN_KEEP_CACHE: a revision's bytes never change.
         encode::push_open(&mut out, fh, 2);
@@ -1136,6 +1192,9 @@ impl<B: Backing> Fs<B> {
 
     fn write(&mut self, h: &InHeader, body: &[u8]) -> Reply {
         let write = decode::parse_write(body).map_err(bad)?;
+        if matches!(self.handles.get(&write.fh), Some(Handle::Past { .. })) {
+            return Err(sys::EROFS);
+        }
         let (fd, writable) = self.file_fd(write.fh)?;
         if !writable {
             return Err(sys::EBADF);
@@ -1182,7 +1241,12 @@ impl<B: Backing> Fs<B> {
     fn fsync(&mut self, h: &InHeader, body: &[u8]) -> Reply {
         let (fh, data_only) = decode::parse_fsync(body).map_err(bad)?;
         let (fd, _) = self.file_fd(fh)?;
-        B::fsync(fd, data_only)?;
+        if let Err(errno) = B::fsync(fd, data_only) {
+            if matches!(self.handles.get(&fh), Some(Handle::File { batch: Some(batch), .. }) if batch.tracked && batch.dirty) {
+                self.capture.suspended = true;
+            }
+            return Err(errno);
+        }
         self.capture_batch(fh).map_err(|_| sys::EIO)?;
         Ok(encode::finish(encode::begin(h.unique)))
     }
@@ -1191,9 +1255,13 @@ impl<B: Backing> Fs<B> {
     /// becomes a gap that `amber status` shows.
     fn release(&mut self, h: &InHeader, body: &[u8]) -> Reply {
         let fh = decode::parse_release(body).map_err(bad)?;
+        if !matches!(self.handles.get(&fh), Some(Handle::File { node, .. }) | Some(Handle::Past { node, .. }) if *node == h.nodeid) {
+            return Err(sys::EBADF);
+        }
         if self.capture_batch(fh).is_err() {
             let (path, operation) = self.batch_intent(fh);
-            self.capture.gap(operation, &[&path], "a file's last changes couldn't be recorded when it was closed");
+            self.capture.fail_after_mutation(operation, OperationKind::Write, &[&path],
+                "a file's last changes couldn't be recorded when it was closed");
         }
         self.close_handle(fh);
         Ok(encode::finish(encode::begin(h.unique)))
@@ -1208,39 +1276,59 @@ impl<B: Backing> Fs<B> {
                         *count = count.saturating_sub(1);
                         if *count == 0 {
                             self.writers.remove(&node);
+                            self.drop_lookups(node, 0);
                         }
                     }
                 }
             }
-            Some(Handle::Past { digest, .. }) => self.capture.unpin(&digest),
+            Some(Handle::Past { node, digest, .. }) => {
+                self.history.unpin(node);
+                self.capture.unpin(&digest);
+            }
+            Some(Handle::Dir { entries, .. }) => {
+                for (ino, _) in entries {
+                    self.history.unpin(ino);
+                }
+            }
             _ => {}
         }
     }
 
     fn opendir(&mut self, h: &InHeader) -> Reply {
         let id = h.nodeid;
-        let mut entries = vec![DirEntry { name: b".".to_vec(), kind: DT_DIR }, DirEntry { name: b"..".to_vec(), kind: DT_DIR }];
+        let mut entries = Vec::new();
         if nodes::is_virtual(id) {
             match self.history.resolve(id) {
                 Lookup::Dir => {}
                 Lookup::File(_) => return Err(sys::ENOTDIR),
                 Lookup::Missing => return Err(sys::ENOENT),
             }
-            for (name, _, is_dir) in self.history.list(id) {
-                entries.push(DirEntry { name, kind: if is_dir { DT_DIR } else { DT_REG } });
+            entries.push((id, DirEntry { name: b".".to_vec(), kind: DT_DIR }));
+            entries.push((self.history.parent(id), DirEntry { name: b"..".to_vec(), kind: DT_DIR }));
+            for (name, ino, is_dir) in self.history.list(id) {
+                entries.push((ino, DirEntry { name, kind: if is_dir { DT_DIR } else { DT_REG } }));
             }
         } else {
             let path = self.path_of(id)?;
             let dir = self.open_path(&path, sys::O_RDONLY | sys::O_DIRECTORY, 0)?;
-            entries.extend(B::read_dir(dir.0)?);
+            // Unknown backing identities use 0 until LOOKUP allocates an ID.
+            entries.push((id, DirEntry { name: b".".to_vec(), kind: DT_DIR }));
+            entries.push((if id == nodes::ROOT { id } else { 0 }, DirEntry { name: b"..".to_vec(), kind: DT_DIR }));
+            for entry in B::read_dir(dir.0)? {
+                let ino = self.by_path.get(&child_path(&path, &entry.name)).copied().unwrap_or(0);
+                entries.push((ino, entry));
+            }
             if id == nodes::ROOT {
-                entries.push(DirEntry { name: names::RESERVED.to_vec(), kind: DT_DIR });
+                entries.push((crate::history::TOP, DirEntry { name: names::RESERVED.to_vec(), kind: DT_DIR }));
             }
         }
-        // The listing is frozen at open, so offsets stay stable.
+        // Keep both names and inode numbers stable until RELEASEDIR, independent of GC.
+        for (ino, _) in &entries {
+            self.history.pin(*ino);
+        }
         let fh = self.next_fh;
         self.next_fh += 1;
-        self.handles.insert(fh, Handle::Dir { entries });
+        self.handles.insert(fh, Handle::Dir { node: id, entries });
         let mut out = encode::begin(h.unique);
         encode::push_open(&mut out, fh, 0);
         Ok(encode::finish(out))
@@ -1248,19 +1336,17 @@ impl<B: Backing> Fs<B> {
 
     fn readdir(&mut self, h: &InHeader, body: &[u8]) -> Reply {
         let read = decode::parse_read(body).map_err(bad)?;
-        let names: Vec<(Vec<u8>, u32)> = match self.handles.get(&read.fh) {
-            Some(Handle::Dir { entries }) => entries.iter().map(|entry| (entry.name.clone(), entry.kind)).collect(),
+        let entries = match self.handles.get(&read.fh) {
+            Some(Handle::Dir { node, entries }) if *node == h.nodeid => entries,
             _ => return Err(sys::EBADF),
         };
-        let parent_path = if nodes::is_virtual(h.nodeid) { None } else { self.nodes.get(&h.nodeid).map(|node| node.path.clone()) };
         let mut out = encode::begin(h.unique);
         let start = out.len();
         let limit = (read.size as usize).min(BUFFER_LEN);
         let mut index = read.offset as usize;
-        while index < names.len() {
-            let (name, kind) = &names[index];
-            let ino = self.entry_ino(h.nodeid, parent_path.as_deref(), name);
-            if !encode::push_dirent(&mut out, start, limit, ino, index as u64 + 1, *kind, name) {
+        while index < entries.len() {
+            let (ino, entry) = &entries[index];
+            if !encode::push_dirent(&mut out, start, limit, *ino, index as u64 + 1, entry.kind, &entry.name) {
                 break;
             }
             index += 1;
@@ -1268,26 +1354,11 @@ impl<B: Backing> Fs<B> {
         Ok(encode::finish(out))
     }
 
-    /// The `d_ino` of a listed name: its node's ID if it has one, and otherwise a placeholder. A host
-    /// inode number is never shown.
-    fn entry_ino(&mut self, dir: u64, dir_path: Option<&[u8]>, name: &[u8]) -> u64 {
-        if name == b"." {
-            return dir;
-        }
-        if name == b".." {
-            return if nodes::is_virtual(dir) { self.history.parent(dir) } else { u64::MAX };
-        }
-        if nodes::is_virtual(dir) || (dir == nodes::ROOT && name == names::RESERVED) {
-            return self.history.lookup(dir, name).map(|(id, _)| id).unwrap_or(u64::MAX);
-        }
-        match dir_path {
-            Some(path) => self.by_path.get(&child_path(path, name)).copied().unwrap_or(u64::MAX),
-            None => u64::MAX,
-        }
-    }
-
     fn releasedir(&mut self, h: &InHeader, body: &[u8]) -> Reply {
         let fh = decode::parse_release(body).map_err(bad)?;
+        if !matches!(self.handles.get(&fh), Some(Handle::Dir { node, .. }) if *node == h.nodeid) {
+            return Err(sys::EBADF);
+        }
         self.close_handle(fh);
         Ok(encode::finish(encode::begin(h.unique)))
     }

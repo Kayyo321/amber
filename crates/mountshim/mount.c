@@ -4,11 +4,11 @@
  * hands back the /dev/fuse descriptor over a socket pair. Starting a process and receiving a descriptor
  * are the two things Rattle's std can't do yet, so they live here too.
  *
- * Contract of both functions, which the daemon's `extern "C"` block repeats:
+ * Contract of the four functions, which the daemon's `extern "C"` block repeats:
  *   - `target`, and `source` where there is one, point to their `_len` readable bytes, the last of which is
  *     the only NUL.
  *   - The function reads only those bytes, writes no memory that the caller can see, keeps no pointer,
- *     and returns 0 on success or minus Linux's error number. It never returns a positive number.
+ *     and returns a negative errno on failure. On success only helper mount returns an fd, the rest return zero.
  *   - amber_mount and amber_umount make exactly one system call, mount(2) or umount2(2), apart from what
  *     snprintf needs. amber_helper_mount and amber_helper_umount start the helper and wait for it, and
  *     amber_helper_mount returns a descriptor that the caller then owns.

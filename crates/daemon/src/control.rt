@@ -4,6 +4,8 @@
 //! publication or a history open. A client that is slow to send its line is dropped after a few
 //! seconds, since the mount waits while it is served.
 
+#![dialect(Rust)]
+
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -101,13 +103,11 @@ pub fn ask(state_fd: u32, request: Request) -> Option<(Vec<Vec<u8>>, u8)> {
     stream.write_all(&control::encode_request(request)).ok()?;
     let mut reply = Vec::new();
     stream.read_to_end(&mut reply).ok()?;
-    let mut lines = Vec::new();
-    for line in reply.split(|byte| *byte == b'\n') {
-        if let Some(code) = control::parse_end(line) {
-            return Some((lines, code));
-        }
-        lines.push(line.to_vec());
+    // A pathname may contain a newline. Only the last complete line is a status.
+    if reply.pop() != Some(b'\n') {
+        return Some((Vec::new(), 1));
     }
-    // The daemon stopped partway, which `amber status` will show.
-    Some((lines, 1))
+    let mut lines: Vec<Vec<u8>> = reply.split(|byte| *byte == b'\n').map(|line| line.to_vec()).collect();
+    let code = lines.pop().and_then(|line| control::parse_end(&line)).unwrap_or(1);
+    Some((lines, code))
 }

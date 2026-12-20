@@ -19,10 +19,9 @@ pub fn unreferenced(objects: &[Object], roots: &[Digest]) -> Vec<Digest>
 {
     let mut sorted_roots = roots.to_vec();
     sorted_roots.sort();
-    sorted_roots.dedup();
     let mut out = Vec::new();
     for object in objects {
-        if sorted_roots.binary_search(&object.digest).is_err() {
+        if let Err(_) = sorted_roots.binary_search(&object.digest) {
             out.push(object.digest);
         }
     }
@@ -60,7 +59,7 @@ pub fn plan_cap(holders: &[Holder], objects: &[Object], max_bytes: u64) -> CapPl
     let mut counts: Vec<(Digest, u64)> = Vec::new();
     for holder in holders {
         match counts.iter_mut().find(|(digest, _)| *digest == holder.digest) {
-            Some(entry) => entry.1 += 1,
+            Some(entry) => entry.1 = entry.1.checked_add(1).unwrap(),
             None => counts.push((holder.digest, 1)),
         }
     }
@@ -75,9 +74,9 @@ pub fn plan_cap(holders: &[Holder], objects: &[Object], max_bytes: u64) -> CapPl
         }
         drop.push(holder.id);
         if let Some(entry) = counts.iter_mut().find(|(digest, _)| *digest == holder.digest) {
-            entry.1 -= 1;
+            entry.1 = entry.1.checked_sub(1).unwrap();
             if entry.1 == 0 {
-                kept_bytes -= size_of(&holder.digest);
+                kept_bytes = kept_bytes.checked_sub(size_of(&holder.digest)).unwrap();
             }
         }
     }

@@ -4,8 +4,9 @@ load("@rules_cc//cc:cc_library.bzl", "cc_library")
 # which Rattle's std can't do yet. With the SQLite shim, it is the only C
 # that the daemon links. See mount.c for each function's contract.
 cc_library(
-    name = "mountshim",
+    name = "mountshim_static",
     srcs = ["mount.c"],
+    linkstatic = True,
     copts = ["-std=c11", "-Wall", "-Wextra", "-Werror"],
     visibility = ["//visibility:public"],
 )

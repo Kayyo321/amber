@@ -1,14 +1,14 @@
 /*
- * Amber's SQLite shim: one connection per process and a small table of prepared statements, behind
+ * Amber's SQLite shim: one connection per thread and a small table of prepared statements, behind
  * functions that take only numbers and (pointer, length) pairs, as Rattle passes a slice.
  *
- * Contract of every function, which crates/daemon/src/sqlite.rs repeats:
+ * Contract of every function, which crates/daemon/src/sqlite.rt repeats:
  *   - A slice argument points to that many readable bytes (or writable, for `out`), and the function
  *     reads or writes only those bytes and keeps no pointer to them after it returns.
- *   - A statement handle is a small number from amber_db_prepare. A handle that isn't live gives
- *     SQLITE_MISUSE (21), as a negative number.
- *   - An error is minus SQLite's result code. No function aborts or longjmps.
- *   - Only the daemon's thread calls these, one at a time.
+ *   - An invalid statement handle gives -SQLITE_MISUSE except for column getters,
+ *     which return their NULL sentinel. Integer getters return 0 for a missing value.
+ *   - Status errors are negative SQLite result codes. No function aborts or longjmps.
+ *   - Calls on separate threads use disjoint handles and connections.
  */
 #include <sqlite3.h>
 #include <stddef.h>
@@ -17,8 +17,8 @@
 
 #define MAX_STATEMENTS 64
 
-static sqlite3 *db;
-static sqlite3_stmt *statements[MAX_STATEMENTS];
+static _Thread_local sqlite3 *db;
+static _Thread_local sqlite3_stmt *statements[MAX_STATEMENTS];
 
 static int fail(int code) { return code > 0 ? -code : -SQLITE_ERROR; }
 
@@ -33,12 +33,13 @@ static int is_string(const char *text, size_t len) {
     return len > 0 && text[len - 1] == '\0' && memchr(text, '\0', len) == text + len - 1;
 }
 
-/* Opens or creates the database at `path`, which ends with its only NUL. */
-int amber_db_open(const char *path, size_t path_len) {
+/* Opens a NUL-terminated path read-only unless writable requests read/write and creation. */
+int amber_db_open(const char *path, size_t path_len, int writable) {
     if (db != NULL || !is_string(path, path_len)) {
         return -SQLITE_MISUSE;
     }
-    int code = sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, NULL);
+    int flags = writable ? SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE : SQLITE_OPEN_READONLY;
+    int code = sqlite3_open_v2(path, &db, flags | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_NOFOLLOW, NULL);
     if (code != SQLITE_OK) {
         sqlite3_close(db);
         db = NULL;
@@ -63,7 +64,7 @@ int amber_db_close(void) {
 
 /* Runs SQL with no results, which may be several statements. `sql` is exactly `sql_len` bytes. */
 int amber_db_exec(const char *sql, size_t sql_len) {
-    if (db == NULL) {
+    if (db == NULL || sql_len > 1000000) {
         return -SQLITE_MISUSE;
     }
     const char *at = sql;
@@ -146,21 +147,21 @@ int amber_db_step(int handle) {
 /* Columns count from 0. A NULL reads as 0. */
 int64_t amber_db_column_int(int handle, int column) {
     sqlite3_stmt *statement = live(handle);
-    if (statement == NULL) return 0;
+    if (statement == NULL || column < 0 || column >= sqlite3_data_count(statement)) return 0;
     return sqlite3_column_int64(statement, column);
 }
 
 /* The column's size in bytes, or -1 if it is NULL. */
 int64_t amber_db_column_size(int handle, int column) {
     sqlite3_stmt *statement = live(handle);
-    if (statement == NULL || sqlite3_column_type(statement, column) == SQLITE_NULL) return -1;
+    if (statement == NULL || column < 0 || column >= sqlite3_data_count(statement) || sqlite3_column_type(statement, column) == SQLITE_NULL) return -1;
     return sqlite3_column_bytes(statement, column);
 }
 
 /* Copies up to `out_len` bytes of a BLOB or TEXT column and returns its whole size, or -1 if NULL. */
 int64_t amber_db_column_blob(int handle, int column, uint8_t *out, size_t out_len) {
     sqlite3_stmt *statement = live(handle);
-    if (statement == NULL || sqlite3_column_type(statement, column) == SQLITE_NULL) return -1;
+    if (statement == NULL || column < 0 || column >= sqlite3_data_count(statement) || sqlite3_column_type(statement, column) == SQLITE_NULL) return -1;
     const void *bytes = sqlite3_column_blob(statement, column);
     int size = sqlite3_column_bytes(statement, column);
     size_t copied = (size_t)size < out_len ? (size_t)size : out_len;
@@ -176,6 +177,7 @@ int amber_db_finalize(int handle) {
     return code == SQLITE_OK ? 0 : fail(code);
 }
 
+/* Last inserted row id or number changed on this connection, or zero if closed. */
 int64_t amber_db_last_id(void) { return db == NULL ? 0 : sqlite3_last_insert_rowid(db); }
 
 int64_t amber_db_changes(void) { return db == NULL ? 0 : sqlite3_changes64(db); }

@@ -36,6 +36,7 @@ start() {
         mountpoint -q "$mnt" && return 0
         sleep 0.1
     done
+    cat "$work/daemon.log" >&2
     return 1
 }
 stop() {
@@ -139,7 +140,7 @@ exec 3>&-
 name=$(printf 'caf\xe9.txt')
 printf 'latin-1\n' > "$mnt/$name"
 check "keeps a non-UTF-8 name as bytes" test "$(cat "$(latest "by-file/children/$name/revisions")")" = latin-1
-check "lists a non-UTF-8 name" bash -c "ls '$mnt/.amber/by-file/children' | grep -q 'caf'"
+check "lists a non-UTF-8 name" bash -c "ls '$mnt/.amber/by-file/children' | grep 'caf' >/dev/null"
 printf 'file\n' > "$mnt/shape"
 rm "$mnt/shape"
 mkdir "$mnt/shape"
@@ -161,11 +162,16 @@ mkdir -p "$state/objects/01/23"
 printf 'queued' > "$state/objects/01/23/$digest.zst"
 sql "INSERT INTO deletion_queue (digest) VALUES (x'$digest')"
 printf 'stale' > "$state/objects/01/23/.tmp-stale"
+orphan=0123aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+printf 'published without metadata' > "$state/objects/01/23/$orphan.zst"
+printf 'recent' > "$state/objects/01/23/.tmp-recent"
 touch -d '2 days ago' "$state/objects/01/23/.tmp-stale"
 check "replays a queued deletion" "$amber" gc --state "$state"
 check "removes the queued object" test ! -e "$state/objects/01/23/$digest.zst"
 check "empties the deletion queue" test "$(sql 'SELECT count(*) FROM deletion_queue')" = 0
 check "removes a stale temp file" test ! -e "$state/objects/01/23/.tmp-stale"
+check "reclaims a final object without a metadata row" test ! -e "$state/objects/01/23/$orphan.zst"
+check "respects the grace interval on restart" test -e "$state/objects/01/23/.tmp-recent"
 check "keeps a revision from the future through collection" test "$(sql "SELECT count(*) FROM revisions WHERE path = x'6675747572652e747874'")" = "$future"
 
 start
@@ -192,11 +198,56 @@ kill "$writer" 2>/dev/null || true
 wait "$writer" 2>/dev/null || true
 umount -l "$mnt" 2>/dev/null || true
 check "keeps the live bytes after a crash" test "$(cat "$backing/crash.txt")" = unsaved
-check "reports the unrecorded batch as pending recovery" bash -c "'$amber' status --state '$state' | grep -q '^pending recovery: [1-9]'"
+check "reports the unrecorded batch as pending recovery" bash -c "'$amber' status --state '$state' | grep '^pending recovery: [1-9]' >/dev/null"
 gaps_before=$("$amber" status --state "$state" | sed -n 's/^known history gaps: //p' || true)
 start
-check "turns the unrecorded batch into a gap" bash -c "'$amber' status --state '$state' | grep -q '^known history gaps: $((gaps_before + 1))'"
+check "turns the unrecorded batch into a gap" bash -c "'$amber' status --state '$state' | grep '^known history gaps: $((gaps_before + 1))' >/dev/null"
 stop
+
+# Refuse inconsistent deletion work and corrupt history before touching live files.
+refused() {
+    local code=0
+    "$@" >"$work/refused.log" 2>&1 || code=$?
+    [ "$code" = 1 ]
+}
+digest=$(sql "SELECT lower(hex(object)) FROM revisions WHERE object IS NOT NULL LIMIT 1")
+object="$state/objects/${digest:0:2}/${digest:2:2}/$digest.zst"
+sql "INSERT INTO deletion_queue VALUES (x'$digest')"
+check "refuses a queue entry for a still-referenced object" refused "$amber" gc --state "$state"
+check "leaves the referenced object intact" test -s "$object"
+sql "DELETE FROM deletion_queue WHERE digest = x'$digest'"
+mv "$object" "$work/good"
+printf 'bad frame' >"$object"
+check "detects a corrupt referenced object" refused "$amber" gc --state "$state"
+check "corrupt history leaves live data alone" test "$(cat "$backing/crash.txt")" = unsaved
+mv "$work/good" "$object"
+check "collects after the object is restored" "$amber" gc --state "$state" --grace 0
+check "removes the temp with zero grace" test ! -e "$state/objects/01/23/.tmp-recent"
+
+# Simulate SQLite refusing publication after the backing change. The caller must
+# see failure, and the original bytes must stay rooted until recovery.
+printf 'preimage\n' >"$backing/fault.txt"
+sql "CREATE TRIGGER fail_history BEFORE INSERT ON revisions WHEN NEW.kind=3 BEGIN SELECT RAISE(ABORT,'injected'); END"
+start
+check "reports a failed deletion commit" refused rm "$mnt/fault.txt"
+check "does not pretend the unlink was rolled back" test ! -e "$backing/fault.txt"
+check "suspends tracked changes after a failed commit" refused bash -c "echo no > '$mnt/blocked.txt'"
+check "keeps the uncommitted deletion preimage" test "$(sql 'SELECT count(*) FROM intent_refs')" -gt 0
+stop
+sql "DROP TRIGGER fail_history"
+check "recovers and validates preimages after commit failure" "$amber" gc --state "$state"
+
+# Test the format check against a real DELETE-mode database owned by another application.
+mkdir -m 700 "$work/foreign"
+touch "$work/foreign/lock"
+python3 -c "import sqlite3; sqlite3.connect('$work/foreign/amber.db').execute('CREATE TABLE foreign_data (v)')"
+check "refuses an unrecognized database" refused "$amber" gc --state "$work/foreign"
+check "does not change another database's journal or tables" python3 -c "
+import sqlite3
+db = sqlite3.connect('$work/foreign/amber.db')
+assert db.execute('PRAGMA journal_mode').fetchone() == ('delete',)
+assert db.execute('SELECT name FROM sqlite_schema').fetchall() == [('foreign_data',)]
+"
 
 # Without CAP_SYS_ADMIN the daemon mounts through fusermount3. This part needs the helper, setpriv and
 # a /dev/fuse that ordinary users may open, as distributions ship it.

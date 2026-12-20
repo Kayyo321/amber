@@ -3,15 +3,21 @@
 
 use crate::{MAJOR, MAX_WRITE, MINOR, OUT_HEADER_LEN};
 
-pub fn push_u16(out: &mut Vec<u8>, value: u16) {
+pub fn push_u16(out: &mut Vec<u8>, value: u16)
+    ensures { length out.new ≡ length out.old + 2 }
+{
     out.extend_from_slice(&value.to_le_bytes());
 }
 
-pub fn push_u32(out: &mut Vec<u8>, value: u32) {
+pub fn push_u32(out: &mut Vec<u8>, value: u32)
+    ensures { length out.new ≡ length out.old + 4 }
+{
     out.extend_from_slice(&value.to_le_bytes());
 }
 
-pub fn push_u64(out: &mut Vec<u8>, value: u64) {
+pub fn push_u64(out: &mut Vec<u8>, value: u64)
+    ensures { length out.new ≡ length out.old + 8 }
+{
     out.extend_from_slice(&value.to_le_bytes());
 }
 
@@ -26,6 +32,7 @@ pub fn begin(unique: u64) -> Vec<u8> {
 
 /// Writes the reply's length into its header.
 pub fn finish(mut out: Vec<u8>) -> Vec<u8> {
+    assert!(out.len() >= OUT_HEADER_LEN && out.len() <= u32::MAX as usize);
     let len = (out.len() as u32).to_le_bytes();
     out[0] = len[0];
     out[1] = len[1];
@@ -38,7 +45,7 @@ pub fn finish(mut out: Vec<u8>) -> Vec<u8> {
 pub fn error(unique: u64, errno: i32) -> Vec<u8> {
     let mut out = Vec::new();
     push_u32(&mut out, OUT_HEADER_LEN as u32);
-    push_u32(&mut out, 0u32.wrapping_sub(errno as u32));
+    push_u32(&mut out, 0u32.wrapping_sub(errno.unsigned_abs()));
     push_u64(&mut out, unique);
     out
 }
@@ -170,11 +177,7 @@ pub fn push_init(out: &mut Vec<u8>, kernel_flags: u32, max_readahead: u32)
     push_u32(out, 1);
     push_u16(out, 0);
     push_u16(out, 0);
-    let mut i = 0;
-    while i < 8 {
-        push_u32(out, 0);
-        i += 1;
-    }
+    out.extend_from_slice(&[0u8; 32]);
 }
 
 /// The reply to an INIT from a kernel with a newer major version: only our major, so it asks again.
@@ -184,9 +187,11 @@ pub fn push_init_major_only(out: &mut Vec<u8>) {
 }
 
 /// The size of a `fuse_dirent` with a name of `name_len` bytes, padded to 8.
-pub fn dirent_len(name_len: usize) -> usize {
-    let unpadded = 24 + name_len;
-    (unpadded + 7) / 8 * 8
+pub fn dirent_len(name_len: usize) -> usize
+    ensures { result ≡ 24 + name_len + (8 - name_len % 8) % 8 }
+{
+    assert!(name_len <= u32::MAX as usize);
+    24 + name_len + (8 - name_len % 8) % 8
 }
 
 /// Appends one `fuse_dirent` unless the body would pass `limit` bytes. Returns whether it did.
@@ -196,9 +201,10 @@ pub fn push_dirent(out: &mut Vec<u8>, body_start: usize, limit: usize, ino: u64,
     requires { body_start ≤ length out.old }
     ensures bounded { length out.old - body_start ≤ limit → length out.new - body_start ≤ limit }
     ensures refused { result ≡ false → out.new ≡ out.old }
+    ensures grows { length out.old ≤ length out.new }
 {
-    let size = dirent_len(name.len());
-    if out.len() - body_start + size > limit {
+    let used = out.len() - body_start;
+    if name.len() > u32::MAX as usize || used > limit || dirent_len(name.len()) > limit - used {
         return false;
     }
     push_u64(out, ino);
@@ -206,9 +212,8 @@ pub fn push_dirent(out: &mut Vec<u8>, body_start: usize, limit: usize, ino: u64,
     push_u32(out, name.len() as u32);
     push_u32(out, kind);
     out.extend_from_slice(name);
-    while (out.len() - body_start) % 8 != 0 {
-        out.push(0);
-    }
+    let padding = (8 - name.len() % 8) % 8;
+    out.extend_from_slice((&[0u8; 8][..]).split_at(padding).0);
     true
 }
 
@@ -267,7 +272,7 @@ mod tests {
         let mut reply = begin(3);
         push_write(&mut reply, 5);
         let reply = finish(reply);
-        assert!(reply[0] == 24 && reply.len() == 24);
+        assert!(reply.len() == 24 && reply[0] == 24);
     }
 
     #[test]

@@ -21,7 +21,7 @@ pub struct Candidate {
 
 /// Which tier and bucket a revision falls in, or `None` if it is younger than 24 hours.
 fn bucket(time_ns: i64, now_ns: i64) -> Option<(u8, i64)> {
-    let age = if time_ns > now_ns { 0 } else { now_ns - time_ns };
+    let age = if time_ns > now_ns { 0 } else { now_ns.saturating_sub(time_ns) };
     if age < DAY {
         None
     } else if age < 7 * DAY {
@@ -39,7 +39,7 @@ fn bucket(time_ns: i64, now_ns: i64) -> Option<(u8, i64)> {
 pub fn plan(candidates: &[Candidate], now_ns: i64, protected: &[u64]) -> Vec<u64>
     ensures protected { (id : ℕ) → specs.member id protected.now ≡ true → specs.member id result ≡ true }
 {
-    let mut keep: Vec<u64> = protected.to_vec();
+    let mut keep: Vec<u64> = Vec::new();
     // (path, tier, bucket, time, id) for those in a bucket.
     let mut bucketed: Vec<(Vec<u8>, u8, i64, i64, u64)> = Vec::new();
     for candidate in candidates {
@@ -61,6 +61,7 @@ pub fn plan(candidates: &[Candidate], now_ns: i64, protected: &[u64]) -> Vec<u64
         }
         i += 1;
     }
+    keep.extend_from_slice(protected);
     keep.sort();
     keep.dedup();
     keep

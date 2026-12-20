@@ -5,4 +5,5 @@ module(name = "amber")
 # Rattle has no registry release. Point Bazel at a checkout of anthropics/rattle at the commit in
 # RATTLE_COMMIT, with `common --override_module=rattle=/path/to/rattle/rattle` in user.bazelrc.
 bazel_dep(name = "rattle")
+bazel_dep(name = "rules_cc", version = "0.2.18")
 bazel_dep(name = "rules_shell", version = "0.8.0")

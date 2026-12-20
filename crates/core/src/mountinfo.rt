@@ -44,8 +44,12 @@ pub fn find_source(table: &[u8], mountpoint: &[u8], fstype: &[u8]) -> Option<Vec
         if separator + 2 >= fields.len() {
             continue;
         }
-        if unescape(fields[4]) == mountpoint && fields[separator + 1] == fstype {
-            found = Some(unescape(fields[separator + 2]));
+        if unescape(fields[4]) == mountpoint {
+            found = if fields[separator + 1] == fstype {
+                Some(unescape(fields[separator + 2]))
+            } else {
+                None
+            };
         }
     }
     found
@@ -61,6 +65,12 @@ mod tests {
         assert!(unescape(b"/a\\04") == b"/a\\04".to_vec());
         assert!(unescape(b"/a\\9xx") == b"/a\\9xx".to_vec());
         assert!(unescape(b"\\") == b"\\".to_vec());
+    }
+
+    #[test]
+    fn a_different_mount_can_hide_amber() {
+        let table = b"22 1 0:60 / /mnt rw - fuse.amber /state rw\n23 22 0:61 / /mnt rw - tmpfs tmpfs rw\n";
+        assert!(find_source(table, b"/mnt", FSTYPE).is_none());
     }
 
     #[test]

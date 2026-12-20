@@ -1,0 +1,31 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from native.List use elements, lengths
+from std.List use all, append-nil, append_assoc
+from Rattle.amber.crate.needs use sys-poll_two-poll-requires-clause-buffer_1_form-goal, sys-terminated-loop-byte-init-goal, sys-terminated-loop-byte-preserved-goal
+from RattleSpecs.SystemCalls use next_entry, no_entries
+from Rattle.core.specs.Lemmas.Lists use all-append
+from Rattle.std.specs.System.Linux use ends_at_first_zero
+from RattleGenerated.Prelude use List, [], true, ltb, refl, ℕ, ◌++◌, ◌∷◌, ◌≡◌
+from Prim.Native.Nat use zero, suc
+
+pub terminated : (text : List ℕ) → all text (ltb 0) ≡ true → ends_at_first_zero (text ++ [ 0 ]) ≡ true
+unfolding all
+terminated [] _ = refl
+terminated (zero ∷ _) impossible = absurd (grind only impossible)
+terminated (suc _ ∷ t) ok = terminated t (grind only ok)
+
+pub ruleset default_tactic = (auto, with_elements, elements, lengths, append-nil, append_assoc, all-append, terminated)
+
+pub sys-poll_two-poll-requires-clause-buffer_1_form {𝓁} : sys-poll_two-poll-requires-clause-buffer_1_form-goal {𝓁}
+sys-poll_two-poll-requires-clause-buffer_1_form known = next_entry (next_entry no_entries)
+
+pub sys-terminated-loop-byte-init {𝓁} : sys-terminated-loop-byte-init-goal {𝓁}
+unfolding all
+sys-terminated-loop-byte-init known = grind (default_tactic)
+
+pub sys-terminated-loop-byte-preserved {𝓁} : sys-terminated-loop-byte-preserved-goal {𝓁}
+unfolding all
+sys-terminated-loop-byte-preserved known = grind (default_tactic)

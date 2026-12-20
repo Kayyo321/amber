@@ -18,7 +18,7 @@ pub const GFS2: u64 = 0x0116_1970;
 pub const LUSTRE: u64 = 0x0bd0_0bd0;
 pub const FUSE: u64 = 0x6573_5546;
 
-const NETWORK: [u64; 13] = [NFS, SMB, CIFS, SMB2, CEPH, AFS, KAFS, CODA, V9FS, NCP, OCFS2, GFS2, LUSTRE];
+const NETWORK: [u64; 12] = [SMB, CIFS, SMB2, CEPH, AFS, KAFS, CODA, V9FS, NCP, OCFS2, GFS2, LUSTRE];
 
 #[derive(Clone, Copy)]
 pub enum Refusal {
@@ -35,6 +35,9 @@ pub fn refusal(magic: u64) -> Option<Refusal>
 {
     if magic == FUSE {
         return Some(Refusal::Fuse);
+    }
+    if magic == NFS {
+        return Some(Refusal::Network);
     }
     for kind in NETWORK {
         if kind == magic {

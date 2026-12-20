@@ -1,6 +1,6 @@
 # Amber v1 specification
 
-Amber is a design for a Linux versioning filesystem built with [Rattle](https://github.com/anthropics/rattle). This is the v1 specification, not a claim that mounting, crash recovery, or proofs are implemented.
+Amber is a design for a Linux versioning filesystem built with [Rattle](https://github.com/anthropics/rattle). This document specifies v1. [Building and running](building.md) describes the proof boundary and test commands.
 
 ## 1. Overview, goals, and non-goals
 
@@ -15,7 +15,7 @@ Amber mounts a separate view of an existing backing directory. The backing files
 
 ### Backing-directory safety invariant
 
-Unmount must never require replaying or exporting the CAS to recover the live tree. All successful live writes go to the ordinary backing filesystem. State and mountpoint must be distinct from and outside the backing tree, with no overlaps among the three. Refuse a real root `.amber` rather than hiding it. State is private to the mounting user and must not be reachable through the mount. A lost or corrupt state directory can lose history, but must not make live files unreadable in the backing filesystem.
+Unmount must never require replaying or exporting the CAS to recover the live tree. All successful live writes go to the ordinary backing filesystem. State and mountpoint must be distinct from and outside the backing tree, with no overlaps among the three. Refuse a real root `.amber` rather than hiding it. Check the resolved parent of each missing state component before creating it, then sync that parent. State is private to the mounting user and must not be reachable through the mount. A lost or corrupt state directory can lose history, but must not make live files unreadable in the backing filesystem.
 
 ## 2. Language and verification boundary (Rattle)
 
@@ -28,7 +28,7 @@ Amber is written in Anthropic's Rattle:
 - Primary `--proved` target: x86-64 Linux
 - No Cargo, no crates.io
 
-Pin the compiler, proof kernel, and Linux target in the build and CI before claiming verification. Local unproved builds are not proof evidence. CI must run the proved target and list the named contracts that passed.
+Use the compiler and proof kernel from `RATTLE_COMMIT` on x86-64 Linux. The daemon and glob tables use Rattle’s Rust dialect with checked indexing. The syscall wrappers and planner contracts use plain Rattle. Local unproved builds are not proof evidence. CI must run the proved target and list the named contracts that passed.
 
 ### Proof scope and assumptions
 
@@ -77,7 +77,8 @@ Intercept the root component `.amber` at lookup, directory enumeration, and ever
 - A dirty handle represents a batch, not one revision per write syscall. Successful `write` means the backing write succeeded, not that history or data reached stable storage. On `fsync`, sync backing bytes and publish that tracked batch before reporting success; repeated sync without new writes is idempotent. Capture at the first eligible `flush` and at `release` as a last resort; `release` errors cannot be relied on to reach the caller. Multiple flushes are possible, so use dirty generations. Honor sync-open flags or reject them explicitly until implemented. A nonreportable capture error must surface in `status` as degraded history, not disappear.
 - Capture the actual preimage before a destructive operation: first tracked write or truncate to an existing file, unlink, and rename over an existing tracked destination. For replacement, record the destination preimage and resulting destination bytes as distinct transitions when they differ. An existing file may have no prior revision. An unchanged save may omit its duplicate content revision, but never omit an actual pathname change or deletion.
 - For tracked destructive operations, durably record an operation intent (including required preimage refs) before backing mutation. A pre-mutation history failure blocks the operation. After success, publish only observed, stable postimages in an ordered metadata transaction; sync affected backing files/directories at the appropriate durable boundary. If a later step fails, do not claim the mutation was rolled back. Preserve the unresolved intent, report the failure where possible, and suspend further tracked mutations until recovery can settle it or explicitly record a gap.
-- The backing tree, CAS, and SQLite are separate persistence domains. After a crash, reconcile incomplete intents before mounting read-write; a proven completed outcome may be published idempotently, otherwise record a visible gap without inferring a historical event from current bytes alone. Never advance the history boundary on an unresolved operation. Document process-crash and sudden-power-loss guarantees separately against the supported storage assumptions.
+- The backing tree, CAS, and SQLite are separate persistence domains. A tracked truncate syncs the file, creation and unlink sync the parent, and rename syncs the moved file and both affected parents before publishing history. A failed post-mutation sync or commit must remain visible as an intent or gap. After a crash, reconcile incomplete intents before mounting read-write; a proven completed outcome may be published idempotently, otherwise record a visible gap without inferring a historical event from current bytes alone. Never advance the history boundary on an unresolved operation. Document process-crash and sudden-power-loss guarantees separately against the supported storage assumptions.
+- After process death, an open intent can survive even when the operation never reached the backing tree. After sudden power loss, unsynced live writes may also be lost. Durable acknowledgments depend on the storage stack honoring file and directory syncs and SQLite FULL commits.
 - A batch with changes not yet captured is an open intent from its first change (or its creation) until its bytes are recorded. If the daemon stops in between, the next mount records a gap for that file instead of leaving history silently short.
 - Capture reads at most 64 MiB of one file. A larger file's change goes through, and history records a gap that names it instead of its bytes; `amber status` lists recent gaps. Files that hit the limit stop being captured until they are reopened.
 
@@ -102,19 +103,19 @@ Objects are named by **BLAKE3**, implemented in pure Rattle. The digest is 32 by
         <64-hex-blake3>.zst
 ```
 
-`aa` and `bb` are the first two bytes of the digest. `lock` holds the exclusive `flock` that keeps a second daemon off the same state. `control` is the mounted daemon's Unix socket, mode `0600`, which `amber gc`, `amber status` and `amber unmount` use while it runs; the daemon removes it when it exits, and the next daemon replaces a stale one under the lock. The mount's source in the mount table is the state directory, which is how `amber unmount --mountpoint` finds `control`. Default `<amber-state>` is `$XDG_STATE_HOME/amber/<id>` (or `$HOME/.local/state/amber/<id>`), where `<id>` is the first 32 hex characters of the BLAKE3 digest of the canonical backing path, with stored backing identity checked on every mount. That identity is the backing directory's filesystem ID from `statfs` and its inode number, kept in `meta` with the path it was mounted from. Another directory is refused, naming the tree that the state belongs to; the same directory at a new path is accepted and its path updated. The mount also refuses a backing tree or state on a network filesystem (NFS, SMB/CIFS, Ceph, AFS, Coda, 9p, NCP, OCFS2, GFS2, Lustre) or on FUSE, and makes a state directory that others can read private (`0700`), or refuses it if another user owns it. `--state DIR` overrides it. State never lives inside the backing tree.
+`aa` and `bb` are the first two bytes of the digest. The daemon holds exclusive advisory locks on both the backing root directory and the state file `lock` for its lifetime. This also excludes a second daemon using a different state for the same backing directory. `control` is the mounted daemon's Unix socket, mode `0600`, which `amber gc`, `amber status` and `amber unmount` use while it runs; the daemon removes it when it exits, and the next daemon replaces a stale one under the lock. The mount's source in the mount table is the state directory, which is how `amber unmount --mountpoint` finds `control`. Default `<amber-state>` is `$XDG_STATE_HOME/amber/<id>` (or `$HOME/.local/state/amber/<id>`), where `<id>` is the first 32 hex characters of the BLAKE3 digest of the canonical backing path, with stored backing identity checked on every mount. That identity is the backing directory's filesystem ID from `statfs` and its inode number, kept in `meta` with the path it was mounted from. Another directory is refused, naming the tree that the state belongs to; the same directory at a new path is accepted and its path updated. The mount also refuses a backing tree or state on a network filesystem (NFS, SMB/CIFS, Ceph, AFS, Coda, 9p, NCP, OCFS2, GFS2, Lustre) or on FUSE, and makes a state directory that others can read private (`0700`), or refuses it if another user owns it. `--state DIR` overrides it. State never lives inside the backing tree.
 
 ### Object format and publication
 
 Use one canonical encoding in v1: zstd level 3, including for already compressed inputs. Compression heuristics may be revisited only with a versioned, self-describing format; identical bytes must not acquire different encodings based on their filename. The `.zst` suffix therefore means zstd. Hash and size describe uncompressed content. Verify length and digest before exposing recovered content; bound decoding and never treat a missing or invalid object as an empty file.
 
-Create a unique temp file in the final shard, write and sync it, publish without replacing an existing object, then sync the shard and any newly created ancestor directory entries. Before reusing an existing object, validate that it matches the referenced content. Publish the durable object before committing a new metadata reference. Initialization must durably establish the state directories. Startup handles abandoned temps and unreferenced finals; do not delete an in-flight publication.
+Create a unique temp file in the final shard, write and sync it, publish without replacing an existing object, then sync the shard and any newly created ancestor directory entries. Before reusing an existing object, validate that it matches the referenced content. Publish the durable object before committing a new metadata reference. Initialization must durably establish the state directories. Under the state lock, recovery and GC queue canonical final objects absent from the index for durable deletion. The grace interval applies to abandoned temporary files only and defaults to 3,600 seconds. Refuse to initialize a new index over a nonempty object store. A queue entry that conflicts with an indexed object is an integrity error.
 
 V1 uses whole-file objects. Set and document finite limits for capture size, staging space and decoder resources, including deterministic behavior when a limit is hit. Future chunk manifests require a new format and a reachability contract of their own; no compatibility is implied.
 
 ## 5. Metadata index (SQLite WAL)
 
-Check that WAL is active; set `foreign_keys=ON` and `synchronous=FULL` on every write connection. WAL `NORMAL` does not satisfy the power-loss durability claim. Respect SQLite's database and WAL lifecycle; never copy only the live database file as a backup. Identify the format and schema version before opening state for writes. Refuse unsupported versions. See [SQLite's synchronous modes](https://sqlite.org/pragma.html#pragma_synchronous).
+Check that WAL is active; set `foreign_keys=ON` and `synchronous=FULL` on every write connection. WAL `NORMAL` does not satisfy the power-loss durability claim. Respect SQLite's database and WAL lifecycle; never copy only the live database file as a backup. Inspect an existing index read-only before setting WAL mode or writing schema. Only mount may initialize empty state. Status reads the index through a read-only connection. Refuse unsupported versions. See [SQLite's synchronous modes](https://sqlite.org/pragma.html#pragma_synchronous).
 
 ### Record model
 
@@ -132,7 +133,7 @@ Store names as BLOB, not as UTF-8 text: Linux names are byte strings except for 
 
 ### Virtual inodes
 
-Allocate FUSE IDs from disjoint ranges. Project backing identities into the low range using daemon-managed IDs, not raw `st_ino`; include device identity and lifetime. Reserve the FUSE root ID. Virtual nodes use the high-bit range with collision-free allocation keyed by logical node identity, not a truncated path hash. Stable IDs and reference accounting must hold across lookup, open and forget. An already open historical handle pins its object independently of retention.
+Allocate FUSE IDs from disjoint ranges. Project backing identities into the low range using daemon-managed IDs, not raw `st_ino`; include device identity and lifetime. Reserve the FUSE root ID. Virtual nodes use the high-bit range with collision-free allocation keyed by logical node identity, not a truncated path hash. Stable IDs and reference accounting must hold across lookup, open and forget. An already open historical handle pins its object independently of retention. Frozen virtual directory listings pin their node IDs through release. A virtual ID other than the history root can be retired after its last lookup and pin are gone. Never recycle it during the mount.
 
 ## 6. Virtual read-only history layouts
 
@@ -216,16 +217,16 @@ Route online GC through the daemon and serialize final mark/revalidation, metada
 ```
 amber mount   --backing DIR --mountpoint DIR [--state DIR] [--foreground]
 amber unmount --mountpoint DIR [--state DIR]
-amber status  [--state DIR]
-amber gc      [--state DIR] [--max-bytes N] [--grace SECS]
+amber status  --state DIR
+amber gc      --state DIR [--max-bytes N] [--grace SECS]
 ```
 
 | Command | Behavior |
 |---|---|
 | `amber mount` | Open `/dev/fuse`, attach the mount, enter the request loop. `--foreground` keeps the daemon in the foreground. |
-| `amber unmount` | Drain tracked handles and pending capture before clean detach; report a busy or degraded state explicitly. Backing files remain in place. The daemon records every batch with unrecorded changes, then reports what is open. With anything open, the mount stays and the open files are listed (exit 1). After a capture failure, it detaches and exits 3. With no daemon answering, it detaches without draining and says so. `--state` names the state directory when the mount table can't. |
-| `amber status` | Print mount state, revision and object counts, stored bytes, pending recovery and known history gaps. While mounted, also print the daemon's open files and whether capture is suspended. |
-| `amber gc` | Request coordinated retention and collection. `--max-bytes` sets a best-effort target. Report reachable, reclaimed, and pending bytes separately. While mounted, the daemon runs it between requests, with open history handles pinning their objects; otherwise it runs in the command under the state lock. |
+| `amber unmount` | Drain tracked handles and pending capture before clean detach; report a busy or degraded state explicitly. Backing files remain in place. The daemon records every batch with unrecorded changes, then reports what is open. With anything open, the mount stays and the open files are listed (exit 1). After a capture failure, it detaches and exits 3. Require a matching `fuse.amber` mount in the mount table. An explicit `--state` must match its source. If no daemon answers, detach that Amber mount without draining and report it. |
+| `amber status` | Print mount state, revision and object counts, stored bytes, pending recovery and known history gaps. While mounted, also print the daemon's open files and whether capture is suspended. Pending recovery or a known gap gives exit status 3. |
+| `amber gc` | Request coordinated retention and collection. `--max-bytes` sets a best-effort target. Report reachable, reclaimed, and pending bytes separately. Use `unknown` if pending files cannot be measured. A partial deletion failure reports zero confirmed reclaimed bytes and exits nonzero. While mounted, the daemon runs it between requests, with open history handles pinning their objects; otherwise it runs in the command under the state lock. |
 
 ### Milestones
 
@@ -252,7 +253,7 @@ Tiered retention, mark-and-sweep planner, grace window, `amber status` / `amber 
 
 Core logic sits behind an internal `VfsBackend` trait: mount, request loop, backing syscalls, and unmount. v1 implements `VfsBackend` with Linux `/dev/fuse`. Keep pure planners portable where possible; each backend must qualify its own operation, namespace and durability semantics.
 
-In v1 the seam is two traits in `crates/daemon/src/backend.rs`. `VfsBackend` is the kernel session: attach, receive a request, send a reply, detach. `Backing` is every call that the request handlers and capture make on the backing tree, with paths always relative to a directory descriptor that they must not leave. The handlers are generic over `Backing` and the request loop over `VfsBackend`. Requests and replies stay FUSE wire frames (protocol 7.31) with Linux error numbers, so a backend for a platform that speaks another protocol translates to them. FUSE-T, which serves FUSE frames over a local NFS server on macOS, is one way to get there. The state directory isn't behind the seam.
+In v1 the seam is two traits in `crates/daemon/src/backend.rt`. `VfsBackend` is the kernel session: attach, receive a request, send a reply, detach. `Backing` is every call that the request handlers and capture make on the backing tree, with paths always relative to a directory descriptor that they must not leave. The handlers are generic over `Backing` and the request loop over `VfsBackend`. Requests and replies stay FUSE wire frames (protocol 7.31) with Linux error numbers, so a backend for a platform that speaks another protocol translates to them. FUSE-T, which serves FUSE frames over a local NFS server on macOS, is one way to get there. The state directory isn't behind the seam.
 
 v2 macOS options:
 

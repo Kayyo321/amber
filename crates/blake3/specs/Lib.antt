@@ -1,13 +1,13 @@
 -- The vocabulary of amber_blake3's contracts. Only the hex encoding has one: the hash itself is
 -- checked against BLAKE3's published test vectors, not proved.
 
-from Prim.Native.Nat use suc, zero
+from Prim.Native.Nat use ◌<◌
+from native.List use get_or
 from RattleGenerated.Prelude use Bool, List, [], false, leb, true, ℕ, ◌&&◌, ◌||◌, ◌∷◌, ◌≡◌
 
 -- A lowercase hex digit: `0`-`9` (48-57) or `a`-`f` (97-102).
 abbrev pub is_hex_digit : ℕ → Bool
 is_hex_digit b = (leb 48 b && leb b 57) || (leb 97 b && leb b 102)
 
-abbrev pub all_hex : List ℕ → Bool
-all_hex [] = true
-all_hex (b ∷ bs) = is_hex_digit b && all_hex bs
+abbrev pub HexPrefix : List ℕ → ℕ → Type 0
+HexPrefix bytes end = (i : ℕ) → i < end → is_hex_digit (get_or bytes i 0) ≡ true

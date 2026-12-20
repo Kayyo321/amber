@@ -34,7 +34,7 @@ pub const EROFS: i32 = 30;
 /// The space of an existing node, by its ID.
 #[total]
 pub fn space_of_node(id: u64) -> Space
-    ensures { result ≡ cond (leb types.nodes-VIRTUAL_BIT id) types.Space.Virtual types.Space.Backing }
+    ensures { result ≡ cond (leb types.nodes-VIRTUAL_BIT id) types.Virtual types.Backing }
 {
     if nodes::is_virtual(id) {
         Space::Virtual
@@ -48,9 +48,9 @@ pub fn space_of_node(id: u64) -> Space
 /// therefore never reaches the backing tree.
 #[total]
 pub fn space_of_child(parent: u64, name: &[u8]) -> Space
-    ensures virtual_parent { leb types.nodes-VIRTUAL_BIT parent ≡ true → result ≡ types.Space.Virtual }
-    ensures reserved { parent ≡ types.nodes-ROOT → specs.same_bytes name.now specs.reserved ≡ true → result ≡ types.Space.Virtual }
-    ensures backing { result ≡ types.Space.Backing → leb types.nodes-VIRTUAL_BIT parent ≡ false }
+    ensures virtual_parent { leb types.nodes-VIRTUAL_BIT parent ≡ true → result ≡ types.Virtual }
+    ensures reserved { parent ≡ types.nodes-ROOT → specs.same_bytes name.now specs.reserved ≡ true → result ≡ types.Virtual }
+    ensures backing { result ≡ types.Backing → leb types.nodes-VIRTUAL_BIT parent ≡ false }
 {
     if nodes::is_virtual(parent) || names::is_reserved(parent == nodes::ROOT, name) {
         Space::Virtual
@@ -62,8 +62,8 @@ pub fn space_of_child(parent: u64, name: &[u8]) -> Space
 /// Whether an access to one node is allowed. Every mutation of the virtual tree is refused.
 #[total]
 pub fn check(space: Space, access: Access) -> Verdict
-    ensures { space ≡ types.Space.Virtual → access ≡ types.Access.Mutate → result ≡ types.Verdict.ReadOnly }
-    ensures reads { access ≡ types.Access.Read → result ≡ types.Verdict.Allow }
+    ensures { space ≡ types.Virtual → access ≡ types.Mutate → result ≡ types.ReadOnly }
+    ensures reads { access ≡ types.Read → result ≡ types.Allow }
 {
     match (space, access) {
         (Space::Virtual, Access::Mutate) => Verdict::ReadOnly,
@@ -75,7 +75,7 @@ pub fn check(space: Space, access: Access) -> Verdict
 /// either operand is virtual.
 #[total]
 pub fn check_pair(from: Space, to: Space) -> Verdict
-    ensures { result ≡ types.Verdict.Allow → (from ≡ types.Space.Backing) × (to ≡ types.Space.Backing) }
+    ensures { result ≡ types.Allow → («from» ≡ types.Backing) × (to ≡ types.Backing) }
 {
     match (from, to) {
         (Space::Backing, Space::Backing) => Verdict::Allow,
@@ -86,7 +86,7 @@ pub fn check_pair(from: Space, to: Space) -> Verdict
 /// Whether a mutation of the child `name` of `parent` is allowed, such as create, mkdir or unlink.
 #[total]
 pub fn check_child_mutation(parent: u64, name: &[u8]) -> Verdict
-    ensures { result ≡ types.Verdict.Allow → leb types.nodes-VIRTUAL_BIT parent ≡ false }
+    ensures { result ≡ types.Allow → leb types.nodes-VIRTUAL_BIT parent ≡ false }
 {
     check(space_of_child(parent, name), Access::Mutate)
 }
@@ -95,7 +95,7 @@ pub fn check_child_mutation(parent: u64, name: &[u8]) -> Verdict
 #[total]
 pub fn check_rename(from_parent: u64, from_name: &[u8], to_parent: u64, to_name: &[u8]) -> Verdict
     ensures {
-        result ≡ types.Verdict.Allow
+        result ≡ types.Allow
         → (leb types.nodes-VIRTUAL_BIT from_parent ≡ false) × (leb types.nodes-VIRTUAL_BIT to_parent ≡ false)
     }
 {

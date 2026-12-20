@@ -5,6 +5,8 @@
 //! a temp file in its final shard, synced, renamed into place without replacing anything, and its
 //! directory synced, all before any metadata row names it. Every metadata change is one transaction.
 
+#![dialect(Rust)]
+
 use amber_blake3 as blake3;
 
 use crate::sqlite::{blob_at, int_at, is_null_at, Db, DbError, Value};
@@ -240,6 +242,25 @@ fn object_name(digest: &Digest) -> Vec<u8> {
     name
 }
 
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn final_digest(name: &[u8]) -> Option<Digest> {
+    if name.len() != 68 || !name.ends_with(b".zst") {
+        return None;
+    }
+    let mut digest = [0u8; 32];
+    for i in 0..32 {
+        digest[i] = hex_digit(name[2 * i])? * 16 + hex_digit(name[2 * i + 1])?;
+    }
+    Some(digest)
+}
+
 pub struct Store {
     db: Db,
     state_fd: u32,
@@ -247,16 +268,35 @@ pub struct Store {
 }
 
 impl Store {
-    /// Opens the state directory, which the caller has locked, and its database, making both if new.
-    pub fn open(state_fd: u32, state_path: &[u8]) -> Result<Store, String> {
-        match sys::mkdir_at(state_fd, b"objects", 0o700) {
-            Ok(()) => sync_dir(state_fd, b".").map_err(|_| "can't sync the state directory".to_string())?,
-            Err(sys::EEXIST) => {}
-            Err(_) => return Err("can't make the objects directory".to_string()),
-        }
+    /// Inspect existing metadata read-only before changing journal mode or initializing tables.
+    pub fn open(state_fd: u32, state_path: &[u8], initialize: bool, read_only: bool) -> Result<Store, String> {
         let mut path = state_path.to_vec();
         path.extend_from_slice(b"/amber.db");
-        let db = Db::open(&path).map_err(|error| format!("can't open amber.db (SQLite error {})", error.0))?;
+        let new = match sys::stat_at(state_fd, b"amber.db") {
+            Err(sys::ENOENT) if initialize => true,
+            Ok(stat) if stat.mode & sys::S_IFMT == sys::S_IFREG && stat.nlink == 1 => {
+                let db = Db::open(&path, false).map_err(|_| "can't inspect amber.db")?;
+                let empty = db.query("SELECT 1 FROM sqlite_schema LIMIT 1", &[], 1)
+                    .map_err(|_| "can't inspect the schema")?.is_empty();
+                if !empty || !initialize {
+                    let rows = db.query("SELECT value FROM meta WHERE key = ?1", &[Value::Blob(b"format".to_vec())], 1)
+                        .map_err(|_| "unrecognized amber.db schema")?;
+                    if rows.len() != 1 || int_at(&rows[0], 0) != FORMAT {
+                        return Err("unsupported amber.db format".to_string());
+                    }
+                    if read_only {
+                        return Ok(Store { db, state_fd, temps: 0 });
+                    }
+                }
+                empty
+            }
+            _ => return Err("expected a regular, single-link amber.db".to_string()),
+        };
+        // Missing metadata is not proof that existing objects can be discarded.
+        if new && !list_dir(state_fd, b"objects").map_err(|_| "can't inspect objects")?.is_empty() {
+            return Err("found objects without an Amber index".to_string());
+        }
+        let db = Db::open(&path, true).map_err(|error| format!("can't open amber.db (SQLite error {})", error.0))?;
 
         let mode = db.query("PRAGMA journal_mode=WAL", &[], 1).map_err(|_| "can't set WAL mode".to_string())?;
         let is_wal = mode.first().and_then(|row| blob_at(row, 0)).map(|it| it.eq_ignore_ascii_case(b"wal")).unwrap_or(false);
@@ -264,30 +304,21 @@ impl Store {
             return Err("amber.db isn't in WAL mode, which Amber needs".to_string());
         }
         db.exec("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;").map_err(|_| "can't set amber.db's pragmas".to_string())?;
-        db.exec("BEGIN IMMEDIATE").map_err(|_| "can't lock amber.db".to_string())?;
-        let setup = (|| -> Result<(), String> {
-            db.exec(SCHEMA).map_err(|_| "can't make amber.db's tables".to_string())?;
-            let found = db
-                .query("SELECT value FROM meta WHERE key = ?1", &[Value::Blob(b"format".to_vec())], 1)
-                .map_err(|_| "can't read amber.db's format".to_string())?;
-            match found.first() {
-                None => {
-                    db.execute("INSERT INTO meta (key, value) VALUES (?1, ?2)", &[Value::Blob(b"format".to_vec()), Value::Int(FORMAT)])
-                        .map_err(|_| "can't record amber.db's format".to_string())?;
-                }
-                Some(row) if int_at(row, 0) == FORMAT => {}
-                Some(row) => return Err(format!("amber.db has format {}, and this version reads only {}", int_at(row, 0), FORMAT)),
-            }
-            Ok(())
-        })();
-        match setup {
-            Ok(()) => db.exec("COMMIT").map_err(|_| "can't commit amber.db's setup".to_string())?,
-            Err(message) => {
-                let _ = db.exec("ROLLBACK");
-                return Err(message);
-            }
+        let mut store = Store { db, state_fd, temps: 0 };
+        if new {
+            store.transaction(|store| {
+                store.db.exec(SCHEMA).map_err(db_error)?;
+                store.db.execute("INSERT INTO meta (key, value) VALUES (?1, ?2)",
+                    &[Value::Blob(b"format".to_vec()), Value::Int(FORMAT)]).map_err(db_error)?;
+                Ok(())
+            }).map_err(|_| "can't initialize amber.db")?;
         }
-        Ok(Store { db, state_fd, temps: 0 })
+        match sys::mkdir_at(state_fd, b"objects", 0o700) {
+            Ok(()) | Err(sys::EEXIST) => {}
+            Err(_) => return Err("can't make the objects directory".to_string()),
+        }
+        sync_dir(state_fd, b".").map_err(|_| "can't sync the state directory")?;
+        Ok(store)
     }
 
     /// The backing tree that this state directory records history for, if a mount recorded one: its
@@ -300,7 +331,8 @@ impl Store {
         }
         match found {
             [Some(fsid), Some(ino), Some(path)] => Ok(Some((int_at(&fsid, 0) as u64, int_at(&ino, 0) as u64, blob_at(&path, 0).unwrap_or_default()))),
-            _ => Ok(None),
+            [None, None, None] => Ok(None),
+            _ => Err(sys::EIO),
         }
     }
 
@@ -354,37 +386,37 @@ impl Store {
     /// Makes `bytes` a durable object, if it isn't one already, and returns its name and sizes. No row
     /// names it yet.
     pub fn publish(&mut self, bytes: &[u8]) -> Result<Published, i32> {
+        if bytes.len() as u64 > MAX_CAPTURE {
+            return Err(EFBIG);
+        }
         let digest = blake3::hash(bytes);
+        if self.is_queued_for_deletion(&digest) {
+            return Err(sys::EIO);
+        }
         let frame = zstd::compress(bytes).map_err(|_| sys::EIO)?;
         let published = Published { digest, logical: bytes.len() as u64, stored: frame.len() as u64 };
 
         let shard_path = shard(&digest);
-        let created = self.make_shard(&shard_path)?;
+        self.make_shard(&shard_path)?;
         let shard_fd = sys::open_beneath(self.state_fd, &shard_path, sys::O_PATH | sys::O_DIRECTORY, 0)?;
         let result = self.publish_in(shard_fd, &shard_path, &digest, &frame, bytes.len() as u64);
         sys::close(shard_fd);
         result?;
-        if created {
-            // The new shard directories' entries have to be durable too.
-            sync_dir(self.state_fd, b"objects")?;
-            let mut first = b"objects/".to_vec();
-            first.extend_from_slice(&hex(&digest)[0..2]);
-            sync_dir(self.state_fd, &first)?;
-        }
+        // A previous attempt may have created the shard but failed before syncing its parents.
+        sync_dir(self.state_fd, &shard_path[..10])?;
+        sync_dir(self.state_fd, b"objects")?;
         Ok(published)
     }
 
-    fn make_shard(&self, shard_path: &[u8]) -> Result<bool, i32> {
-        let mut created = false;
+    fn make_shard(&self, shard_path: &[u8]) -> Result<(), i32> {
         let first = &shard_path[..10];
         for path in [first, shard_path] {
             match sys::mkdir_at(self.state_fd, path, 0o700) {
-                Ok(()) => created = true,
-                Err(sys::EEXIST) => {}
+                Ok(()) | Err(sys::EEXIST) => {}
                 Err(errno) => return Err(errno),
             }
         }
-        Ok(created)
+        Ok(())
     }
 
     fn publish_in(&mut self, shard_fd: u32, shard_path: &[u8], digest: &Digest, frame: &[u8], logical: u64) -> Result<(), i32> {
@@ -392,7 +424,7 @@ impl Store {
         if sys::stat_at(shard_fd, &name).is_ok() {
             // Reuse it only if it holds what its name says.
             self.read_frame(shard_fd, &name, digest, logical)?;
-            return Ok(());
+            return sync_dir(self.state_fd, shard_path);
         }
         self.temps += 1;
         let mut temp = b".tmp-".to_vec();
@@ -426,7 +458,10 @@ impl Store {
     /// Reads, decompresses and checks an object file. A missing or wrong object is an error, never
     /// an empty file.
     fn read_frame(&self, shard_fd: u32, name: &[u8], digest: &Digest, logical: u64) -> Result<Vec<u8>, i32> {
-        let fd = sys::open_beneath(shard_fd, name, sys::O_RDONLY, 0)?;
+        if logical > MAX_CAPTURE {
+            return Err(sys::EIO);
+        }
+        let fd = sys::open_beneath(shard_fd, name, sys::O_RDONLY | sys::O_NONBLOCK, 0)?;
         // A zstd frame of data that doesn't compress is a little larger than the data.
         let frame = read_all(fd, logical + logical / 128 + 1024);
         sys::close(fd);
@@ -439,7 +474,10 @@ impl Store {
 
     /// The uncompressed size that the index records for an object.
     pub fn logical_size(&self, digest: &Digest) -> Option<u64> {
-        let rows = self.db.query("SELECT logical_size FROM objects WHERE digest = ?1", &[Value::Blob(digest.to_vec())], 1).ok()?;
+        let rows = self.db.query(
+            "SELECT logical_size FROM objects WHERE digest = ?1 AND encoding = ?2 AND logical_size BETWEEN 0 AND ?3",
+            &[Value::Blob(digest.to_vec()), Value::Int(zstd::ENCODING), Value::Int(MAX_CAPTURE as i64)], 1,
+        ).ok()?;
         rows.first().map(|row| int_at(row, 0) as u64)
     }
 
@@ -631,14 +669,20 @@ impl Store {
     /// a visible gap: Amber doesn't infer what happened from the backing tree's bytes alone. Then any
     /// queued deletion is finished, and temp files from before the crash are removed. Returns how many
     /// gaps it recorded.
-    pub fn recover(&mut self) -> Result<u64, i32> {
+    pub fn recover(&mut self, grace: u64) -> Result<u64, i32> {
         let pending = self.db.query("SELECT id FROM operations WHERE outcome IS NULL", &[], 1).map_err(db_error)?;
         let count = pending.len() as u64;
         for row in pending {
             self.record_gap(Some(int_at(&row, 0)), OperationKind::Write, &[], "interrupted before Amber could confirm the change")?;
         }
+        if !self.db.query("PRAGMA foreign_key_check", &[], 1).map_err(db_error)?.is_empty() {
+            return Err(sys::EIO);
+        }
         self.replay_deletions()?;
-        self.remove_temps(0)?;
+        if !self.verify()?.is_empty() {
+            return Err(sys::EIO);
+        }
+        self.clean_staging(grace)?;
         Ok(count)
     }
 
@@ -648,21 +692,23 @@ impl Store {
         let queued = self.db.query("SELECT digest FROM deletion_queue", &[], 1).map_err(db_error)?;
         let mut done = 0;
         for row in queued {
-            let digest = match blob_at(&row, 0).and_then(|bytes| digest_of(&bytes)) {
-                Some(it) => it,
-                None => continue,
-            };
+            let digest = blob_at(&row, 0).and_then(|bytes| digest_of(&bytes)).ok_or(sys::EIO)?;
             let shard_path = shard(&digest);
-            if let Ok(shard_fd) = sys::open_beneath(self.state_fd, &shard_path, sys::O_PATH | sys::O_DIRECTORY, 0) {
-                match sys::unlink_at(shard_fd, &object_name(&digest), false) {
-                    Ok(()) | Err(sys::ENOENT) => {}
-                    Err(errno) => {
-                        sys::close(shard_fd);
-                        return Err(errno);
-                    }
+            // A stale queue must never authorize unlinking a republished object.
+            if !self.db.query("SELECT 1 FROM objects WHERE digest = ?1", &[Value::Blob(digest.to_vec())], 1).map_err(db_error)?.is_empty() {
+                return Err(sys::EIO);
+            }
+            match sys::open_beneath(self.state_fd, &shard_path, sys::O_RDONLY | sys::O_DIRECTORY, 0) {
+                Err(sys::ENOENT) => {}
+                Err(errno) => return Err(errno),
+                Ok(shard_fd) => {
+                    let result = match sys::unlink_at(shard_fd, &object_name(&digest), false) {
+                        Ok(()) | Err(sys::ENOENT) => sys::fsync(shard_fd, false),
+                        Err(errno) => Err(errno),
+                    };
+                    sys::close(shard_fd);
+                    result?;
                 }
-                sys::close(shard_fd);
-                sync_dir(self.state_fd, &shard_path)?;
             }
             self.db.execute("DELETE FROM deletion_queue WHERE digest = ?1", &[Value::Blob(digest.to_vec())]).map_err(db_error)?;
             done += 1;
@@ -670,9 +716,12 @@ impl Store {
         Ok(done)
     }
 
-    /// Removes temp files older than `grace_seconds`. With the state lock held, nothing else is
-    /// publishing, so no temp is in flight.
-    pub fn remove_temps(&mut self, grace_seconds: u64) -> Result<u64, i32> {
+    /// Run under the publication lock. A crash can leave a complete object without a row.
+    /// Only canonical shard names are eligible. Retry final-file deletion via the durable queue.
+    pub fn clean_staging(&mut self, grace_seconds: u64) -> Result<u64, i32> {
+        let mut indexed: Vec<Digest> = self.objects()?.iter().map(|it| it.digest).collect();
+        indexed.sort();
+        let mut orphans = Vec::new();
         let now = now_ns() / 1_000_000_000;
         let mut removed = 0;
         for first in list_dir(self.state_fd, b"objects")? {
@@ -682,11 +731,15 @@ impl Store {
                 let mut shard_path = first_path.clone();
                 shard_path.push(b'/');
                 shard_path.extend_from_slice(&second);
-                let shard_fd = match sys::open_beneath(self.state_fd, &shard_path, sys::O_PATH | sys::O_DIRECTORY, 0) {
-                    Ok(fd) => fd,
-                    Err(_) => continue,
-                };
-                for name in list_dir(self.state_fd, &shard_path)? {
+                let names = list_dir(self.state_fd, &shard_path)?;
+                let shard_fd = sys::open_beneath(self.state_fd, &shard_path, sys::O_PATH | sys::O_DIRECTORY, 0)?;
+                for name in names {
+                    if let Some(digest) = final_digest(&name) {
+                        if shard(&digest) == shard_path && indexed.binary_search(&digest).is_err() {
+                            orphans.push(digest);
+                        }
+                        continue;
+                    }
                     if !name.starts_with(b".tmp-") {
                         continue;
                     }
@@ -700,6 +753,16 @@ impl Store {
                 }
                 sys::close(shard_fd);
             }
+        }
+        if !orphans.is_empty() {
+            self.transaction(|store| {
+                for digest in &orphans {
+                    store.db.execute("INSERT OR IGNORE INTO deletion_queue (digest) VALUES (?1)",
+                        &[Value::Blob(digest.to_vec())]).map_err(db_error)?;
+                }
+                Ok(())
+            })?;
+            self.replay_deletions()?;
         }
         Ok(removed)
     }
@@ -772,12 +835,11 @@ impl Store {
     /// Checks that every referenced object is on disk and intact. Returns the digests that aren't.
     pub fn verify(&self) -> Result<Vec<Digest>, i32> {
         let mut broken = Vec::new();
-        let rows = self.db.query("SELECT DISTINCT object FROM revisions WHERE object IS NOT NULL", &[], 1).map_err(db_error)?;
+        let rows = self.db.query("SELECT object FROM revisions WHERE object IS NOT NULL UNION SELECT object FROM intent_refs", &[], 1).map_err(db_error)?;
         for row in rows {
-            if let Some(digest) = blob_at(&row, 0).and_then(|bytes| digest_of(&bytes)) {
-                if self.read_object(&digest).is_err() {
-                    broken.push(digest);
-                }
+            let digest = blob_at(&row, 0).and_then(|bytes| digest_of(&bytes)).ok_or(sys::EIO)?;
+            if self.read_object(&digest).is_err() {
+                broken.push(digest);
             }
         }
         Ok(broken)
@@ -798,6 +860,27 @@ impl Store {
             one("SELECT count(*) FROM operations WHERE outcome = 2")?,
             one("SELECT count(*) FROM deletion_queue")?,
         ])
+    }
+
+    /// Physical bytes still waiting for a successful deletion and directory sync.
+    pub fn pending_bytes(&self) -> Result<u64, i32> {
+        let mut bytes = 0u64;
+        for row in self.db.query("SELECT digest FROM deletion_queue", &[], 1).map_err(db_error)? {
+            let digest = blob_at(&row, 0).and_then(|bytes| digest_of(&bytes)).ok_or(sys::EIO)?;
+            let mut path = shard(&digest);
+            path.push(b'/');
+            path.extend_from_slice(&object_name(&digest));
+            match sys::open_beneath(self.state_fd, &path, sys::O_PATH, 0) {
+                Ok(fd) => {
+                    let stat = sys::fstat(fd);
+                    sys::close(fd);
+                    bytes = bytes.saturating_add(stat?.size);
+                }
+                Err(sys::ENOENT) => {}
+                Err(errno) => return Err(errno),
+            }
+        }
+        Ok(bytes)
     }
 
     /// The reasons of the latest gaps, newest first.
@@ -848,4 +931,3 @@ fn list_dir(dir: u32, path: &[u8]) -> Result<Vec<Vec<u8>>, i32> {
     sys::close(fd);
     Ok(names)
 }
-

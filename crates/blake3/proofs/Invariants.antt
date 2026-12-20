@@ -1,0 +1,11 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.amber_blake3.crate.given use to_hex-given
+from Rattle.amber_blake3.specs use HexPrefix
+from Prim.Native.Nat use ◌*◌
+
+abbrev pub to_hex {𝓁} : to_hex-given {𝓁, _}
+to_hex = record {
+  loop-i = λ now. HexPrefix now.out (2 * now.i);
+}

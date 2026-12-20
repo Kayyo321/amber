@@ -1,7 +1,9 @@
 //! The virtual `.amber` tree, over the committed revisions. The views themselves are the pure
 //! functions of `amber_core::views`; this module gives their nodes FUSE IDs from the virtual range.
 //! An ID is allocated for a logical node, its path under `.amber`, never for a hash of it, and it
-//! stays the same for the life of the mount.
+//! stays stable while any lookup, open file or frozen listing refers to it. IDs are never recycled.
+
+#![dialect(Rust)]
 
 use std::collections::HashMap;
 
@@ -12,6 +14,12 @@ use crate::store::{Digest, Revision};
 
 pub const TOP: u64 = nodes::VIRTUAL_BIT;
 
+#[derive(Default)]
+struct References {
+    lookups: u64,
+    pins: u64,
+}
+
 pub struct History {
     events: Vec<Event>,
     objects: HashMap<u64, Digest>,
@@ -19,6 +27,7 @@ pub struct History {
     times: HashMap<u64, i64>,
     ids: HashMap<Vec<Vec<u8>>, u64>,
     paths: HashMap<u64, Vec<Vec<u8>>>,
+    refs: HashMap<u64, References>,
     next: u64,
 }
 
@@ -31,6 +40,7 @@ impl History {
             times: HashMap::new(),
             ids: HashMap::new(),
             paths: HashMap::new(),
+            refs: HashMap::new(),
             next: 1,
         };
         history.ids.insert(Vec::new(), TOP);
@@ -83,6 +93,36 @@ impl History {
         Some(id)
     }
 
+    pub fn remember(&mut self, id: u64) {
+        if id != TOP {
+            self.refs.entry(id).or_default().lookups += 1;
+        }
+    }
+
+    pub fn pin(&mut self, id: u64) {
+        if id != TOP && nodes::is_virtual(id) {
+            self.refs.entry(id).or_default().pins += 1;
+        }
+    }
+
+    pub fn unpin(&mut self, id: u64) {
+        if let Some(counts) = self.refs.get_mut(&id) {
+            counts.pins = counts.pins.saturating_sub(1);
+            self.forget(id, 0);
+        }
+    }
+
+    pub fn forget(&mut self, id: u64, count: u64) {
+        let Some(counts) = self.refs.get_mut(&id) else { return };
+        counts.lookups = counts.lookups.saturating_sub(count);
+        if counts.lookups == 0 && counts.pins == 0 {
+            self.refs.remove(&id);
+            if let Some(path) = self.paths.remove(&id) {
+                self.ids.remove(&path);
+            }
+        }
+    }
+
     /// The child `name` of the node `parent`, which is the root or a virtual node.
     pub fn lookup(&mut self, parent: u64, name: &[u8]) -> Option<(u64, Lookup)> {
         if parent == nodes::ROOT {
@@ -120,11 +160,11 @@ impl History {
         out
     }
 
-    pub fn parent(&self, id: u64) -> u64 {
+    pub fn parent(&mut self, id: u64) -> u64 {
         match self.paths.get(&id) {
             Some(path) if path.len() > 0 => {
                 let parent = path[..path.len() - 1].to_vec();
-                self.ids.get(&parent).copied().unwrap_or(TOP)
+                self.id_for(parent).unwrap_or(TOP)
             }
             _ => nodes::ROOT,
         }

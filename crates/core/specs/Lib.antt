@@ -5,6 +5,7 @@ from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Traits.Cmp use is_eq, list_eq, nat_cmp
 from Rattle.amber_core.types use coalesce-RenamePlan, Move, AtomicSave, Departure, Untracked
 
 -- `.amber`
@@ -15,10 +16,9 @@ reserved = [ 46, 97, 109, 98, 101, 114 ]
 abbrev pub ignore_file : List ℕ
 ignore_file = [ 46, 97, 109, 98, 101, 114, 105, 103, 110, 111, 114, 101 ]
 
+
 abbrev pub same_bytes : List ℕ → List ℕ → Bool
-same_bytes [] [] = true
-same_bytes (a ∷ as) (b ∷ bs) = eqb a b && same_bytes as bs
-same_bytes _ _ = false
+same_bytes = list_eq (λ x y. is_eq (nat_cmp x y))
 
 -- Whether a byte string has a `/` (47) or a NUL.
 abbrev pub has_bad_byte : List ℕ → Bool
@@ -65,14 +65,9 @@ abbrev pub has_digest : List ℕ → List (List ℕ) → Bool
 has_digest _ [] = false
 has_digest x (y ∷ rest) = same_bytes x y || has_digest x rest
 
-abbrev pub same_parts : List (List ℕ) → List (List ℕ) → Bool
-same_parts [] [] = true
-same_parts (a ∷ as) (b ∷ bs) = same_bytes a b && same_parts as bs
-same_parts _ _ = false
-
--- Whether `outer`'s components are a prefix of `inner`'s.
+-- The first components must equal the entire outer path, including each byte.
 abbrev pub is_prefix : List (List ℕ) → List (List ℕ) → Bool
-is_prefix outer inner = leb (length outer) (length inner) && same_parts outer (take (length outer) inner)
+is_prefix outer inner = list_eq same_bytes outer (take (length outer) inner)
 
 -- The rest of an absolute path after its `/`: `done` holds the components so far and `part` the one
 -- being read.

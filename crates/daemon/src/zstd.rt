@@ -7,14 +7,16 @@
 //!   and returns how many, or a code for which `ZSTD_isError` is nonzero.
 //! - `ZSTD_decompress(dst, src)` reads `src`, writes at most `dst.len()` bytes, and returns how many, or an
 //!   error code. It never writes past `dst`, whatever `src` holds.
-//! - `ZSTD_getFrameContentSize(src)` reads at most `src.len()` bytes.
+//! - `ZSTD_isError(code)` returns nonzero exactly for zstd error codes.
 //! - None keeps a pointer, allocates what it doesn't free, or touches other memory.
 
+#![dialect(Rust)]
+
 unsafe extern "C" {
-    fn ZSTD_compressBound(size: usize) -> usize;
-    fn ZSTD_compress(dst: &mut [u8], src: &[u8], level: i32) -> usize;
-    fn ZSTD_decompress(dst: &mut [u8], src: &[u8]) -> usize;
-    fn ZSTD_isError(code: usize) -> u32;
+    safe fn ZSTD_compressBound(size: usize) -> usize;
+    safe fn ZSTD_compress(dst: &mut [u8], src: &[u8], level: i32) -> usize;
+    safe fn ZSTD_decompress(dst: &mut [u8], src: &[u8]) -> usize;
+    safe fn ZSTD_isError(code: usize) -> u32;
 }
 
 /// The one level that v1 uses, so identical bytes always get identical objects.
@@ -27,10 +29,10 @@ pub fn compress(data: &[u8]) -> Result<Vec<u8>, ()> {
     if data.len() >= 1 << 31 {
         return Err(());
     }
-    let bound = unsafe { ZSTD_compressBound(data.len()) };
+    let bound = ZSTD_compressBound(data.len());
     let mut out = vec![0u8; bound];
-    let written = unsafe { ZSTD_compress(&mut out, data, LEVEL) };
-    if unsafe { ZSTD_isError(written) } != 0 || written > out.len() {
+    let written = ZSTD_compress(&mut out, data, LEVEL);
+    if ZSTD_isError(written) != 0 || written > out.len() {
         return Err(());
     }
     out.truncate(written);
@@ -42,8 +44,8 @@ pub fn compress(data: &[u8]) -> Result<Vec<u8>, ()> {
 pub fn decompress(frame: &[u8], expected: usize) -> Result<Vec<u8>, ()> {
     // One byte more than expected, so a longer frame shows as an error instead of fitting.
     let mut out = vec![0u8; expected + 1];
-    let written = unsafe { ZSTD_decompress(&mut out, frame) };
-    if unsafe { ZSTD_isError(written) } != 0 || written != expected {
+    let written = ZSTD_decompress(&mut out, frame);
+    if ZSTD_isError(written) != 0 || written != expected {
         return Err(());
     }
     out.truncate(written);
