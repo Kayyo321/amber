@@ -710,6 +710,7 @@ pub fn apply(target: &Target, live: Option<&Live>, plan: &Plan, args: &Args, giv
         Some(id) => id,
         None => return Err(Problem::Failed("the daemon didn't name the restoration".to_string())),
     };
+    let mut refused: Vec<String> = Vec::new();
     for (index, step) in steps.iter().enumerate() {
         // The daemon recorded what these files held before it armed anything.
         if !planner::may_apply(step.file.decision, step.selected, step.choice, approval, checkpoint.is_some()) {
@@ -722,14 +723,18 @@ pub fn apply(target: &Target, live: Option<&Live>, plan: &Plan, args: &Args, giv
             _ => Err(sys::EINVAL),
         };
         if let Err(errno) = result {
-            eprintln!("amber: left {} alone: {}", text::display(path), match errno {
+            // Said after the restoration ends: a closed terminal must not cut it short.
+            refused.push(format!("amber: left {} alone: {}", text::display(path), match errno {
                 sys::EBUSY => "it changed since the preview",
                 sys::ELOOP | sys::EXDEV => "a symlink or another filesystem is in its path",
                 _ => crate::describe(errno),
-            });
+            }));
         }
     }
     let (lines, code) = client::send(target, &Command::new(b"restore-end", &[id.to_string().as_bytes()]))?;
+    for line in &refused {
+        eprintln!("{}", line);
+    }
     let mut applied = 0;
     let mut left = 0;
     for line in &lines {

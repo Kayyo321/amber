@@ -63,7 +63,8 @@ The proofs cover these functions, not their callers. The callers assume, and the
 
 - `judge` passes `same_workspace = true`, because a plan is built from one index and applied beneath one root descriptor. `restore-begin` checks every step with `may_target`.
 - The restore commands pass `Party::User` as both proposer and confirmer. The daemon refuses `restore-begin` from a process that a registered session is tied to. A process of the same user outside every registered session is indistinguishable from the user: the control socket is not an isolation boundary.
-- "Confirmed" means that a connected integration with a valid token named a running process of this user, and the kernel gave that process's start time. Amber doesn't check that the integration told the truth about whose process it is.
+- "Confirmed" means that a connected integration with a valid token registered its own process or one of its ancestors, as the kernel named the peer and procfs gave its ancestors and their start times. A session of any other process is kept and tied, and is only observed. Amber doesn't check what the integration is, and any process of the user can register one.
+- `amber coverage` passes "registered, or mounted by hand and answering" as `sight`'s `registered`.
 - Content equality is BLAKE3 equality.
 
 BLAKE3 is used as an established content identifier; a proof of the implementation would not prove collision resistance. Keep conformance to published test vectors separate from any claims about the filesystem.
@@ -331,7 +332,7 @@ If the command dies, the next `restore-begin`, unmount or mount ends the restora
 
 ## 14. Integrations and MCP
 
-An integration is optional. `amber adapter register NAME` gives it a token and a list of declared capabilities; the name is a label. With the token it can open and end sessions, report test and benchmark results, ask for a checkpoint and propose a restoration (`amber notify ...`, or the same requests on the control socket). Each request is served only while the integration is connected and declared the capability (`integration::serves`); every integration is disconnected and its open sessions end without an outcome when the mount ends. No capability applies a restoration.
+An integration is optional. `amber adapter register NAME` gives it a token and a list of declared capabilities; the name is a label. With the token it can open and end sessions (confirmed only for the process tree that the integration itself runs in), report test and benchmark results, ask for a checkpoint and propose a restoration (`amber notify ...`, or the same requests on the control socket). Each request is served only while the integration is connected and declared the capability (`integration::serves`); every integration is disconnected and its open sessions end without an outcome when the mount ends. No capability applies a restoration.
 
 `amber mcp` is a Model Context Protocol server on standard input and output for one workspace. Its read tools return the status, activity, a session, a diff, a file's history and a restoration preview; its other tools open and end the server's own session (tied to the process that started the server), ask for a checkpoint, report a result and propose a restoration. There is no tool that applies, undoes, deletes or configures anything. A proposal is listed by `amber proposals`; only the user applies it, with `amber undo` or `amber restore`, after the preview.
 
@@ -447,8 +448,8 @@ Virtual trees `by-time/`, `by-file/`, `deleted/`, `by-proc/`. Virtual inode tags
 **M4 — Retention, GC, proved core.**  
 Tiered retention, mark-and-sweep planner, grace window, `amber status` / `amber gc`. `--proved` build of the verified core on x86-64 Linux.
 
-**M5 — Workspaces, review and guarded restoration.**  
-Format 2, protocol 2, the planner crate with its proofs, workspace registration and the login service, reconcile, sessions, checkpoints, the status timeline, undo, restore, experiments, integrations and the MCP server, privacy and coverage commands. Not in M5: a graphical interface, and a compatibility matrix from tested applications.
+**Review and guarded restoration (the GUI-first amendment).**  
+Format 2, protocol 2, the planner crate with its proofs, workspace registration and the login service, reconcile, sessions, checkpoints, the status timeline, undo, restore, experiments, integrations and the MCP server, privacy and coverage commands. Against the amendment's own milestones: its M1, M2 and M4 to M7 are implemented as commands, and M9's results, last-passing checkpoints and experiment comparison are too. Its M3, the graphical interface, is not built. Its M8 is covered only as far as section 11 says: edits that share a process aren't separated, and reversing them needs review. No application has been tested, so there is no compatibility matrix.
 
 ### Release gates
 

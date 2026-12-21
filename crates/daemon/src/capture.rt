@@ -92,6 +92,12 @@ fn tied(registrations: &[(u64, u32, u64)], pid: u32, start: u64) -> Option<u64> 
     None
 }
 
+/// Whether the process `pid`, started at `start`, is the process `of` or one of its ancestors, as
+/// procfs has them now.
+pub fn is_self_or_ancestor(pid: u32, start: u64, of: u32, of_start: u64) -> bool {
+    tied(&[(1, pid, start)], of, of_start).is_some()
+}
+
 /// A path's components, for the ignore rules.
 pub fn components(path: &[u8]) -> Vec<Vec<u8>> {
     path.split(|byte| *byte == b'/').map(|part| part.to_vec()).collect()

@@ -436,6 +436,31 @@ check "forget works without a mount" says "objects removed: 1" "$amber" forget k
 check "a present file keeps the revision of what it holds" says "revisions: 1" "$amber" status --state "$f/state"
 check "the present file is untouched" holds "$f/backing/keep.txt" two
 
+echo "# forgetting while files are open"
+f2=$work/forget2
+mkdir -p "$f2/backing"
+echo steady > "$f2/backing/keep.txt"
+start "$f2/backing" "$f2/mnt" "$f2/state"
+echo "KEY=first" > "$f2/mnt/tok.txt"
+echo "KEY=second" > "$f2/mnt/tok.txt"
+echo "KEY=third" > "$f2/mnt/tok.txt"
+hist=$(find "$f2/mnt/.amber/by-file" -type f -path '*tok.txt*' | sort | head -1)
+check "a version of the file is listed in the mount" test -n "$hist"
+exec 7< "${hist:-/dev/null}"
+exec 8>> "$f2/mnt/keep.txt"
+echo more >&8
+check "forget runs while a version is open and another file is being written" says "revisions removed" "$amber" forget tok.txt --state "$f2/state" --yes
+check "the open version can still be read" test -n "$(cat <&7)"
+exec 8>&-
+check "the write that was in flight is recorded" holds "$f2/backing/keep.txt" "steady
+more"
+check "its earlier content is still in history" says "preimage" "$amber" history keep.txt --state "$f2/state"
+check "nothing is broken while the version is open" exits 0 "$amber" gc --state "$f2/state" --grace 0
+exec 7<&-
+check "nothing is broken after it closes" exits 0 "$amber" gc --state "$f2/state" --grace 0
+check "the forgotten file keeps only what it holds now" test "$("$amber" history tok.txt --state "$f2/state" | grep -c '^v[0-9]')" = 1
+stop "$f2/mnt"
+
 echo "# experiments"
 p=$work/proj
 mkdir -p "$p/src"
@@ -541,7 +566,22 @@ check "the user applies it with no selection" exits 0 "$amber" undo s1 --state "
 check "one-click undo restored the first file" holds "$r/backing/x.txt" base
 check "one-click undo restored the second file" holds "$r/backing/y.txt" base
 check "one-click undo left the unrelated file" holds "$r/backing/z.txt" unrelated
+# An integration vouches only for the tree it runs in.
+sleep 300 &
+bystander=$!
+check "a session of some other process isn't confirmed" says "unconfirmed" "$amber" notify task-started --token "$tok" --name other --state "$r/state" --pid "$bystander"
+kill "$bystander"
+# With task text off, a session is kept without what the integration called it.
+check "task text can be turned off" exits 0 "$amber" privacy task-text off --state "$r/state"
+bash -c "'$amber' notify task-started --token '$tok' --name 'classified plan' --task 'classified task' --state '$r/state' --pid \$\$" > "$r/quiet"
+quiet=$(sed -n 's/^session: //p' "$r/quiet")
+check "the quiet session is registered" test -n "$quiet"
+"$amber" notify test-result --token "$tok" --pass --summary "classified summary" --session "$quiet" --state "$r/state" > /dev/null
+"$amber" notify propose-restore --token "$tok" "$quiet" --note "classified note" --state "$r/state" > /dev/null
+check "the session is shown without its name or task" lacks "classified" "$amber" session show "$quiet" --state "$r/state"
+check "the proposal is listed without its note" lacks "classified" "$amber" proposals --state "$r/state"
 stop "$r/mnt"
+check "nothing of the integration's text was stored" bash -c "! grep -aq classified '$r/state'/amber.db*"
 
 if command -v git > /dev/null; then
     echo "# the acceptance scenario, by command line"

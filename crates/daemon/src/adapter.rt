@@ -429,6 +429,10 @@ fn notify(args: &[Vec<u8>]) -> Result<u8, Problem> {
                     Some(id) => {
                         say(&format!("session: s{}", id));
                         say(&format!("tied: changes by {} and by what it starts, from now until the session ends", process_label(pid)));
+                        // The daemon confirms only a session of the registering process's own tree.
+                        if let Some(why) = protocol::value_of(&lines, b"unconfirmed") {
+                            say(&format!("unconfirmed: {}", text::display(why)));
+                        }
                         Ok(0)
                     }
                     None => refused("the daemon didn't say which session it began".to_string()),

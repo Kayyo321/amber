@@ -631,6 +631,10 @@ fn session_register<B: Backing>(fs: &mut Fs<B>, command: &Command, peer: Option<
     if crate::capture::start_of(pid) != Some(start) {
         return refuse("that process ended while it was being registered");
     }
+    let own = match peer {
+        Some(Peer { pid: asking, start: Some(asking_start), .. }) => crate::capture::is_self_or_ancestor(pid, start, asking, asking_start),
+        _ => false,
+    };
     // With task text off, the session is kept and what the integration called it isn't.
     let keeps_text = fs.capture.store.keeps_task_text();
     let name = if keeps_text { name } else { b"task".to_vec() };
@@ -644,8 +648,10 @@ fn session_register<B: Backing>(fs: &mut Fs<B>, command: &Command, peer: Option<
         adapter: Some(adapter.id),
         pid: Some(pid),
         start: Some(start),
-        // The token matched, and the kernel named the process and its start time.
-        verified: adapter.verified,
+        // The token matched, and the kernel named the process and its start time. An integration
+        // vouches only for the tree that it runs in: a session of some other process is kept and
+        // tied, but its changes are observed, never confirmed.
+        verified: adapter.verified && own,
         connected: true,
         task: optional(command.word(2)).filter(|_| keeps_text),
         note: None,
@@ -656,6 +662,10 @@ fn session_register<B: Backing>(fs: &mut Fs<B>, command: &Command, peer: Option<
     let created = fs.capture.store.create_session(&session);
     fs.capture.refresh_registrations();
     match created {
+        Ok(id) if !own => done(vec![
+            format!("session: {}", id),
+            format!("unconfirmed: process {} isn't the registering process or one of its ancestors, so its changes will need review", pid),
+        ]),
         Ok(id) => done(vec![format!("session: {}", id)]),
         Err(errno) => failed("record the session", errno),
     }

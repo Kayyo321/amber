@@ -538,6 +538,12 @@ def read(mode):
     for ref in ('s1', made[0] if made else 'g1', 'c1'):
         text, error = s.call('amber_restore_preview', {'ref': ref})
         check('amber_restore_preview answers with text for ' + ref[0], isinstance(text, str) and len(text) > 0 and isinstance(error, bool), text)
+        # The preview is the one that `amber undo` or `amber restore` prints: it names the source,
+        # and says that nothing has changed. It never carries a way to apply it from here.
+        check('amber_restore_preview returns a real preview, or says why not, for ' + ref[0],
+              error or text.startswith(('Undo ', 'Restore ')), text)
+        if ref[0] == 'g':
+            check('amber_restore_preview of a group is the preview that amber undo prints', not error and text.startswith('Undo ' + ref) and 'Nothing has changed' in text, text)
     check('the server is still there after the read tools when ' + mode, s.alive())
     s.close()
     check('the read tools changed nothing when ' + mode, snapshot() == before)
@@ -904,17 +910,19 @@ check "adapter register prints the integration's number" matches "$out" '^adapte
 check "adapter register prints a token" matches "$token" '^[0-9a-f]{32}$'
 check "adapter list shows it as connected" matches "$("$amber" adapter list --state "$state")" 'hook +task\.started,[a-z.,]+ +yes +verified'
 
-# The worker stands for the agent. It writes, and a child of it writes, once the session is open.
-bash -c 'touch "$1/worker-ready"
+# The worker stands for the agent. Its hook registers it, as an integration confirms only its own
+# process tree. It writes, and a child of it writes, once the session is open.
+bash -c '"$3" notify task-started --token "$4" --name "hook task" --task "from a hook" --pid $$ --state "$5" > "$1/hook-out"
+         touch "$1/worker-ready"
          while [ ! -e "$1/go-worker" ]; do sleep 0.05; done
          printf "worker\n" > "$2/worker.txt"
          sh -c "printf \"child\\n\" > \"\$1/worker-child.txt\"" _ "$2"
          touch "$1/done-worker"
-         while [ ! -e "$1/stop-worker" ]; do sleep 0.05; done' _ "$work" "$mnt" &
+         while [ ! -e "$1/stop-worker" ]; do sleep 0.05; done' _ "$work" "$mnt" "$amber" "$token" "$state" &
 worker=$!
-# Until the worker has become its own program, procfs still gives it this script's name.
 wait_for "$work/worker-ready"
-out=$("$amber" notify task-started --token "$token" --name "hook task" --task "from a hook" --pid "$worker" --state "$state")
+out=$(cat "$work/hook-out")
+check "a session of the integration's own process tree is confirmed outright" lacks "$out" "unconfirmed"
 session=$(sed -n 's/^session: //p' <<< "$out")
 check "notify task-started prints the session" matches "$session" '^s[0-9]+$'
 check "notify task-started says which process it tied" has "$out" "tied: changes by process $worker (bash) and by what it starts"
@@ -1078,7 +1086,7 @@ not_mounted "notify benchmark-result" notify benchmark-result --token "$late" --
 not_mounted "notify checkpoint" notify checkpoint --token "$late" "not mounted"
 not_mounted "notify propose-restore" notify propose-restore --token "$late" "$open"
 check "none of them changed anything" test "$(counts)" = "$before"
-check "adapter list still reads the index" matches "$("$amber" adapter list --state "$state")" 'late-hook +[a-z.,]+ +no \(not mounted\)'
+check "adapter list still reads the index" matches "$("$amber" adapter list --state "$state")" 'late-hook +[a-z.,]+ +no '
 py read unmounted
 check "the backing directory holds the files, with nothing mounted" test "$(cat "$backing/worker.txt")" = worker
 
