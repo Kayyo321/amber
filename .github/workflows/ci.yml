@@ -30,7 +30,7 @@ jobs:
           gcc -std=c11 -Wall -Wextra -Werror -c crates/mountshim/mount.c -o /tmp/mount.o
           gcc -std=c11 -Wall -Wextra -Werror -c crates/native/sqlite_shim.c -o /tmp/sqlite_shim.o
       - name: Check the test scripts' syntax
-        run: bash -n tests/mount_test.sh && bash -n tests/release_gates.sh
+        run: for script in tests/*.sh; do bash -n "$script" || exit 1; done
 
   build:
     name: Build, prove and test
@@ -63,7 +63,7 @@ jobs:
           echo "common --override_module=rattle=$HOME/rattle/rattle" > user.bazelrc
       - name: Build Amber with its proofs
         run: |
-          bazel build //:amber //crates/core:amber_core //crates/wire:amber_wire //crates/blake3:amber_blake3
+          bazel build //:amber //crates/core:amber_core //crates/wire:amber_wire //crates/blake3:amber_blake3 //crates/plan:amber_plan
           awk '/fn [[:alnum:]_]+\(/ { fn=$0 }
                /^[[:space:]]*(requires|ensures) / { print FILENAME, fn, $0 }' crates/*/src/*.rt
           cat bazel-bin/crates/daemon/amber.verdict.axioms
@@ -71,3 +71,5 @@ jobs:
         run: bazel test //crates/...
       - name: Run the mount test and the release gates
         run: bazel test //tests:mount_test //tests:release_gates --run_under=sudo
+      - name: Run the workspace, status, restoration and integration tests
+        run: bazel test //tests:workspace_test //tests:status_test //tests:review_test //tests:mcp_test

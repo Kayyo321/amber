@@ -1,6 +1,6 @@
 //! How strongly a change is tied to a participant, and what follows from combining changes.
 
-/// Why Amber associates a change with a participant, strongest last. See section 12 of the spec.
+/// Why Amber associates a change with a participant, strongest last. See section 11 of the spec.
 #[derive(Clone, Copy)]
 pub enum Evidence {
     /// Nothing ties the change to a participant.

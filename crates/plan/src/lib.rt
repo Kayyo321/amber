@@ -1,5 +1,5 @@
-//! The planners behind Amber's activity grouping, sessions and guarded restoration. See section 12 of
-//! docs/amber.md.
+//! The planners behind Amber's activity grouping, sessions and guarded restoration. See sections 2 and
+//! 11 to 14 of docs/amber.md.
 //!
 //! Each function here is total and pure. Its contract states which evidence a dangerous answer needs,
 //! so the weak signals (a process name, a label, closeness in time, an adapter that went away, a

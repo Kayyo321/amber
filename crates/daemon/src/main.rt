@@ -1,4 +1,4 @@
-//! The `amber` command: mount, unmount, status and gc. See section 9 of docs/amber.md.
+//! The `amber` command: mount, unmount, status and gc. See section 17 of docs/amber.md.
 //!
 //! This is a first draft of all of v1: the passthrough mount with the reserved, read-only `.amber`
 //! namespace (M1), history capture into the CAS and SQLite index (M2), the four history views with
@@ -40,7 +40,7 @@ use amber_core::{ignore, mountinfo, paths};
 use amber_wire::BUFFER_LEN;
 
 const USAGE: &str = "usage:
-  amber mount   --backing DIR --mountpoint DIR [--state DIR] [--foreground]
+  amber mount   --backing DIR --mountpoint DIR [--state DIR] [--foreground] [--hide-history] [--baseline]
   amber unmount --mountpoint DIR [--state DIR]
   amber status  --state DIR
   amber gc      --state DIR [--max-bytes N] [--grace SECS]
@@ -541,6 +541,10 @@ fn serve_site(site: Site, mountpoint: &[u8], hide_history: bool, baseline: bool)
     if let Some(restoring) = fs.restoring.take() {
         let _ = fs.capture.store.end_restore(restoring.id, records::RESTORE_INTERRUPTED);
         ops::sweep_staged::<backend::LinuxBacking>(&fs.capture.store, root_fd, restoring.id);
+    }
+    // No integration is connected to a mount that is gone, and no process is tied to a session.
+    if let Err(message) = ops::settle_offline(&mut fs.capture.store) {
+        eprintln!("amber: {}", message);
     }
     // A mount that ends here ended cleanly: every pending batch was recorded or is a gap.
     if let Err(errno) = fs.capture.store.close_mount(epoch) {

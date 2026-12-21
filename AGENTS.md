@@ -22,6 +22,7 @@ Keep these in **pure Rattle** with contracts:
 - Ignore matching
 - Atomic-save coalescing
 - GC mark-and-sweep reachability
+- Attribution, coverage and restore planning (`crates/plan`)
 - `/dev/fuse` wire parser
 - BLAKE3 hashing
 
@@ -40,6 +41,8 @@ Isolate C FFI behind **narrow, explicitly audited shims**:
 1. **The backing directory owns live data.** After `amber unmount`, the backing directory is an ordinary filesystem tree with the user's files intact. Amber state (CAS objects, SQLite) lives outside that tree. Unmount must not require replaying Amber state to recover live bytes.
 2. **`.amber/` is virtual and read-only.** Reject mutations against virtual nodes and both operands of cross-namespace operations with `EROFS`; lexical normalization is not proof of backing-root confinement.
 3. **Virtual inodes are tagged.** Allocate low-range backing FUSE identities and high-range virtual identities; do not forward raw host inode numbers.
+
+4. **Only the user applies a restoration.** Every restoration starts as a preview, and no integration, MCP tool or process tied to a registered session can apply one. Attribution labels, process names and timing never decide what is restored without review; `crates/plan` does.
 
 Reject any change that weakens these invariants. For capture and GC changes, test crash recovery, durable reference publication, deletion preimages and open-handle pins. Do not describe v1 as POSIX-transparent, crash-atomic across stores, or a backup.
 
