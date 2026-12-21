@@ -1,12 +1,1265 @@
 //! The status view, activity, sessions, checkpoints, file history and results.
+//!
+//! Each command reads the index through `View`, and changes it only by sending a control command,
+//! which the daemon runs, or which runs here under the state lock when nothing is mounted.
+//!
+//! What these commands say about who wrote something is a label. A process name is what procfs
+//! gave, so it is printed as `process NAME (observed)`. Only a registered session or an
+//! experiment's own workspace is called confirmed, and that word comes from `View`.
 
 #![dialect(Rust)]
 
+use amber_plan::coverage::Protection;
+use amber_review::activity::{self, Change, FileChange, State, What};
+use amber_review::protocol::{self, Command};
+use amber_review::{git, text, when};
+use amber_term::render::{self, Entry, FileRow, Header, Style};
+
+use crate::backend::LinuxBacking;
+use crate::client::{self, Args, Target};
+use crate::ops;
+use crate::records::{self, Checkpoint, Session};
+use crate::sys;
+use crate::view::{self, Selection, Subject, View};
+
 /// This family's lines of `amber`'s usage.
-pub const USAGE: &str = "";
+pub const USAGE: &str = "  amber status [NAME] [--limit N] [--days N] [--all]
+  amber activity [--since WHEN] [--until WHEN] [--limit N]
+  amber session list
+  amber session show REF
+  amber session create --from WHEN [--to WHEN] --name NAME [--process NAME] [--note TEXT]
+  amber session end REF [--failed]
+  amber session rename REF NAME
+  amber session note REF TEXT
+  amber session pin REF
+  amber session unpin REF
+  amber session delete REF
+  amber checkpoint create [NAME]
+  amber checkpoint list
+  amber checkpoint show REF [--limit N]
+  amber checkpoint rename REF NAME
+  amber checkpoint delete REF
+  amber history PATH [--limit N]
+  amber check [--full]
+  amber result tests (--pass | --fail) [--name TEXT] [--summary TEXT] [--session REF] [--checkpoint]
+  amber result benchmark --name TEXT --value TEXT [--summary TEXT] [--session REF]
+  amber proposals
+  amber proposal dismiss N
+  each of these also takes [--workspace NAME | --state DIR] [--utc-offset +HH:MM] [--width N] [--no-color] [--ascii]
+  REF is s<N> for a session, g<N> for an automatic group and c<N> for a checkpoint
+  WHEN is now, -15m, -2h, -1d, @SECONDS, HH:MM, YYYY-MM-DD or \"YYYY-MM-DD HH:MM\"";
+
+const DAY_NS: i64 = 86_400_000_000_000;
+
+/// How many entries `amber status` shows, and from how many days, unless it is told otherwise.
+const STATUS_LIMIT: usize = 12;
+const STATUS_DAYS: u64 = 7;
+
+/// How many rows the lists show unless `--limit` says otherwise.
+const ACTIVITY_LIMIT: usize = 50;
+const HISTORY_LIMIT: usize = 50;
+const FILES_LIMIT: usize = 200;
+
+/// The longest process name that procfs gives.
+const COMM_MAX: usize = 15;
+
+/// Why a command didn't run.
+enum Fail {
+    /// Its arguments were wrong. The usage is printed too, and the exit status is 2.
+    Usage(String),
+    /// Anything else. The exit status is 1.
+    Other(String),
+}
+
+type Outcome = Result<u8, Fail>;
+
+fn usage(message: &str) -> Fail {
+    Fail::Usage(message.to_string())
+}
 
 /// Runs `command` if it is one of this family's, and returns its exit status.
 pub fn run(command: &[u8], args: &[Vec<u8>]) -> Option<u8> {
-    let _ = (command, args);
-    None
+    let outcome = match command {
+        b"status" => {
+            // `amber status --state DIR` and nothing else is the first version's status, which
+            // scripts read line by line. It stays as it was.
+            if args.len() == 2 && args[0].as_slice() == b"--state" {
+                return None;
+            }
+            status(args)
+        }
+        b"activity" => activity_list(args),
+        b"session" => session(args),
+        b"checkpoint" => checkpoint(args),
+        b"history" => history(args),
+        b"check" => check(args),
+        b"result" => result(args),
+        b"proposals" => proposals(args),
+        b"proposal" => proposal(args),
+        _ => return None,
+    };
+    Some(match outcome {
+        Ok(code) => code,
+        Err(Fail::Usage(message)) => {
+            eprintln!("amber: {}", shown(&message, &error_style(args)));
+            eprintln!("usage:\n{}", USAGE);
+            2
+        }
+        Err(Fail::Other(message)) => {
+            eprintln!("amber: {}", shown(&message, &error_style(args)));
+            1
+        }
+    })
+}
+
+/// What a command works with: its arguments, the workspace that it is about, and how to print.
+struct Call {
+    args: Args,
+    target: Target,
+    style: Style,
+    /// The UTC offset in seconds that times are read and shown in.
+    offset: i64,
+    now_ns: i64,
+    /// Whether the workspace is an experiment's own, so everything in it belongs to the experiment.
+    apart: bool,
+}
+
+fn parse(args: &[Vec<u8>], values: &[&[u8]], switches: &[&[u8]]) -> Result<Args, Fail> {
+    Args::parse(args, values, switches).map_err(Fail::Usage)
+}
+
+/// Refuses arguments that stand alone in a number that the command doesn't take. `form` is the
+/// command as the usage writes it.
+fn expect(args: &Args, least: usize, most: usize, form: &str) -> Result<(), Fail> {
+    if args.positional.len() < least || args.positional.len() > most {
+        return Err(Fail::Usage(format!("expected: amber {}", form)));
+    }
+    Ok(())
+}
+
+/// Finds the workspace. `named` is a workspace name that the command took as an argument.
+fn open(args: Args, named: Option<&[u8]>) -> Result<Call, Fail> {
+    let offset = args.offset().map_err(Fail::Usage)?;
+    let target = client::resolve(&args, named).map_err(Fail::Other)?;
+    let apart = target.entry.as_ref().map(|it| it.parent.is_some()).unwrap_or(false);
+    let style = args.style();
+    Ok(Call { args, target, style, offset, now_ns: client::now_ns(), apart })
+}
+
+/// Reads the workspace's index. The process has one SQLite connection, and a command that runs here
+/// because nothing is mounted needs it, so no view is held while a command is sent.
+fn load(call: &Call) -> Result<View, Fail> {
+    View::load(&call.target).map_err(Fail::Other)
+}
+
+/// One line as the views print it: escaped, and in ASCII where the terminal shows no more.
+/// `render` keeps its escaping to itself, and a table of one cell is that escaping and nothing else.
+fn shown(line: &str, style: &Style) -> String {
+    let plain = Style { width: style.width, color: false, unicode: style.unicode };
+    let mut out = render::table(&[], &[vec![line.to_string()]], &plain);
+    if out.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
+fn say(line: &str, style: &Style) {
+    println!("{}", shown(line, style));
+}
+
+/// Prints what `render` drew, which ends its own last line.
+fn show(drawn: &str) {
+    if !drawn.is_empty() {
+        println!("{}", drawn.strip_suffix('\n').unwrap_or(drawn));
+    }
+}
+
+/// How to write an error: with no colour, and in ASCII if the command was asked for that or the
+/// terminal shows no more. An error may come before the arguments are read, so this reads `--ascii`
+/// itself.
+fn error_style(args: &[Vec<u8>]) -> Style {
+    let style = Args { positional: Vec::new(), flags: Vec::new() }.style();
+    Style { width: style.width, color: false, unicode: style.unicode && !args.iter().any(|it| it.as_slice() == b"--ascii") }
+}
+
+/// Prints a reply's lines as `client::print_reply` does, and in ASCII where the style says so.
+fn print_reply(lines: &[Vec<u8>], style: &Style) {
+    for line in lines {
+        let text = shown(&text::display(line), style);
+        if line.starts_with(b"amber:") {
+            eprintln!("{}", text);
+        } else {
+            println!("{}", text);
+        }
+    }
+}
+
+fn send(call: &Call, verb: &[u8], words: &[&[u8]]) -> Result<(Vec<Vec<u8>>, u8), Fail> {
+    client::send(&call.target, &Command::new(verb, words)).map_err(Fail::Other)
+}
+
+/// A workspace with nothing mounted, opened to run more than one command here.
+///
+/// The value of a flag that counts rows.
+fn count(args: &Args, flag: &[u8], default: usize) -> Result<usize, Fail> {
+    match args.value(flag) {
+        Some(value) => match text::number(value) {
+            Some(it) if it > 0 && it <= 1_000_000 => Ok(it as usize),
+            _ => Err(Fail::Usage(format!("{} needs a whole number from 1 to 1000000", text::display(flag)))),
+        },
+        None => Ok(default),
+    }
+}
+
+/// The time that a flag names, in UTC nanoseconds.
+fn moment(call: &Call, flag: &[u8]) -> Result<Option<i64>, Fail> {
+    match call.args.value(flag) {
+        Some(value) => match when::parse(value, call.now_ns, call.offset) {
+            Some(ns) => Ok(Some(ns)),
+            None => Err(Fail::Usage(format!(
+                "{} isn't a time that {} takes; try 14:30, \"2026-12-20 14:30\", -2h or now",
+                text::display(value),
+                text::display(flag)
+            ))),
+        },
+        None => Ok(None),
+    }
+}
+
+fn reference(word: &[u8]) -> Result<Subject, Fail> {
+    view::parse_subject(word).ok_or(Fail::Other(format!(
+        "{} isn't a reference; a session is s<N>, an automatic group g<N> and a checkpoint c<N>",
+        text::display(word)
+    )))
+}
+
+/// The number of the session that `word` names, as the control commands take it.
+fn session_id(word: &[u8]) -> Result<u64, Fail> {
+    match reference(word)? {
+        Subject::Session(id) => Ok(id),
+        Subject::Group(_) => Err(Fail::Other(format!(
+            "{} is an automatic group, which has no record to change; `amber session create` makes a session over its time",
+            text::display(word)
+        ))),
+        _ => Err(Fail::Other(format!("{} isn't a session; `amber session list` shows them", text::display(word)))),
+    }
+}
+
+fn checkpoint_id(word: &[u8]) -> Result<u64, Fail> {
+    match reference(word)? {
+        Subject::Checkpoint(id) => Ok(id),
+        _ => Err(Fail::Other(format!("{} isn't a checkpoint; `amber checkpoint list` shows them", text::display(word)))),
+    }
+}
+
+fn digits(id: u64) -> Vec<u8> {
+    id.to_string().into_bytes()
+}
+
+fn plural(count: usize, one: &str, many: &str) -> String {
+    format!("{} {}", count, if count == 1 { one } else { many })
+}
+
+/// `label: value`, with the values of a block lined up.
+fn fact(label: &str, value: &str, style: &Style) {
+    let mut line = String::from(label);
+    line.push(':');
+    while line.len() < 13 {
+        line.push(' ');
+    }
+    line.push_str(value);
+    say(&line, style);
+}
+
+// The status view.
+
+/// Whether nothing was ever mounted from the state directory: it has no index, or isn't there.
+fn is_unused(state: &[u8]) -> bool {
+    let mut path = state.to_vec();
+    path.extend_from_slice(b"/amber.db");
+    matches!(sys::stat_at(sys::AT_FDCWD, &path), Err(sys::ENOENT) | Err(sys::ENOTDIR))
+}
+
+/// The workspace's backing directory: what the registry says, or else what the index recorded.
+fn backing_of(target: &Target, view: Option<&View>) -> Option<Vec<u8>> {
+    match &target.backing {
+        Some(backing) => Some(backing.clone()),
+        None => match view?.store.backing() {
+            Ok(Some((_, _, path))) => Some(path),
+            _ => None,
+        },
+    }
+}
+
+/// The branch that the backing directory has checked out, or the start of a detached commit's ID,
+/// if the directory is a Git work tree. This reads Git's own files; Amber never runs `git`.
+fn branch_of(backing: &[u8]) -> Option<Vec<u8>> {
+    let head_in = |dir: &[u8]| -> Option<Vec<u8>> {
+        let mut path = dir.to_vec();
+        path.extend_from_slice(b"/HEAD");
+        client::read_file(&path, 4096).ok().flatten()
+    };
+    let mut dot_git = backing.to_vec();
+    dot_git.extend_from_slice(b"/.git");
+    let head = match head_in(&dot_git) {
+        Some(head) => head,
+        // A worktree's or a submodule's `.git` is a file that says where its Git directory is.
+        None => {
+            let file = client::read_file(&dot_git, 4096).ok().flatten()?;
+            head_in(&git::resolve(backing, &git::parse_gitfile(&file)?))?
+        }
+    };
+    match git::parse_head(&head)? {
+        git::Head::Branch(name) => Some(name),
+        git::Head::Ref(name) => Some(name),
+        git::Head::Detached(start) => Some(start),
+    }
+}
+
+fn newest_first(entries: &mut Vec<Entry>) {
+    entries.sort_by(|x, y| y.time_ns.cmp(&x.time_ns));
+}
+
+/// `amber status [NAME]`: the workspace's standing and its latest activity, in a box.
+fn status(args: &[Vec<u8>]) -> Outcome {
+    let args = parse(args, &[&b"--limit"[..], b"--days"], &[&b"--all"[..]])?;
+    expect(&args, 0, 1, "status [NAME] [--limit N] [--days N] [--all]")?;
+    // `--all` lifts both bounds, and either flag puts its own back.
+    let everything = args.has(b"--all");
+    let limit = count(&args, b"--limit", if everything { usize::MAX } else { STATUS_LIMIT })?;
+    let days = match args.value(b"--days") {
+        Some(value) => match text::number(value) {
+            Some(days) if days > 0 && days <= 100_000 => Some(days),
+            _ => return Err(usage("--days needs a whole number from 1 to 100000")),
+        },
+        None if everything => None,
+        None => Some(STATUS_DAYS),
+    };
+    let named = args.positional.first().cloned();
+    let call = open(args, named.as_deref())?;
+    let since = match days {
+        Some(days) => call.now_ns.saturating_sub((days as i64).saturating_mul(DAY_NS)),
+        None => i64::MIN,
+    };
+
+    let live = client::live(&call.target);
+    // A workspace that was never mounted has no index. That is a standing to show, not an error.
+    let view = match View::load(&call.target) {
+        Ok(view) => Some(view),
+        Err(_) if is_unused(&call.target.state) => None,
+        Err(message) => return Err(Fail::Other(message)),
+    };
+    let (protection, notes) = match &view {
+        Some(view) => view.protection(&call.target, live.as_ref()),
+        None => (Protection::Inactive, vec!["never mounted: there is no history yet".to_string()]),
+    };
+    let mut entries = match &view {
+        Some(view) => view.timeline(call.apart, i64::MIN, call.now_ns),
+        None => Vec::new(),
+    };
+    newest_first(&mut entries);
+    let total = entries.len();
+    let latest: Vec<Entry> = entries.into_iter().filter(|it| it.time_ns >= since).take(limit).collect();
+
+    let header = Header {
+        workspace: call.target.name.clone().unwrap_or(call.target.state.clone()),
+        branch: backing_of(&call.target, view.as_ref()).and_then(|backing| branch_of(&backing)),
+        protection,
+        notes,
+    };
+    show(&render::status(&header, &latest, call.now_ns, call.offset, &call.style));
+    if latest.len() < total {
+        let more = total - latest.len();
+        say(
+            &format!("{} not shown here; `amber activity` lists them.", plural(more, "more entry is", "more entries are")),
+            &call.style,
+        );
+    }
+    Ok(if matches!(protection, Protection::Protected) { 0 } else { 3 })
+}
+
+// Activity.
+
+/// Who an entry is shown under, in words that claim no more than the record does. An automatic
+/// group and a session over a time window carry a process name, which is what procfs gave and
+/// nothing more. Anything else that has a name got it from an integration.
+fn who_words(view: &View, entry: &Entry) -> String {
+    if entry.who.is_empty() {
+        return "-".to_string();
+    }
+    let observed = match view::parse_subject(entry.reference.as_bytes()) {
+        Some(Subject::Group(_)) => true,
+        Some(Subject::Session(id)) => view.session(id).map(|it| it.kind != records::SESSION_REGISTERED).unwrap_or(true),
+        _ => false,
+    };
+    if observed {
+        format!("process {} (observed)", text::display(&entry.who))
+    } else {
+        format!("integration {}", text::display(&entry.who))
+    }
+}
+
+/// `amber activity`: the status view's entries as a plain table, newest first.
+fn activity_list(args: &[Vec<u8>]) -> Outcome {
+    let args = parse(args, &[&b"--since"[..], b"--until", b"--limit"], &[])?;
+    expect(&args, 0, 0, "activity [--since WHEN] [--until WHEN] [--limit N]")?;
+    let call = open(args, None)?;
+    let since = moment(&call, b"--since")?.unwrap_or(i64::MIN);
+    let until = moment(&call, b"--until")?.unwrap_or(i64::MAX);
+    if until < since {
+        return Err(Fail::Other("--until is before --since".to_string()));
+    }
+    let limit = count(&call.args, b"--limit", ACTIVITY_LIMIT)?;
+    let view = load(&call)?;
+    let mut entries = view.timeline(call.apart, since, call.now_ns);
+    entries.retain(|it| it.time_ns <= until);
+    newest_first(&mut entries);
+    if entries.is_empty() {
+        say("No recorded activity in that time.", &call.style);
+        return Ok(0);
+    }
+    let rows: Vec<Vec<String>> = entries
+        .iter()
+        .take(limit)
+        .map(|entry| {
+            vec![
+                View::stamp(entry.time_ns, call.offset),
+                if entry.reference.is_empty() { "-".to_string() } else { entry.reference.clone() },
+                who_words(&view, entry),
+                text::display(&entry.title),
+                entry.lines.first().cloned().unwrap_or_default(),
+            ]
+        })
+        .collect();
+    say(&format!("Activity, newest first. Times are in {}.", when::zone(call.offset)), &call.style);
+    show(&render::table(&["TIME", "REF", "WHO", "WHAT", "DETAIL"], &rows, &call.style));
+    if entries.len() > limit {
+        say(&format!("{} not shown; pass --limit or --until.", plural(entries.len() - limit, "older entry is", "older entries are")), &call.style);
+    }
+    Ok(0)
+}
+
+// Sessions.
+
+fn session(args: &[Vec<u8>]) -> Outcome {
+    let (verb, rest) = match args.split_first() {
+        Some(it) => it,
+        None => return Err(usage("session needs list, show, create, end, rename, note, pin, unpin or delete")),
+    };
+    match verb.as_slice() {
+        b"list" => session_list(rest),
+        b"show" => session_show(rest),
+        b"create" => session_create(rest),
+        b"end" => session_end(rest),
+        b"rename" => session_edit(rest, b"name", "session rename REF NAME"),
+        b"note" => session_edit(rest, b"note", "session note REF TEXT"),
+        b"pin" => session_pin(rest, true),
+        b"unpin" => session_pin(rest, false),
+        b"delete" => session_delete(rest),
+        _ => Err(Fail::Usage(format!("session has no command {}", text::display(verb)))),
+    }
+}
+
+fn session_kind(kind: i64) -> &'static str {
+    match kind {
+        records::SESSION_WINDOW => "time window",
+        records::SESSION_REGISTERED => "registered by an integration",
+        records::SESSION_EXPERIMENT => "experiment",
+        _ => "unknown",
+    }
+}
+
+/// Who a session's changes are shown under. A process name is an observation, and a session over
+/// a time window with no name is of everything recorded in the window.
+fn session_who(view: &View, session: &Session) -> String {
+    if session.kind == records::SESSION_REGISTERED {
+        let name = view.adapter_name(session.adapter);
+        return if name.is_empty() { "an integration".to_string() } else { format!("integration {}", text::display(&name)) };
+    }
+    match &session.comm {
+        Some(comm) => format!("process {} (observed)", text::display(comm)),
+        None => "everything in the window".to_string(),
+    }
+}
+
+fn session_outcome(session: &Session) -> &'static str {
+    match (session.to_ns, session.outcome) {
+        (None, _) => "in progress",
+        (_, Some(records::OUTCOME_COMPLETED)) => "completed",
+        (_, Some(records::OUTCOME_FAILED)) => "failed",
+        (_, Some(_)) => "unknown",
+        // Its integration went away, or the daemon did, before either said how it ended.
+        (_, None) if session.kind == records::SESSION_REGISTERED => "ended without saying how",
+        (_, None) => "none recorded",
+    }
+}
+
+fn session_list(args: &[Vec<u8>]) -> Outcome {
+    let args = parse(args, &[], &[])?;
+    expect(&args, 0, 0, "session list")?;
+    let call = open(args, None)?;
+    let view = load(&call)?;
+    if view.sessions.is_empty() {
+        say("No sessions. `amber session create --from WHEN --name NAME` makes one over a time window.", &call.style);
+        return Ok(0);
+    }
+    let rows: Vec<Vec<String>> = view
+        .sessions
+        .iter()
+        .rev()
+        .map(|session| {
+            let mut state = session_outcome(session).to_string();
+            if session.pinned {
+                state.push_str(", pinned");
+            }
+            vec![
+                format!("s{}", session.id),
+                View::stamp(session.from_ns, call.offset),
+                match session.to_ns {
+                    Some(to_ns) => View::stamp(to_ns, call.offset),
+                    None => "open".to_string(),
+                },
+                session_kind(session.kind).to_string(),
+                session_who(&view, session),
+                state,
+                text::display(&session.name),
+            ]
+        })
+        .collect();
+    say(&format!("Sessions, newest first. Times are in {}.", when::zone(call.offset)), &call.style);
+    show(&render::table(&["REF", "FROM", "TO", "KIND", "WHO", "OUTCOME", "NAME"], &rows, &call.style));
+    Ok(0)
+}
+
+/// A short word for what a set of changes did to a file, from what it held before and after.
+fn file_tag(file: &FileChange) -> &'static str {
+    match (file.before, file.after) {
+        (State::Unknown, _) | (_, State::Unknown) => "unknown",
+        (State::Absent, State::Absent) => "unchanged",
+        (State::Absent, State::Present(_)) => "created",
+        (State::Present(_), State::Absent) => "deleted",
+        (State::Present(before), State::Present(after)) => {
+            if before == after {
+                "unchanged"
+            } else {
+                "modified"
+            }
+        }
+    }
+}
+
+/// What a selection may claim, and why its coverage isn't complete.
+fn print_claims(selection: &Selection, style: &Style) {
+    fact("attribution", view::confidence_words(selection.confidence), style);
+    fact("coverage", view::coverage_words(selection.coverage), style);
+    for note in &selection.notes {
+        say(&format!("  {}", note), style);
+    }
+}
+
+fn session_show(args: &[Vec<u8>]) -> Outcome {
+    let args = parse(args, &[], &[])?;
+    expect(&args, 1, 1, "session show REF")?;
+    let call = open(args, None)?;
+    let subject = reference(&call.args.positional[0])?;
+    let view = load(&call)?;
+    let selection = view.select(&subject, call.apart, call.now_ns).map_err(Fail::Other)?;
+    let style = &call.style;
+    let record = match subject {
+        Subject::Session(id) => view.session(id),
+        _ => None,
+    };
+
+    say(&format!("{}  {}", view::subject_name(&subject), text::display(&selection.title)), style);
+    let from = View::stamp(selection.from_ns, call.offset);
+    let zone = when::zone(call.offset);
+    match record {
+        Some(session) => {
+            fact("kind", session_kind(session.kind), style);
+            match session.to_ns {
+                Some(to_ns) => fact("window", &format!("{} to {} ({})", from, View::stamp(to_ns, call.offset), zone), style),
+                None => fact("window", &format!("{} until now ({}); still open", from, zone), style),
+            }
+            fact("who", &session_who(&view, session), style);
+            if let Some(task) = &session.task {
+                fact("task", &text::display(task), style);
+            }
+            if let Some(note) = &session.note {
+                fact("note", &text::display(note), style);
+            }
+            fact("pinned", if session.pinned { "yes: retention keeps its revisions" } else { "no" }, style);
+            fact("outcome", session_outcome(session), style);
+        }
+        None => {
+            fact("kind", "automatic group, by process name and time", style);
+            fact("window", &format!("{} to {} ({})", from, View::stamp(selection.to_ns, call.offset), zone), style);
+            let who = if selection.who.is_empty() {
+                "no process observed".to_string()
+            } else {
+                format!("process {} (observed)", text::display(&selection.who))
+            };
+            fact("who", &who, style);
+        }
+    }
+    print_claims(&selection, style);
+    say(&view.summary(&selection.members), style);
+
+    let rows: Vec<FileRow> = activity::files(&view.changes, &selection.members)
+        .iter()
+        .map(|file| {
+            let mut note = plural(file.revisions, "revision", "revisions");
+            if let Some(from) = &file.moved_from {
+                note.push_str(&format!(", moved here from {}", text::display(from)));
+            }
+            FileRow { path: file.path.clone(), tag: file_tag(file).to_string(), added: None, removed: None, note }
+        })
+        .collect();
+    if !rows.is_empty() {
+        say("", style);
+        show(&render::files(&rows, style));
+    }
+    Ok(0)
+}
+
+/// `amber session create`: a session over a time window, made afterwards.
+fn session_create(args: &[Vec<u8>]) -> Outcome {
+    let form = "session create --from WHEN [--to WHEN] --name NAME [--process NAME] [--note TEXT]";
+    let args = parse(args, &[&b"--from"[..], b"--to", b"--name", b"--process", b"--note"], &[])?;
+    expect(&args, 0, 0, form)?;
+    let call = open(args, None)?;
+    let from_ns = match moment(&call, b"--from")? {
+        Some(it) => it,
+        None => return Err(usage("session create needs --from WHEN")),
+    };
+    let to_ns = moment(&call, b"--to")?.unwrap_or(call.now_ns);
+    let name = match call.args.value(b"--name") {
+        Some(name) if !name.is_empty() => name,
+        _ => return Err(usage("session create needs --name NAME")),
+    };
+    if to_ns < from_ns {
+        return Err(Fail::Other("a session can't end before it starts: --to is before --from".to_string()));
+    }
+    let process = call.args.value(b"--process").unwrap_or(b"");
+    if process.len() > COMM_MAX {
+        return Err(Fail::Other(format!(
+            "{} is longer than a process name as procfs gives it, which is at most {} bytes",
+            text::display(process),
+            COMM_MAX
+        )));
+    }
+    let note = call.args.value(b"--note").unwrap_or(b"");
+    // An empty end would make an open session, so the end is always sent.
+    let (lines, code) =
+        send(&call, b"session-create", &[name, from_ns.to_string().as_bytes(), to_ns.to_string().as_bytes(), process, note])?;
+    let id = match protocol::value_of(&lines, b"session").and_then(text::number) {
+        Some(id) if code == 0 => id,
+        _ => {
+            print_reply(&lines, &call.style);
+            return Ok(if code == 0 { 1 } else { code });
+        }
+    };
+    let style = &call.style;
+    say(
+        &format!(
+            "Created session s{} \"{}\": {} to {} ({}).",
+            id,
+            text::display(name),
+            View::stamp(from_ns, call.offset),
+            View::stamp(to_ns, call.offset),
+            when::zone(call.offset)
+        ),
+        style,
+    );
+    let what = if process.is_empty() {
+        "It names what was recorded in that time.".to_string()
+    } else {
+        format!("It names what was recorded in that time under the process name {}.", text::display(process))
+    };
+    // In an experiment's own workspace every change is the experiment's, and the session's
+    // attribution below says so. Anywhere else a window is only a stretch of time.
+    if call.apart {
+        say(&format!("{} This workspace is an experiment's own, so its changes are the experiment's, whoever wrote them.", what), style);
+    } else {
+        say(&format!("{} It claims nothing about who made the changes.", what), style);
+    }
+    // The session is in the index now, so what it covers is read from there.
+    let view = load(&call)?;
+    let selection = view.select(&Subject::Session(id), call.apart, call.now_ns).map_err(Fail::Other)?;
+    say(&view.summary(&selection.members), style);
+    print_claims(&selection, style);
+    Ok(0)
+}
+
+/// Sends a command that changes one record and says `done` if it did. A refusal is printed as the
+/// daemon worded it.
+fn change(call: &Call, verb: &[u8], words: &[&[u8]], done: &str) -> Outcome {
+    let (lines, code) = send(call, verb, words)?;
+    if code != 0 {
+        print_reply(&lines, &call.style);
+        return Ok(code);
+    }
+    say(done, &call.style);
+    Ok(0)
+}
+
+fn session_end(args: &[Vec<u8>]) -> Outcome {
+    let args = parse(args, &[], &[&b"--failed"[..]])?;
+    expect(&args, 1, 1, "session end REF [--failed]")?;
+    let call = open(args, None)?;
+    let id = session_id(&call.args.positional[0])?;
+    let outcome = if call.args.has(b"--failed") { "failed" } else { "completed" };
+    change(&call, b"session-end", &[&digits(id), outcome.as_bytes(), b""], &format!("Ended s{} as {}.", id, outcome))
+}
+
+/// `amber session rename` and `amber session note`: one field of the session's record.
+fn session_edit(args: &[Vec<u8>], field: &[u8], form: &str) -> Outcome {
+    let args = parse(args, &[], &[])?;
+    expect(&args, 2, 2, form)?;
+    let call = open(args, None)?;
+    let id = session_id(&call.args.positional[0])?;
+    let value = call.args.positional[1].as_slice();
+    let done = match (field, value.is_empty()) {
+        (b"name", true) => return Err(usage("a session's name can't be empty")),
+        (b"name", false) => format!("Renamed s{} to \"{}\".", id, text::display(value)),
+        (_, true) => format!("Cleared the note of s{}.", id),
+        (_, false) => format!("Set the note of s{}.", id),
+    };
+    change(&call, b"session-edit", &[&digits(id), field, value], &done)
+}
+
+fn session_pin(args: &[Vec<u8>], pinned: bool) -> Outcome {
+    let args = parse(args, &[], &[])?;
+    expect(&args, 1, 1, if pinned { "session pin REF" } else { "session unpin REF" })?;
+    let call = open(args, None)?;
+    let id = session_id(&call.args.positional[0])?;
+    let done = if pinned {
+        format!("Pinned s{}: retention keeps its revisions.", id)
+    } else {
+        format!("Unpinned s{}: retention treats its revisions like any others.", id)
+    };
+    change(&call, b"session-edit", &[&digits(id), b"pinned", if pinned { b"1" } else { b"0" }], &done)
+}
+
+fn session_delete(args: &[Vec<u8>]) -> Outcome {
+    let args = parse(args, &[], &[])?;
+    expect(&args, 1, 1, "session delete REF")?;
+    let call = open(args, None)?;
+    let id = session_id(&call.args.positional[0])?;
+    change(
+        &call,
+        b"session-delete",
+        &[&digits(id)],
+        &format!("Deleted the session s{}. The history itself stays: every revision that it named is still recorded.", id),
+    )
+}
+
+// Checkpoints.
+
+fn checkpoint(args: &[Vec<u8>]) -> Outcome {
+    let (verb, rest) = match args.split_first() {
+        Some(it) => it,
+        None => return Err(usage("checkpoint needs create, list, show, rename or delete")),
+    };
+    match verb.as_slice() {
+        b"create" => checkpoint_create(rest),
+        b"list" => checkpoint_list(rest),
+        b"show" => checkpoint_show(rest),
+        b"rename" => checkpoint_rename(rest),
+        b"delete" => checkpoint_delete(rest),
+        _ => Err(Fail::Usage(format!("checkpoint has no command {}", text::display(verb)))),
+    }
+}
+
+fn checkpoint_kind(kind: i64) -> &'static str {
+    match kind {
+        records::CHECKPOINT_MANUAL => "manual",
+        records::CHECKPOINT_BASELINE => "baseline",
+        records::CHECKPOINT_BEFORE_RESTORE => "before a restoration",
+        records::CHECKPOINT_TESTS_PASSED => "tests passed",
+        records::CHECKPOINT_REQUESTED => "requested",
+        _ => "unknown",
+    }
+}
+
+/// Whether a checkpoint holds every tracked file as it was, or what it lacks.
+fn checkpoint_held(checkpoint: &Checkpoint) -> String {
+    if checkpoint.complete {
+        "complete".to_string()
+    } else if checkpoint.uncovered > 0 {
+        format!("{} not held", plural(checkpoint.uncovered as usize, "file", "files"))
+    } else {
+        // Nothing was left out, but a writer had a file open, and that file is held as last recorded.
+        "incomplete: a file was open for writing".to_string()
+    }
+}
+
+/// `amber checkpoint create [NAME]`: records every tracked file as it is now.
+fn checkpoint_create(args: &[Vec<u8>]) -> Outcome {
+    let args = parse(args, &[], &[])?;
+    expect(&args, 0, 1, "checkpoint create [NAME]")?;
+    let call = open(args, None)?;
+    let name = call.args.positional.first().map(|it| it.as_slice()).unwrap_or(b"");
+    let (lines, code) = send(&call, b"checkpoint", &[b"manual", name, b""])?;
+    print_reply(&lines, &call.style);
+    if code == 0 {
+        if let Some(id) = protocol::value_of(&lines, b"checkpoint").and_then(text::number) {
+            if protocol::value_of(&lines, b"complete") == Some(b"yes") {
+                say(&format!("Created checkpoint c{}. `amber checkpoint show c{}` lists what it holds.", id, id), &call.style);
+            } else {
+                say(&format!("Created checkpoint c{}, which is incomplete. `amber checkpoint show c{}` lists what it couldn't hold.", id, id), &call.style);
+            }
+        }
+    }
+    Ok(code)
+}
+
+fn checkpoint_list(args: &[Vec<u8>]) -> Outcome {
+    let args = parse(args, &[], &[])?;
+    expect(&args, 0, 0, "checkpoint list")?;
+    let call = open(args, None)?;
+    let view = load(&call)?;
+    if view.checkpoints.is_empty() {
+        say("No checkpoints. `amber checkpoint create [NAME]` makes one.", &call.style);
+        return Ok(0);
+    }
+    let rows: Vec<Vec<String>> = view
+        .checkpoints
+        .iter()
+        .rev()
+        .map(|it| {
+            vec![
+                format!("c{}", it.id),
+                View::stamp(it.time_ns, call.offset),
+                checkpoint_kind(it.kind).to_string(),
+                match &it.name {
+                    Some(name) => text::display(name),
+                    None => "-".to_string(),
+                },
+                it.files.to_string(),
+                checkpoint_held(it),
+            ]
+        })
+        .collect();
+    say(&format!("Checkpoints, newest first. Times are in {}.", when::zone(call.offset)), &call.style);
+    show(&render::table(&["REF", "TIME", "KIND", "NAME", "FILES", "HELD"], &rows, &call.style));
+    Ok(0)
+}
+
+fn checkpoint_show(args: &[Vec<u8>]) -> Outcome {
+    let args = parse(args, &[&b"--limit"[..]], &[])?;
+    expect(&args, 1, 1, "checkpoint show REF [--limit N]")?;
+    let call = open(args, None)?;
+    let id = checkpoint_id(&call.args.positional[0])?;
+    let limit = count(&call.args, b"--limit", FILES_LIMIT)?;
+    let view = load(&call)?;
+    let checkpoint = view.checkpoint(id).ok_or(Fail::Other(format!("no checkpoint c{} in this workspace", id)))?;
+    let files = view
+        .store
+        .checkpoint_files(id)
+        .map_err(|errno| Fail::Other(format!("can't read the checkpoint's files: {}", crate::describe(errno))))?;
+    let style = &call.style;
+    let title = match &checkpoint.name {
+        Some(name) => format!("c{}  {}", id, text::display(name)),
+        None => format!("c{}", id),
+    };
+    say(&title, style);
+    fact("kind", checkpoint_kind(checkpoint.kind), style);
+    fact("made", &format!("{} ({})", View::stamp(checkpoint.time_ns, call.offset), when::zone(call.offset)), style);
+    let holds = plural(checkpoint.files as usize, "file", "files");
+    fact("holds", &if checkpoint.scoped { format!("{}: only what a restoration was about to replace", holds) } else { holds }, style);
+    fact("held", &checkpoint_held(checkpoint), style);
+    if checkpoint.gaps > 0 {
+        fact("gaps", &format!("the history had {} then", plural(checkpoint.gaps as usize, "gap", "gaps")), style);
+    }
+    let rows: Vec<FileRow> = files
+        .iter()
+        .take(limit)
+        .map(|file| {
+            let (tag, note) = match file.state {
+                State::Present(_) => ("present", String::new()),
+                State::Absent => ("absent", String::new()),
+                State::Unknown => ("not held", file.reason.as_ref().map(|it| text::display(it)).unwrap_or_default()),
+            };
+            FileRow { path: file.path.clone(), tag: tag.to_string(), added: None, removed: None, note }
+        })
+        .collect();
+    if !rows.is_empty() {
+        say("", style);
+        show(&render::files(&rows, style));
+    }
+    if files.len() > limit {
+        say(&format!("{} not shown; pass --limit.", plural(files.len() - limit, "more file is", "more files are")), style);
+    }
+    Ok(0)
+}
+
+fn checkpoint_rename(args: &[Vec<u8>]) -> Outcome {
+    let args = parse(args, &[], &[])?;
+    expect(&args, 2, 2, "checkpoint rename REF NAME")?;
+    let call = open(args, None)?;
+    let id = checkpoint_id(&call.args.positional[0])?;
+    let name = call.args.positional[1].as_slice();
+    let done = if name.is_empty() {
+        format!("Cleared the name of c{}.", id)
+    } else {
+        format!("Renamed c{} to \"{}\".", id, text::display(name))
+    };
+    change(&call, b"checkpoint-rename", &[&digits(id), name], &done)
+}
+
+fn checkpoint_delete(args: &[Vec<u8>]) -> Outcome {
+    let args = parse(args, &[], &[])?;
+    expect(&args, 1, 1, "checkpoint delete REF")?;
+    let call = open(args, None)?;
+    let id = checkpoint_id(&call.args.positional[0])?;
+    change(&call, b"checkpoint-delete", &[&digits(id)], &format!("Deleted the checkpoint c{}. The files' own history stays.", id))
+}
+
+// One file's history.
+
+/// `path` without its empty and `.` components, and with each `..` taken together with the name
+/// before it. Nothing if a `..` would leave the start. This reads the path's text and no directory,
+/// so it is only for a path that the kernel can't resolve any more.
+fn tidy(path: &[u8]) -> Option<Vec<u8>> {
+    let mut parts: Vec<&[u8]> = Vec::new();
+    for part in path.split(|byte| *byte == b'/') {
+        match part {
+            b"" | b"." => {}
+            b".." => {
+                parts.pop()?;
+            }
+            _ => parts.push(part),
+        }
+    }
+    Some(parts.join(&b"/"[..]))
+}
+
+/// The absolute path that `path` names from the current directory. Its directory is as the kernel
+/// resolves it, if that still exists: a file that was deleted has no path left to resolve, and its
+/// directory may be gone too, so then the path is taken as it is written.
+fn absolute(path: &[u8]) -> Option<Vec<u8>> {
+    let mut full = Vec::new();
+    if path.first() != Some(&b'/') {
+        let (fd, here) = crate::canonical(b".").ok()?;
+        sys::close(fd);
+        full = here;
+    }
+    full.push(b'/');
+    full.extend_from_slice(path);
+    let tidied = tidy(&full)?;
+    let (directory, name) = match tidied.iter().rposition(|byte| *byte == b'/') {
+        Some(at) => (&tidied[..at], &tidied[at + 1..]),
+        None => (&tidied[..0], &tidied[..]),
+    };
+    let mut parent = b"/".to_vec();
+    parent.extend_from_slice(directory);
+    if let Ok((fd, resolved)) = crate::canonical(&parent) {
+        sys::close(fd);
+        parent = resolved;
+    }
+    if parent.last() != Some(&b'/') {
+        parent.push(b'/');
+    }
+    parent.extend_from_slice(name);
+    Some(parent)
+}
+
+/// `path` relative to `root`, if it lies below it.
+fn below(path: &[u8], root: &[u8]) -> Option<Vec<u8>> {
+    if path.len() > root.len() + 1 && path.starts_with(root) && path[root.len()] == b'/' {
+        Some(path[root.len() + 1..].to_vec())
+    } else {
+        None
+    }
+}
+
+/// The tracked paths that `given` may name, likeliest first: where it points inside the
+/// workspace's mountpoint or backing directory, as a shell would read it, and then the path as it
+/// is written, from the workspace's root.
+fn tracked_paths(call: &Call, view: &View, given: &[u8]) -> Vec<Vec<u8>> {
+    let mut roots: Vec<Vec<u8>> = Vec::new();
+    roots.extend(call.target.mountpoint.clone());
+    roots.extend(client::mountpoint_of(&call.target.state));
+    roots.extend(backing_of(&call.target, Some(view)));
+    let mut found: Vec<Vec<u8>> = Vec::new();
+    if let Some(full) = absolute(given) {
+        for root in &roots {
+            if let Some(path) = below(&full, root) {
+                if !found.contains(&path) {
+                    found.push(path);
+                }
+            }
+        }
+    }
+    if given.first() != Some(&b'/') {
+        if let Some(path) = tidy(given) {
+            if !path.is_empty() && !found.contains(&path) {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+fn what_words(change: &Change) -> String {
+    match change.what {
+        What::Captured => "captured".to_string(),
+        What::Preimaged => "preimage".to_string(),
+        What::Deleted => "deleted".to_string(),
+        What::Departed => "moved away".to_string(),
+        What::Arrived => match &change.source {
+            Some(source) => format!("moved here from {}", text::display(source)),
+            None => "moved here".to_string(),
+        },
+        What::Overwritten => "overwritten".to_string(),
+        What::Truncated => "truncated".to_string(),
+    }
+}
+
+/// Who wrote a revision, as far as the record says. A restoration and a change found outside the
+/// mount say so themselves. A registered session is one that the daemon tied the writer to. A
+/// process name alone is an observation, and is worded as one.
+fn writer_words(view: &View, change: &Change) -> String {
+    if let Some(id) = change.restore {
+        return format!("restoration r{}", id);
+    }
+    if change.external {
+        return "outside the mount".to_string();
+    }
+    let process = match &change.comm {
+        Some(comm) if !comm.is_empty() => Some(format!("process {} (observed)", text::display(comm))),
+        _ => None,
+    };
+    let session = change.session.filter(|id| view.session(*id).is_some());
+    match (session, process) {
+        (Some(id), Some(process)) => format!("session s{}, {}", id, process),
+        (Some(id), None) => format!("session s{}", id),
+        (None, Some(process)) => process,
+        (None, None) => "unknown".to_string(),
+    }
+}
+
+fn size_words(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes < KIB {
+        format!("{} B", bytes)
+    } else if bytes < MIB {
+        format!("{}.{} KiB", bytes / KIB, bytes % KIB * 10 / KIB)
+    } else {
+        format!("{}.{} MiB", bytes / MIB, bytes % MIB * 10 / MIB)
+    }
+}
+
+/// `amber history PATH`: the revisions of one tracked file, newest first.
+fn history(args: &[Vec<u8>]) -> Outcome {
+    let args = parse(args, &[&b"--limit"[..]], &[])?;
+    expect(&args, 1, 1, "history PATH [--limit N]")?;
+    let call = open(args, None)?;
+    let limit = count(&call.args, b"--limit", HISTORY_LIMIT)?;
+    let view = load(&call)?;
+    let given = call.args.positional[0].as_slice();
+    let candidates = tracked_paths(&call, &view, given);
+    let path = match candidates.iter().find(|path| view.changes.iter().any(|change| change.path == **path)) {
+        Some(path) => path,
+        None => {
+            return Err(Fail::Other(match candidates.first() {
+                Some(path) => format!("nothing is recorded for {} in this workspace", text::display(path)),
+                None => format!("{} isn't inside this workspace", text::display(given)),
+            }))
+        }
+    };
+    let revisions: Vec<&Change> = view.changes.iter().rev().filter(|change| change.path == *path).collect();
+    let rows: Vec<Vec<String>> = revisions
+        .iter()
+        .take(limit)
+        .map(|change| {
+            vec![
+                format!("v{}", change.id),
+                View::stamp(change.time_ns, call.offset),
+                what_words(change),
+                match change.object.and_then(|digest| view.store.logical_size(&digest)) {
+                    Some(size) => size_words(size),
+                    None => "-".to_string(),
+                },
+                writer_words(&view, change),
+            ]
+        })
+        .collect();
+    say(&format!("History of {}, newest first. Times are in {}.", text::display(path), when::zone(call.offset)), &call.style);
+    show(&render::table(&["REV", "TIME", "WHAT", "SIZE", "WRITER"], &rows, &call.style));
+    if revisions.len() > limit {
+        say(&format!("{} not shown; pass --limit.", plural(revisions.len() - limit, "older revision is", "older revisions are")), &call.style);
+    }
+    Ok(0)
+}
+
+// Checks, results and proposals.
+
+/// `amber check`: compares the backing directory with the index, and records what changed outside
+/// the mount as that.
+fn check(args: &[Vec<u8>]) -> Outcome {
+    let args = parse(args, &[], &[&b"--full"[..]])?;
+    expect(&args, 0, 0, "check [--full]")?;
+    let call = open(args, None)?;
+    let mode: &[u8] = if call.args.has(b"--full") { b"full" } else { b"" };
+    let (lines, code) = send(&call, b"check", &[mode])?;
+    print_reply(&lines, &call.style);
+    let outside = protocol::value_of(&lines, b"changed outside the mount").and_then(text::number).unwrap_or(0);
+    Ok(if outside > 0 { 3 } else { code })
+}
+
+/// `amber result tests` and `amber result benchmark`: what a run of either found.
+fn result(args: &[Vec<u8>]) -> Outcome {
+    let (kind, rest) = match args.split_first() {
+        Some((kind, rest)) if kind.as_slice() == b"tests" || kind.as_slice() == b"benchmark" => (kind.as_slice(), rest),
+        _ => return Err(usage("a result is of tests or of a benchmark")),
+    };
+    let tests = kind == b"tests";
+    let args = parse(rest, &[&b"--name"[..], b"--value", b"--summary", b"--session"], &[&b"--pass"[..], b"--fail", b"--checkpoint"])?;
+    let form = if tests {
+        "result tests (--pass | --fail) [--name TEXT] [--summary TEXT] [--session REF] [--checkpoint]"
+    } else {
+        "result benchmark --name TEXT --value TEXT [--summary TEXT] [--session REF]"
+    };
+    expect(&args, 0, 0, form)?;
+    let (pass, fail) = (args.has(b"--pass"), args.has(b"--fail"));
+    let name = args.value(b"--name").unwrap_or(b"").to_vec();
+    let value = args.value(b"--value").unwrap_or(b"").to_vec();
+    if tests {
+        if pass == fail {
+            return Err(usage("a tests result needs --pass or --fail, and not both"));
+        }
+        if args.has(b"--value") {
+            return Err(usage("a tests result has no --value"));
+        }
+        if args.has(b"--checkpoint") && !pass {
+            return Err(usage("--checkpoint goes with --pass: it records the files that passed"));
+        }
+    } else {
+        if pass || fail || args.has(b"--checkpoint") {
+            return Err(usage("a benchmark result takes no --pass, --fail or --checkpoint"));
+        }
+        if name.is_empty() || value.is_empty() {
+            return Err(usage("a benchmark result needs --name TEXT and --value TEXT"));
+        }
+    }
+    let call = open(args, None)?;
+    // Everything is checked before the checkpoint, so a refusal leaves no checkpoint behind.
+    let session = match call.args.value(b"--session") {
+        Some(word) => {
+            let id = session_id(word)?;
+            let known = load(&call)?.session(id).is_some();
+            if !known {
+                return Err(Fail::Other(format!("no session s{} in this workspace", id)));
+            }
+            Some(id)
+        }
+        None => None,
+    };
+    let ask = |verb: &[u8], words: &[&[u8]]| send(&call, verb, words);
+    let mut checkpoint = None;
+    if call.args.has(b"--checkpoint") {
+        let title: &[u8] = if name.is_empty() { b"tests passed" } else { &name };
+        let (lines, code) = ask(b"checkpoint", &[b"tests", title, b""])?;
+        match protocol::value_of(&lines, b"checkpoint").and_then(text::number) {
+            Some(id) if code == 0 => checkpoint = Some((id, protocol::value_of(&lines, b"complete") == Some(b"yes"))),
+            _ => {
+                print_reply(&lines, &call.style);
+                return Ok(if code == 0 { 1 } else { code });
+            }
+        }
+    }
+    let passed: &[u8] = match (tests, pass) {
+        (true, true) => b"pass",
+        (true, false) => b"fail",
+        (false, _) => b"",
+    };
+    let (lines, code) = ask(
+        b"result",
+        &[
+            kind,
+            passed,
+            &name,
+            &value,
+            call.args.value(b"--summary").unwrap_or(b""),
+            &session.map(digits).unwrap_or_default(),
+            &checkpoint.map(|it| digits(it.0)).unwrap_or_default(),
+            b"",
+        ],
+    )?;
+    if code != 0 {
+        print_reply(&lines, &call.style);
+        return Ok(code);
+    }
+    let mut done = match (tests, pass) {
+        (true, true) => "Recorded that the tests passed".to_string(),
+        (true, false) => "Recorded that the tests failed".to_string(),
+        (false, _) => format!("Recorded the benchmark {}: {}", text::display(&name), text::display(&value)),
+    };
+    if let Some(id) = session {
+        done.push_str(&format!(", for s{}", id));
+    }
+    done.push('.');
+    say(&done, &call.style);
+    match checkpoint {
+        Some((id, true)) => say(&format!("Checkpoint c{} holds the files as they were then.", id), &call.style),
+        Some((id, false)) => {
+            say(&format!("Checkpoint c{} is incomplete; `amber checkpoint show c{}` says what it couldn't hold.", id, id), &call.style)
+        }
+        None => {}
+    }
+    Ok(0)
+}
+
+/// `amber proposals`: the restorations that a tool or an integration proposed, and that wait for
+/// the user. Nothing here applies one.
+fn proposals(args: &[Vec<u8>]) -> Outcome {
+    let args = parse(args, &[], &[])?;
+    expect(&args, 0, 0, "proposals")?;
+    let call = open(args, None)?;
+    let view = load(&call)?;
+    let rows: Vec<Vec<String>> = view
+        .proposals
+        .iter()
+        .filter(|it| it.state == records::PROPOSAL_OPEN)
+        .map(|it| {
+            let by = if it.proposer == records::PROPOSER_ADAPTER {
+                let name = view.adapter_name(it.adapter);
+                if name.is_empty() { "integration".to_string() } else { text::display(&name) }
+            } else {
+                "tool".to_string()
+            };
+            vec![
+                it.id.to_string(),
+                View::stamp(it.time_ns, call.offset),
+                by,
+                text::display(&it.target),
+                it.note.as_ref().map(|note| text::display(note)).unwrap_or_default(),
+            ]
+        })
+        .collect();
+    if rows.is_empty() {
+        say("No open proposals.", &call.style);
+        return Ok(0);
+    }
+    say(&format!("Open proposals. Times are in {}. Nothing changes until you review and apply one.", when::zone(call.offset)), &call.style);
+    show(&render::table(&["ID", "TIME", "PROPOSED BY", "TARGET", "NOTE"], &rows, &call.style));
+    Ok(0)
+}
+
+/// `amber proposal dismiss N`.
+fn proposal(args: &[Vec<u8>]) -> Outcome {
+    let rest = match args.split_first() {
+        Some((verb, rest)) if verb.as_slice() == b"dismiss" => rest,
+        _ => return Err(usage("proposal needs dismiss")),
+    };
+    let args = parse(rest, &[], &[])?;
+    expect(&args, 1, 1, "proposal dismiss N")?;
+    let id = match text::number(&args.positional[0]) {
+        Some(id) => id,
+        None => return Err(usage("a proposal is named by its number, as `amber proposals` lists it")),
+    };
+    let call = open(args, None)?;
+    change(&call, b"proposal-settle", &[&digits(id), b"dismissed"], &format!("Dismissed proposal {}. Nothing was changed.", id))
 }

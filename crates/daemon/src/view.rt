@@ -202,17 +202,31 @@ impl View {
         let skip: Vec<bool> = self
             .changes
             .iter()
-            .map(|change| change.restore.is_some() || change.external || change.session.map(|id| self.session(id).is_some()).unwrap_or(false))
+            .map(|change| {
+                change.restore.is_some()
+                    || change.external
+                    || is_first_record(change)
+                    || change.session.map(|id| self.session(id).is_some()).unwrap_or(false)
+            })
             .collect();
         activity::groups(&self.changes, &skip, activity::GROUP_GAP_NS, activity::GROUP_MAX_NS)
     }
 
     /// The changes found outside the mount, grouped by when they were found.
     pub fn outside(&self) -> Vec<Vec<usize>> {
+        self.found(|change| change.external)
+    }
+
+    /// The files that Amber recorded as it found them, grouped by when.
+    pub fn first_records(&self) -> Vec<Vec<usize>> {
+        self.found(is_first_record)
+    }
+
+    fn found(&self, wanted: fn(&Change) -> bool) -> Vec<Vec<usize>> {
         let mut out: Vec<Vec<usize>> = Vec::new();
         let mut last = i64::MIN;
         for (index, change) in self.changes.iter().enumerate() {
-            if !change.external {
+            if !wanted(change) {
                 continue;
             }
             match out.last_mut() {
@@ -269,7 +283,7 @@ impl View {
         }
         let outside = self.outside_within(from_ns, to_ns);
         if outside > 0 {
-            notes.push(format!("{} files changed outside the mount during it", outside));
+            notes.push(format!("{} {} changed outside the mount during it", outside, if outside == 1 { "file" } else { "files" }));
         }
         if abandoned {
             notes.push("its integration went away before saying that it ended".to_string());
@@ -397,7 +411,11 @@ impl View {
         }
         let outside = if live.is_some() { self.outside_since_mount() } else { 0 };
         if outside > 0 {
-            notes.push(format!("{} files changed outside the mount since it was mounted; edit through the mountpoint", outside));
+            notes.push(format!(
+                "{} {} changed outside the mount since it was mounted; edit through the mountpoint",
+                outside,
+                if outside == 1 { "file" } else { "files" }
+            ));
         }
         (coverage::protection(mounted_at.is_some(), at_its_place, live.is_some(), suspended, pending, outside), notes)
     }
@@ -485,6 +503,26 @@ impl View {
                     who: Vec::new(),
                     title: b"Changed outside the mount".to_vec(),
                     lines,
+                    buttons: Vec::new(),
+                },
+            );
+        }
+        for found in self.first_records() {
+            let time = self.changes[found[found.len() - 1]].time_ns;
+            add(
+                time,
+                Entry {
+                    time_ns: time,
+                    mark: Mark::Saved,
+                    reference: String::new(),
+                    who: Vec::new(),
+                    title: b"First recorded".to_vec(),
+                    lines: vec![format!(
+                        "{} {} recorded as Amber found {}; no change was seen",
+                        found.len(),
+                        if found.len() == 1 { "file" } else { "files" },
+                        if found.len() == 1 { "it" } else { "them" }
+                    )],
                     buttons: Vec::new(),
                 },
             );
@@ -639,4 +677,16 @@ pub fn mode_at(root: &[u8], path: &[u8]) -> Option<u32> {
     let stat = sys::fstat(fd);
     sys::close(fd);
     stat.ok().map(|stat| stat.mode & 0o777)
+}
+
+/// Whether the revision is a file's first recording, made when Amber read a tree that it had no
+/// history of: bytes with no writer and nothing before them. It is a starting point, not a change.
+pub fn is_first_record(change: &Change) -> bool {
+    matches!(change.what, activity::What::Captured)
+        && change.prior == State::Unknown
+        && change.comm.is_none()
+        && change.pid.is_none()
+        && !change.external
+        && change.restore.is_none()
+        && change.session.is_none()
 }

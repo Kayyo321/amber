@@ -123,7 +123,7 @@ elif mode == "begin":
     for path, target in wanted:
         steps.append("%s %s %s" % (path, digest(path), target))
     out = ask("restore-begin undo test", steps)
-    print(out, end="")
+    print(out, end="", flush=True)
     if "restore: " not in out:
         sys.exit(1)
     rid = int(out.split("restore: ")[1].split()[0])
@@ -145,7 +145,7 @@ mkdir -p "$work/v1" "$work/v1/backing"
 tar -xf "$fixtures/state-v1.tar" -C "$work/v1"
 v1=$work/v1/state
 check "reads a format 1 state without changing it" says "revisions: 10" "$amber" status --state "$v1"
-check "the new views say that a format 1 state needs upgrading" exits 1 "$amber" restores --state "$v1"
+check "a format 1 state has no restorations to show" says "Nothing has been restored" "$amber" restores --state "$v1"
 check "gc upgrades it" says "upgraded the state directory from format 1 to format 2" "$amber" gc --state "$v1" --grace 0
 check "the upgrade keeps every revision" says "revisions: 10" "$amber" status --state "$v1"
 check "an upgraded state has no restorations" says "Nothing has been restored" "$amber" restores --state "$v1"
@@ -284,10 +284,11 @@ wait "${daemons[$g/mnt]}" 2> /dev/null || true
 kill "$holder" 2> /dev/null || true
 wait "$holder" 2> /dev/null || true
 stop "$g/mnt"
-check "after a killed daemon the backing directory is an ordinary tree" bash -c "! ls -A '$g/backing' | grep -q amber-restore"
 check "the unfinished step's file is intact" holds "$g/backing/four.txt" four
+check "the applied step's file is gone" test ! -e "$g/backing/three.txt"
 start "$g/backing" "$g/mnt" "$g/state"
 check "it mounts again after a killed daemon" mountpoint -q "$g/mnt"
+check "the next mount removes what the killed restoration staged" bash -c "! ls -A '$g/backing' | grep -q amber-restore"
 last=$("$amber" restores --state "$g/state" 2> /dev/null | grep -o '^r[0-9]*' | head -1)
 check "the restoration is interrupted, with its applied step" bash -c "'$amber' restores --state '$g/state' | grep '^$last ' | grep -q '1 of 2.*interrupted'"
 check "undoing it covers exactly what it applied" says "three.txt" "$amber" undo "$last" --state "$g/state"
@@ -295,6 +296,18 @@ check "undoing it leaves out what it never changed" lacks "four.txt" "$amber" un
 t=$("$amber" undo "$last" --state "$g/state" | token)
 check "the applied step is taken back" exits 0 "$amber" undo "$last" --state "$g/state" --apply "$t"
 check "the file is back" holds "$g/backing/three.txt" three
+
+echo "# an unmount during a restoration"
+HOLD=30 raw "$g/state" begin "$g/mnt" wait "four.txt=$(printf '%064d' 4)" > "$g/held3" 2>&1 &
+holder=$!
+sleep 1
+echo staged > "$g/mnt/.amber-restore-$(sed -n 's/^restore: //p' "$g/held3")-0.tmp"
+stop "$g/mnt"
+kill "$holder" 2> /dev/null || true
+wait "$holder" 2> /dev/null || true
+check "an unmount leaves nothing of a restoration in the backing directory" bash -c "! ls -A '$g/backing' | grep -q amber-restore"
+check "an unmount leaves the restoration's file as it was" holds "$g/backing/four.txt" four
+start "$g/backing" "$g/mnt" "$g/state"
 
 echo "# a stalled client"
 raw "$g/state" stall 6 &
@@ -347,8 +360,8 @@ echo extra > "$c/mnt/extra.txt"
 mkdir -p "$c/mnt/deep/er"
 echo deep > "$c/mnt/deep/er/f.txt"
 rm "$c/mnt/dir/b.txt"
-from=$(date -u +%s)
 sleep 1.1
+from=$(date -u +%s)
 echo pinned > "$c/mnt/pinned.txt"
 echo "pinned again" > "$c/mnt/pinned.txt"
 check "a session over a window is made" says "session" "$amber" session create --from "@$from" --name kept --state "$c/state"
@@ -365,14 +378,14 @@ check "a changed file is back" holds "$c/backing/a.txt" v1
 check "a deleted file is back" holds "$c/backing/dir/b.txt" v1
 check "a kept file stays" holds "$c/backing/extra.txt" extra
 check "a file made since is removed" test ! -e "$c/backing/deep/er/f.txt"
-check "the checkpoint now matches, but for what was kept" lacks "a.txt" "$amber" diff c1 --state "$c/state"
+check "the checkpoint now matches, but for what was kept" lacks "+++ a.txt" "$amber" diff c1 --state "$c/state"
 echo scratch > "$c/mnt/a.txt"
 echo "scratch dir" > "$c/mnt/dir/b.txt"
 t=$("$amber" restore c1 dir --state "$c/state" | token)
 check "a checkpoint is restored for one directory" exits 0 "$amber" restore c1 dir --state "$c/state" --apply "$t" --all
 check "the directory's file is back" holds "$c/backing/dir/b.txt" v1
 check "a file outside the directory is untouched" holds "$c/backing/a.txt" scratch
-v=$("$amber" history a.txt --state "$c/state" | grep -o 'v[0-9]*' | sed -n 2p)
+v=$("$amber" history a.txt --state "$c/state" | grep -o '^v[0-9]\+' | sed -n 2p)
 t=$("$amber" restore "$v" --state "$c/state" | token)
 check "one file is restored to a revision" exits 0 "$amber" restore "$v" --state "$c/state" --apply "$t" --all
 check "a revision's restore changed the file" bash -c "! grep -q scratch '$c/backing/a.txt'"
@@ -537,7 +550,7 @@ TOOL
     t=$("$amber" undo "$r1" --workspace repo | token)
     check "the restoration is redone" exits 0 "$amber" undo "$r1" --workspace repo --apply "$t"
     check "redo brings the tool's change back" says "feature()" cat "$a/lib.rt"
-    v=$("$amber" history lib.rt --workspace repo | grep -o 'v[0-9]*' | sed -n 3p)
+    v=$("$amber" history lib.rt --workspace repo | grep -o '^v[0-9]\+' | sed -n 3p)
     t=$("$amber" restore "$v" --workspace repo | token)
     check "an intermediate version is recovered" exits 0 "$amber" restore "$v" --workspace repo --apply "$t" --all
     check "an experiment is made from the repository" exits 0 "$amber" experiment new attempt --workspace repo

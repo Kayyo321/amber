@@ -109,6 +109,11 @@ pub fn fail(message: &str) -> u8 {
     1
 }
 
+/// Prints every command.
+fn usage() {
+    eprintln!("{}\n{}\n{}\n{}", USAGE, cli_status::USAGE, cli_restore::USAGE, mcp::USAGE);
+}
+
 fn main() -> u8 {
     // Paths are bytes, and need not be UTF-8.
     let mut rest = std::env::args();
@@ -117,7 +122,7 @@ fn main() -> u8 {
         args.push(bytes.to_vec());
     }
     if args.len() < 2 {
-        eprintln!("{}", USAGE);
+        usage();
         return 2;
     }
     let command = args[1].clone();
@@ -179,7 +184,7 @@ fn main() -> u8 {
         b"status" => status(options),
         b"gc" => collect(options),
         _ => {
-            eprintln!("{}", USAGE);
+            usage();
             2
         }
     }
@@ -525,6 +530,12 @@ fn serve_site(site: Site, mountpoint: &[u8], hide_history: bool, baseline: bool)
     fs.mounted = true;
     fs.epoch = epoch;
     let code = serve(&mut session, &mut fs, server);
+    // A restoration that the unmount cut short ends here, and what it staged goes with it: after
+    // an unmount the backing directory holds nothing of Amber's.
+    if let Some(restoring) = fs.restoring.take() {
+        let _ = fs.capture.store.end_restore(restoring.id, records::RESTORE_INTERRUPTED);
+        ops::sweep_staged::<backend::LinuxBacking>(&fs.capture.store, root_fd, restoring.id);
+    }
     // A mount that ends here ended cleanly: every pending batch was recorded or is a gap.
     if let Err(errno) = fs.capture.store.close_mount(epoch) {
         eprintln!("amber: can't record the mount's end: {}", describe(errno));

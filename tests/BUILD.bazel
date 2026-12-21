@@ -1,46 +1,36 @@
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
-# A real kernel mount. It needs /dev/fuse and CAP_SYS_ADMIN, so it is manual: run it in a VM or a
-# container as root with `bazel test //tests:mount_test`.
-sh_test(
-    name = "mount_test",
-    srcs = ["mount_test.sh"],
-    args = ["$(rootpath //crates/daemon:amber)"],
-    data = ["//crates/daemon:amber"],
-    tags = [
-        "exclusive",
-        "external",
-        "manual",
-        "no-sandbox",
-    ],
-)
-
-# The release gates of docs/amber.md section 9 that mount_test doesn't cover, including a killed
-# daemon. Manual for the same reasons.
-sh_test(
-    name = "release_gates",
-    srcs = ["release_gates.sh"],
-    args = ["$(rootpath //crates/daemon:amber)"],
-    data = ["//crates/daemon:amber"],
-    tags = [
-        "exclusive",
-        "external",
-        "manual",
-        "no-sandbox",
-    ],
-)
-
-# The workspace registry, `amber workspace` and `amber service`, with real kernel mounts under a
-# scratch HOME. Manual for the same reasons.
-sh_test(
-    name = "workspace_test",
-    srcs = ["workspace_test.sh"],
-    args = ["$(rootpath //crates/daemon:amber)"],
-    data = ["//crates/daemon:amber"],
-    tags = [
-        "exclusive",
-        "external",
-        "manual",
-        "no-sandbox",
-    ],
-)
+# Real kernel mounts. They need /dev/fuse and either CAP_SYS_ADMIN or fusermount3, so they are manual:
+# run them in a VM or a container with `bazel test //tests:all --test_tag_filters=`, or give a script
+# the path of the binary.
+#
+# mount_test: the passthrough and the reserved .amber namespace.
+# release_gates: the release gates of docs/amber.md that mount_test doesn't cover, including a killed
+#   daemon.
+# workspace_test: the workspace registry, `amber workspace` and `amber service`, under a scratch HOME.
+# status_test: the status view, activity, sessions, checkpoints, file history, checks and results.
+# review_test: the format upgrade, undo, restore, guards, restorations that die, changes outside the
+#   mount, retention, experiments, registered sessions and the acceptance scenario.
+# mcp_test: integrations and the MCP server.
+# The last three also need python3.
+[
+    sh_test(
+        name = name,
+        srcs = [name + ".sh"],
+        args = ["$(rootpath //crates/daemon:amber)"],
+        data = ["//crates/daemon:amber"] + extra,
+        tags = [
+            "exclusive",
+            "external",
+            "manual",
+            "no-sandbox",
+        ],
+    )
+    for name, extra in [
+        ("mount_test", []),
+        ("release_gates", []),
+        ("workspace_test", []),
+        ("status_test", []),
+        ("review_test", ["fixtures/state-v1.tar"]),
+    ]
+]
