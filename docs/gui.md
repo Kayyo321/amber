@@ -1,6 +1,6 @@
 # GUI toolkit feasibility
 
-The GUI amendment requires a Rattle feasibility evaluation before a toolkit is chosen. This is that evaluation. It lays out the options and what was checked. The choice belonged to the project owner; see [Decision](#decision-needed).
+The GUI amendment requires a Rattle feasibility evaluation before a toolkit is chosen. This is that evaluation. It lays out the options and what was checked. The choice belonged to the project owner; see [Decision](#decision).
 
 ## What was evaluated
 
