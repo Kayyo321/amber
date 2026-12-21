@@ -15,6 +15,7 @@
 
 #![dialect(Rust)]
 
+use amber_plan::coverage::{self as places, Place, Protection, Sight};
 use amber_plan::evidence::Confidence;
 use amber_plan::restore::{self as planner, Choice, Current, Decision, Merge, Party};
 use amber_plan::session::Coverage;
@@ -43,6 +44,7 @@ pub const USAGE: &str = "  amber review REF                       what a session
   amber experiment list | review NAME | diff NAME [PATH]... | compare [NAME]... | discard NAME
   amber experiment import NAME [PATH]... [--apply TOKEN] [--all] [--select PATH]... [--theirs PATH]... [--keep PATH]...
                                          preview bringing an experiment's changes into the workspace it came from
+  amber coverage                         what Amber sees, and doesn't, of each place that can change the files
   amber privacy                          what history holds, who can read it, and the settings below
   amber privacy task-text on|off         whether text that integrations send with their tasks is stored
   amber forget PATH [--yes]              remove a file's history; without --yes, say what would go";
@@ -57,6 +59,7 @@ pub fn run(command: &[u8], args: &[Vec<u8>]) -> Option<u8> {
         b"restores" => restores(args),
         b"experiment" => crate::experiment::run(args),
         b"privacy" => privacy(args),
+        b"coverage" => coverage(args),
         b"forget" => forget(args),
         _ => return None,
     };
@@ -1082,4 +1085,75 @@ fn privacy(args: &[Vec<u8>]) -> Result<u8, Problem> {
     println!("To remove a file's history: amber forget PATH. To see what is held: amber activity, amber history PATH.");
     println!("None of this is access control: any program that runs as you can read the state directory.");
     Ok(0)
+}
+
+fn sight_words(sight: Sight) -> &'static str {
+    match sight {
+        Sight::ObservedLocal => "protected",
+        Sight::PartlyObserved => "partially observed",
+        Sight::Unregistered => "unregistered",
+        Sight::Unobserved => "unobserved",
+    }
+}
+
+/// `amber coverage`: what Amber sees of each place that can change the workspace's files. Only
+/// changes through this machine's mount of a registered workspace are recorded as they happen.
+fn coverage(args: &[Vec<u8>]) -> Result<u8, Problem> {
+    let args = Args::parse(args, &[], &[])?;
+    if !args.positional.is_empty() {
+        return usage("coverage takes no arguments");
+    }
+    let target = client::resolve(&args, None)?;
+    let live = client::live(&target);
+    // A workspace that was never mounted has no history to load, and nothing is seen of it.
+    let (protection, notes, outside) = match View::load(&target) {
+        Ok(view) => {
+            let (protection, notes) = view.protection(&target, live.as_ref());
+            (protection, notes, view.outside_since_mount())
+        }
+        Err(_) => (Protection::Inactive, vec!["never mounted: nothing has been recorded".to_string()], 0),
+    };
+    let registered = target.entry.is_some();
+    // The mount counts as seeing changes only while it records them.
+    let recording = matches!(protection, Protection::Protected);
+    let through = if registered || live.is_some() {
+        places::sight(Place::ThroughMount, true, recording, false)
+    } else {
+        places::sight(Place::ThroughMount, false, false, false)
+    };
+    let mount = live.as_ref().map(|it| it.mountpoint.clone()).or(target.mountpoint.clone());
+    match &mount {
+        Some(mount) => println!("Local workspace, opened at {}: {}", text::display(mount), sight_words(through)),
+        None => println!("Local workspace: {}", sight_words(through)),
+    }
+    for note in &notes {
+        println!("  {}", note);
+    }
+    if let Some(backing) = &target.backing {
+        println!("Backing directory {}, written directly: {}", text::display(backing), sight_words(places::sight(Place::BackingDirect, registered, recording, false)));
+        println!("  `amber check` finds such changes afterwards, as external ones: without who made them or what the file held in between.");
+        if outside > 0 {
+            println!("  {} changed that way since the mount.", plural(outside, "file"));
+        }
+        let all = client::workspaces().unwrap_or_default();
+        for tree in crate::workspace::other_worktrees(backing) {
+            let known = all.iter().find(|it| it.backing == tree);
+            let sight = places::sight(Place::OtherWorktree, known.is_some(), false, false);
+            match known {
+                Some(workspace) => println!(
+                    "Git worktree {}: {} here; it is the workspace {}, with its own history",
+                    text::display(&tree),
+                    sight_words(sight),
+                    text::display(&workspace.name)
+                ),
+                None => println!("Git worktree {}: {}", text::display(&tree), sight_words(sight)),
+            }
+        }
+    }
+    println!("Container that binds the mounted workspace: {}", sight_words(places::sight(Place::Container, registered || live.is_some(), recording, true)));
+    println!("  Its changes are recorded; its processes can't be named from outside it.");
+    println!("Container that binds the backing directory: {}", sight_words(places::sight(Place::Container, registered || live.is_some(), recording, false)));
+    println!("Remote machine or cloud agent: {}", sight_words(places::sight(Place::Remote, registered, recording, false)));
+    println!("  What it changes reaches history only if it arrives through this mount, as whatever wrote it here.");
+    Ok(if recording { 0 } else { 3 })
 }

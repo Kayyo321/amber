@@ -471,6 +471,41 @@ fn git_dir(backing: &[u8]) -> Option<(Vec<u8>, git::Head)> {
     Some((dir, head))
 }
 
+/// The other work trees of the repository that the work tree at `backing` belongs to: the main one
+/// and the linked ones, without `backing` itself. Empty if `backing` isn't a Git work tree.
+pub fn other_worktrees(backing: &[u8]) -> Vec<Vec<u8>> {
+    let dir = match git_dir(backing) {
+        Some((dir, _)) => dir,
+        None => return Vec::new(),
+    };
+    let common = match read_path(&join(&dir, b"commondir")) {
+        Ok(Some(content)) if !trimmed(&content).is_empty() => git::resolve(&dir, trimmed(&content)),
+        _ => dir,
+    };
+    let mut trees = Vec::new();
+    // The main work tree holds the repository, unless the repository is bare.
+    if common.ends_with(b"/.git") {
+        trees.push(common[..common.len() - 5].to_vec());
+    }
+    let linked = join(&common, b"worktrees");
+    if let Ok(fd) = sys::open_absolute(&linked, sys::O_PATH | sys::O_DIRECTORY, 0) {
+        for name in crate::store::list_dir(fd, b".").unwrap_or_default() {
+            // `gitdir` names the `.git` file of the linked work tree.
+            if let Ok(Some(content)) = read_path(&join(&join(&linked, &name), b"gitdir")) {
+                let file = git::resolve(&linked, trimmed(&content));
+                if file.ends_with(b"/.git") {
+                    trees.push(file[..file.len() - 5].to_vec());
+                }
+            }
+        }
+        sys::close(fd);
+    }
+    trees.retain(|tree| tree.as_slice() != backing);
+    trees.sort();
+    trees.dedup();
+    trees
+}
+
 /// The `info/exclude` file that Git reads for the Git directory `dir`. A linked worktree shares the
 /// file of the repository that it belongs to, which its `commondir` file names, from `dir`.
 fn exclude_file(dir: &[u8]) -> Result<Vec<u8>, String> {
