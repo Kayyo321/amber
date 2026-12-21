@@ -1,7 +1,8 @@
 //! The only place that starts other processes. Amber can't start a process,
 //! so the interface starts the mount (`amber workspace open NAME`), the login
-//! service commands, and the application that opens a folder. Nothing here
-//! goes through a shell.
+//! service commands, and the application that opens a folder. It also runs
+//! Git, only to read (`git status`, `git show`) and to make a worktree that
+//! the user asked for. Nothing here goes through a shell.
 
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -178,12 +179,77 @@ impl StepsJob {
     }
 }
 
+/// What a command that ran to its end printed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Captured {
+    pub ok: bool,
+    pub status: String,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+}
+
+impl Captured {
+    pub fn success(stdout: impl Into<Vec<u8>>) -> Captured {
+        Captured { ok: true, status: "exit status 0".into(), stdout: stdout.into(), stderr: String::new() }
+    }
+    pub fn failure(stderr: &str) -> Captured {
+        Captured { ok: false, status: "exit status 128".into(), stdout: vec![], stderr: stderr.into() }
+    }
+}
+
+/// A command whose output is read when it ends.
+pub struct CaptureJob {
+    pub argv: Argv,
+    result: Arc<Mutex<Option<Captured>>>,
+}
+
+impl CaptureJob {
+    /// The output, once the command ended.
+    pub fn result(&self) -> Option<Captured> {
+        self.result.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
+/// Which of Git's versions of a file to read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitSide {
+    Head,
+    Index,
+}
+
+impl GitSide {
+    pub fn words(self) -> &'static str {
+        match self {
+            GitSide::Head => "Git HEAD",
+            GitSide::Index => "the Git index",
+        }
+    }
+}
+
+/// The most of Git's text that is compared here, as for Amber's own diffs.
+pub const GIT_TEXT_LIMIT: usize = 1024 * 1024;
+
+/// Git's version of a file as text, or why it can't be compared here.
+pub fn git_text(c: &Captured) -> Result<String, String> {
+    if !c.ok {
+        let e = c.stderr.trim();
+        return Err(if e.is_empty() { format!("git {}", c.status) } else { format!("git {}: {e}", c.status) });
+    }
+    if c.stdout.len() > GIT_TEXT_LIMIT {
+        return Err(format!("Git's version is {} bytes, over 1 MiB", c.stdout.len()));
+    }
+    String::from_utf8(c.stdout.clone()).map_err(|_| "Git's version isn't UTF-8 text".to_string())
+}
+
 /// Starts processes, or, in a test, records what it would start.
 #[derive(Clone)]
 pub struct Launcher {
     /// When set, nothing is started; each command is recorded here and
     /// treated as having succeeded.
     pub record: Option<Arc<Mutex<Vec<String>>>>,
+    /// In recording mode: what a command prints, by its shown form. A
+    /// command not listed succeeds and prints nothing.
+    pub responses: Arc<Mutex<std::collections::HashMap<String, Captured>>>,
     /// What was started and how it went, newest last.
     pub log: Arc<Mutex<Vec<String>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -191,11 +257,99 @@ pub struct Launcher {
 
 impl Launcher {
     pub fn real(wake: impl Fn() + Send + Sync + 'static) -> Launcher {
-        Launcher { record: None, log: Arc::default(), wake: Arc::new(wake) }
+        Launcher { record: None, responses: Arc::default(), log: Arc::default(), wake: Arc::new(wake) }
     }
 
     pub fn recording() -> Launcher {
-        Launcher { record: Some(Arc::default()), log: Arc::default(), wake: Arc::new(|| ()) }
+        Launcher { record: Some(Arc::default()), responses: Arc::default(), log: Arc::default(), wake: Arc::new(|| ()) }
+    }
+
+    /// In recording mode, makes `shown` print `c`.
+    pub fn respond(&self, shown: &str, c: Captured) {
+        self.responses.lock().unwrap_or_else(|p| p.into_inner()).insert(shown.to_string(), c);
+    }
+
+    fn recorded_response(&self, shown: &str) -> Captured {
+        self.responses
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(shown)
+            .cloned()
+            .unwrap_or_else(|| Captured::success(Vec::new()))
+    }
+
+    /// `git -C BACKING status --porcelain=v1 --branch`: read-only.
+    pub fn git_status_argv(backing: &str) -> Argv {
+        Argv::new([
+            OsString::from("git"),
+            "-C".into(),
+            unescape_path(backing),
+            "status".into(),
+            "--porcelain=v1".into(),
+            "--branch".into(),
+        ])
+    }
+
+    /// `git -C BACKING show HEAD:./PATH` or `show :./PATH`: read-only. The
+    /// `./` makes the path relative to the backing folder, which may be a
+    /// folder inside the repository.
+    pub fn git_show_argv(backing: &str, side: GitSide, path: &str) -> Argv {
+        let mut spec = OsString::from(match side {
+            GitSide::Head => "HEAD:./",
+            GitSide::Index => ":./",
+        });
+        spec.push(unescape_path(path));
+        Argv::new([OsString::from("git"), "-C".into(), unescape_path(backing), "show".into(), spec])
+    }
+
+    /// `git -C BACKING worktree add --detach DIR`: run only when the user
+    /// asked for a worktree, after it was shown.
+    pub fn worktree_argv(backing: &str, dir: &str) -> Argv {
+        Argv::new([
+            OsString::from("git"),
+            "-C".into(),
+            unescape_path(backing),
+            "worktree".into(),
+            "add".into(),
+            "--detach".into(),
+            unescape_path(dir),
+        ])
+    }
+
+    /// Runs a command to its end on a thread of its own and keeps what it
+    /// printed.
+    pub fn capture(&self, argv: Argv) -> CaptureJob {
+        let result: Arc<Mutex<Option<Captured>>> = Arc::default();
+        let shown = argv.display();
+        if let Some(rec) = &self.record {
+            rec.lock().unwrap_or_else(|p| p.into_inner()).push(shown.clone());
+            *result.lock().unwrap_or_else(|p| p.into_inner()) = Some(self.recorded_response(&shown));
+            return CaptureJob { argv, result };
+        }
+        self.note(format!("Running: {shown}"));
+        let r2 = result.clone();
+        let a2 = argv.clone();
+        let me = self.clone();
+        let spawned = thread::Builder::new().name("amber-gui-capture".into()).spawn(move || {
+            let out = Command::new(&a2.0[0]).args(&a2.0[1..]).stdin(Stdio::null()).output();
+            let c = match out {
+                Ok(o) => Captured {
+                    ok: o.status.success(),
+                    status: describe_status(o.status),
+                    stdout: o.stdout,
+                    stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+                },
+                Err(e) => Captured { ok: false, status: format!("could not start: {e}"), stdout: vec![], stderr: String::new() },
+            };
+            me.note(format!("{}: {}", a2.display(), c.status));
+            *r2.lock().unwrap_or_else(|p| p.into_inner()) = Some(c);
+            (me.wake)();
+        });
+        if let Err(e) = spawned {
+            *result.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(Captured { ok: false, status: format!("could not start a thread: {e}"), stdout: vec![], stderr: String::new() });
+        }
+        CaptureJob { argv, result }
     }
 
     fn note(&self, s: String) {
@@ -333,8 +487,12 @@ impl Launcher {
 
     fn run_to_end(&self, argv: &Argv) -> StepState {
         if let Some(rec) = &self.record {
-            rec.lock().unwrap_or_else(|p| p.into_inner()).push(argv.display());
-            return StepState::Done { ok: true, status: "recorded".into(), output: String::new() };
+            let shown = argv.display();
+            rec.lock().unwrap_or_else(|p| p.into_inner()).push(shown.clone());
+            let c = self.recorded_response(&shown);
+            let mut output = String::from_utf8_lossy(&c.stdout).into_owned();
+            output.push_str(&c.stderr);
+            return StepState::Done { ok: c.ok, status: if c.ok { "recorded".into() } else { c.status }, output };
         }
         self.note(format!("Running: {}", argv.display()));
         let r = Command::new(&argv.0[0]).args(&argv.0[1..]).stdin(Stdio::null()).output();
@@ -472,6 +630,41 @@ mod tests {
                 "systemctl --user enable --now amber-neura.service"
             ]
         );
+    }
+
+    #[test]
+    fn git_commands_only_read_or_add_a_worktree() {
+        assert_eq!(
+            Launcher::git_status_argv("/p/neura").display(),
+            "git -C /p/neura status --porcelain=v1 --branch"
+        );
+        assert_eq!(Launcher::git_show_argv("/p", GitSide::Head, "src/a b.rs").display(), "git -C /p show 'HEAD:./src/a b.rs'");
+        assert_eq!(Launcher::git_show_argv("/p", GitSide::Index, "a.rs").display(), "git -C /p show :./a.rs");
+        assert_eq!(
+            Launcher::worktree_argv("/p", "/w/exp").display(),
+            "git -C /p worktree add --detach /w/exp"
+        );
+    }
+
+    #[test]
+    fn git_text_is_compared_only_when_utf8_and_small() {
+        assert_eq!(git_text(&Captured::success("a\n")), Ok("a\n".to_string()));
+        assert!(git_text(&Captured::success(vec![0xff, 0xfe])).unwrap_err().contains("UTF-8"));
+        assert!(git_text(&Captured::success(vec![b'a'; GIT_TEXT_LIMIT + 1])).unwrap_err().contains("1 MiB"));
+        assert!(git_text(&Captured::failure("fatal: path 'x' does not exist in 'HEAD'")).unwrap_err().contains("does not exist"));
+    }
+
+    #[test]
+    fn capture_runs_to_the_end() {
+        let l = Launcher::real(|| ());
+        let job = l.capture(Argv::new(["echo", "hi"]));
+        for _ in 0..200 {
+            if job.result().is_some() {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(job.result().unwrap().stdout, b"hi\n");
     }
 
     #[test]

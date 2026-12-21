@@ -27,26 +27,7 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
     );
     ui.add_space(6.0);
 
-    if let Some((name, u)) = st.unmount_result.clone() {
-        let mut close = false;
-        card(ui, |ui| {
-            if u.open_files.is_empty() {
-                ui.label(RichText::new(format!("Unmount of {name}")).strong());
-            } else {
-                ui.label(
-                    RichText::new(format!("{name} stays mounted: these files are open")).color(ORANGE).strong(),
-                );
-                for f in &u.open_files {
-                    ui.monospace(f);
-                }
-            }
-            lines_box(ui, &u.lines);
-            close = btn(ui, "Close", "Close unmount result").clicked();
-        });
-        if close {
-            st.unmount_result = None;
-        }
-    }
+    unmount_result(st, ui);
 
     let Some(list) = st.workspaces.clone() else {
         loading(ui, "workspaces");
@@ -121,6 +102,10 @@ fn workspace_card(st: &mut State, ui: &mut Ui, w: &Workspace, out: &mut Vec<Msg>
         ui.horizontal_wrapped(|ui| {
             if primary(ui, true, "Open timeline", &format!("Open timeline {}", w.name)).clicked() {
                 out.push(Msg::SelectWorkspace(w.name.clone()));
+            }
+            if btn(ui, "Overview", &format!("Overview of {}", w.name)).clicked() {
+                out.push(Msg::SelectWorkspace(w.name.clone()));
+                out.push(Msg::Go(crate::app::Screen::Overview));
             }
             if w.mounted {
                 if btn(ui, "Unmount", &format!("Unmount {}", w.name))
@@ -199,4 +184,28 @@ fn mount_job(ui: &mut Ui, job: &crate::launch::MountJob, mounted: bool) {
                 });
             }
         });
+}
+
+/// What the last unmount answered: open files keep a workspace mounted.
+pub fn unmount_result(st: &mut State, ui: &mut Ui) {
+    if let Some((name, u)) = st.unmount_result.clone() {
+        let mut close = false;
+        card(ui, |ui| {
+            if u.open_files.is_empty() {
+                ui.label(RichText::new(format!("Unmount of {name}")).strong());
+            } else {
+                ui.label(
+                    RichText::new(format!("{name} stays mounted: these files are open")).color(ORANGE).strong(),
+                );
+                for f in &u.open_files {
+                    ui.monospace(f);
+                }
+            }
+            lines_box(ui, &u.lines);
+            close = btn(ui, "Close", "Close unmount result").clicked();
+        });
+        if close {
+            st.unmount_result = None;
+        }
+    }
 }

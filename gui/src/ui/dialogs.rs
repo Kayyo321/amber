@@ -3,7 +3,7 @@
 
 use eframe::egui::{self, RichText};
 
-use crate::app::{Msg, NewExperimentForm, State};
+use crate::app::{Msg, State};
 use crate::launch::StepState;
 use crate::protocol::{AddWorkspace, Call};
 
@@ -99,49 +99,155 @@ pub fn add_workspace(st: &mut State, ctx: &egui::Context, out: &mut Vec<Msg>) {
 }
 
 pub fn new_experiment(st: &mut State, ctx: &egui::Context, out: &mut Vec<Msg>) {
+    let sources: Vec<(String, String)> = st
+        .workspaces
+        .as_ref()
+        .map(|l| l.iter().filter(|w| w.experiment_of.is_none()).map(|w| (w.name.clone(), w.backing.clone())).collect())
+        .unwrap_or_default();
     let Some(f) = &mut st.new_experiment else { return };
-    let Some(parent) = st.current.clone() else {
-        st.new_experiment = None;
-        return;
-    };
     let mut close = false;
     super::widgets::modal("new-experiment").show(ctx, |ui| {
-        ui.set_width(600.0);
+        ui.set_width(680.0);
         title(ui, "New AI experiment");
         if let Some(lines) = &f.result {
             ui.label(RichText::new("Amber created the experiment.").color(GREEN).strong());
             lines_box(ui, lines);
             info_box(
                 ui,
-                "Mount it and open its folder in the application that should try the change, from \
-                 the Experiments screen. Making it a Git worktree is your step.",
+                "Mount it and open it in the application that should try the change, from the Experiments \
+                 screen. Branches, commits and merges stay yours to make in Git.",
             );
             if primary(ui, true, "Done", "Done").clicked() {
                 close = true;
             }
             return;
         }
-        ui.label(format!(
-            "Amber checkpoints {parent}, copies that checkpoint's files into a new folder, and \
-             registers it as a workspace with its own history. {parent} itself is not changed."
-        ));
+        ui.label(
+            "Amber registers a separate copy with its own mount and history. The source workspace is not changed.",
+        );
         field(ui, "Experiment name", &mut f.name, "e.g. faster-scheduler");
-        field(ui, "Folder", &mut f.dir, "optional; Amber chooses one outside the workspace");
+        ui.horizontal(|ui| {
+            let l = ui.label("Source workspace");
+            let before = f.source.clone();
+            egui::ComboBox::from_id_salt("x-source")
+                .selected_text(f.source.clone())
+                .show_ui(ui, |ui| {
+                    for (n, _) in &sources {
+                        ui.selectable_value(&mut f.source, n.clone(), n);
+                    }
+                })
+                .response
+                .labelled_by(l.id);
+            if f.source != before {
+                f.from = None;
+                f.from_note = None;
+                out.push(Msg::LoadCheckpointsFor(f.source.clone()));
+            }
+        });
+        ui.label(RichText::new("Starting point").strong());
+        if let Some(n) = &f.from_note {
+            info_box(ui, n);
+        }
+        let r = ui.radio(f.from.is_none(), "Now: the files as they are");
+        let on = f.from.is_none();
+        r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, "Start from now"));
+        if r.clicked() {
+            f.from = None;
+        }
+        match &f.checkpoints {
+            None => loading(ui, "checkpoints"),
+            Some(list) => {
+                for c in list {
+                    let sel = f.from.as_deref() == Some(&c.reference);
+                    let text = format!(
+                        "Checkpoint {} {} ({}){}",
+                        c.reference,
+                        c.name.clone().unwrap_or_default(),
+                        c.time.text,
+                        if c.complete { "" } else { ", incomplete" }
+                    );
+                    let r = ui.radio(sel, text);
+                    let lab = format!("Start from {}", c.reference);
+                    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, sel, lab.clone()));
+                    if r.clicked() {
+                        f.from = Some(c.reference.clone());
+                    }
+                }
+            }
+        }
+        ui.add_space(4.0);
+        ui.checkbox(&mut f.worktree, "Make it a Git worktree");
+        let backing = sources.iter().find(|(n, _)| n == &f.source).map(|(_, b)| b.clone());
+        if f.worktree {
+            ui.horizontal(|ui| {
+                let l = ui.label("Worktree folder");
+                ui.add(egui::TextEdit::singleline(&mut f.dir).hint_text("a folder that doesn't exist yet").desired_width(380.0))
+                    .labelled_by(l.id);
+                if btn(ui, "Browse...", "Browse for worktree folder").clicked() {
+                    f.picker = Some(Picker::new(None));
+                }
+            });
+            ui.checkbox(&mut f.overlay, "Include uncommitted changes");
+            ui.label(
+                RichText::new(if f.overlay {
+                    "Amber writes the starting point's files over the worktree, uncommitted changes included; \
+                     files there that it doesn't have are left, and Amber lists them."
+                } else {
+                    "The worktree holds the commit only; uncommitted changes stay in the source workspace."
+                })
+                .weak()
+                .small(),
+            );
+            let dir = f.dir.trim();
+            match (&backing, dir.is_empty()) {
+                (Some(b), false) => {
+                    ui.label(RichText::new("This command runs first, then Amber registers the worktree:").strong());
+                    ui.monospace(crate::launch::Launcher::worktree_argv(b, dir).display());
+                }
+                _ => {
+                    ui.label(RichText::new("Choose a folder for the worktree to see the Git command.").weak());
+                }
+            }
+        } else {
+            field(ui, "Folder", &mut f.dir, "optional; Amber chooses one outside the workspace");
+            ui.label(
+                RichText::new(
+                    "Without a worktree, Amber copies the files itself, so uncommitted changes are always included.",
+                )
+                .weak()
+                .small(),
+            );
+        }
+        if let Some(p) = &mut f.picker {
+            let mut picked = None;
+            card(ui, |ui| {
+                ui.label(RichText::new("Choose the folder to put the worktree in; the experiment's name is added.").weak());
+                picked = p.show(ui);
+            });
+            if let Some(d) = picked {
+                let name = if f.name.trim().is_empty() { "experiment" } else { f.name.trim() };
+                f.dir = d.join(name).display().to_string();
+                f.picker = None;
+            }
+        }
         field(ui, "Mountpoint", &mut f.mountpoint, "optional; default ~/Amber/NAME");
+        field(ui, "Preferred application", &mut f.application, "the command that opens a folder, e.g. code");
+        if let Some(job) = &f.worktree_job {
+            for s in job.snapshot() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.monospace(s.argv.display());
+                });
+            }
+        }
         if let Some(e) = &f.error {
             error_box(ui, e);
         }
         ui.horizontal(|ui| {
-            let ok = !f.name.trim().is_empty() && !f.busy;
-            if primary(ui, ok, "Create experiment", "Confirm create experiment").clicked() {
-                f.busy = true;
-                f.error = None;
-                out.push(Msg::Call(Call::ExperimentsNew {
-                    workspace: parent.clone(),
-                    name: f.name.trim().to_string(),
-                    dir: opt(&f.dir),
-                    mountpoint: opt(&f.mountpoint),
-                }));
+            let ok = !f.name.trim().is_empty() && !f.busy && !f.source.is_empty() && (!f.worktree || !f.dir.trim().is_empty());
+            let text = if f.worktree { "Run Git, then create the experiment" } else { "Create experiment" };
+            if primary(ui, ok, text, "Confirm create experiment").clicked() {
+                out.push(Msg::CreateExperiment);
             }
             if f.busy {
                 ui.spinner();
@@ -156,8 +262,73 @@ pub fn new_experiment(st: &mut State, ctx: &egui::Context, out: &mut Vec<Msg>) {
     }
 }
 
-pub fn open_new_experiment(st: &mut State) {
-    st.new_experiment = Some(NewExperimentForm::default());
+/// Writing a revision's content or a patch to a new file. Amber writes it;
+/// this window only names the destination.
+pub fn export(st: &mut State, ctx: &egui::Context, out: &mut Vec<Msg>) {
+    let Some(f) = &mut st.export else { return };
+    let mut close = false;
+    super::widgets::modal("export").show(ctx, |ui| {
+        ui.set_width(640.0);
+        let what = match f.format {
+            crate::protocol::Format::Patch => format!("Export {} as a Git patch", f.reference),
+            _ => format!("Export the content of {}", f.reference),
+        };
+        title(ui, &what);
+        ui.label(
+            "Amber writes a new file. It refuses a destination that exists, isn't absolute, or is inside a \
+             workspace's folder, mount or state.",
+        );
+        if matches!(f.format, crate::protocol::Format::Patch) {
+            ui.label(RichText::new("The patch is what `git apply` takes; a binary file's change is named, not carried.").weak().small());
+        }
+        ui.horizontal(|ui| {
+            let l = ui.label("Destination file");
+            ui.add(egui::TextEdit::singleline(&mut f.to).hint_text("/home/you/changes.patch").desired_width(400.0))
+                .labelled_by(l.id);
+            if btn(ui, "Browse...", "Browse for destination folder").clicked() {
+                f.picker = Some(Picker::new(None));
+            }
+        });
+        if let Some(p) = &mut f.picker {
+            let mut picked = None;
+            card(ui, |ui| picked = p.show(ui));
+            if let Some(d) = picked {
+                let name = std::path::Path::new(&f.to).file_name().map(|n| n.to_string_lossy().into_owned());
+                let name = name.unwrap_or_else(|| format!("{}.patch", f.reference));
+                f.to = d.join(name).display().to_string();
+                f.picker = None;
+            }
+        }
+        if let Some(e) = &f.error {
+            error_box(ui, &format!("Amber didn't export: {e}"));
+        }
+        if let Some(r) = &f.result {
+            ui.label(RichText::new(format!("Amber wrote {} to {}.", human_bytes(r.bytes), f.to)).color(GREEN).strong());
+            lines_box(ui, &r.lines);
+        }
+        ui.horizontal(|ui| {
+            let ok = !f.to.trim().is_empty() && !f.busy && f.result.is_none();
+            if primary(ui, ok, "Export", "Confirm export").clicked() {
+                f.busy = true;
+                f.error = None;
+                out.push(Msg::Call(Call::Export {
+                    workspace: f.workspace.clone(),
+                    reference: f.reference.clone(),
+                    to: f.to.trim().to_string(),
+                    format: f.format.clone(),
+                }));
+            }
+            if f.busy {
+                ui.spinner();
+            }
+            if btn(ui, if f.result.is_some() { "Close" } else { "Cancel" }, "Close export").clicked() {
+                close = true;
+            }
+        });
+    });
+    if close {
+        st.export = None;
+    }
 }
 
 pub fn service(st: &mut State, ctx: &egui::Context, out: &mut Vec<Msg>) {

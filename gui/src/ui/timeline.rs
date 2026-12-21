@@ -4,7 +4,7 @@
 use eframe::egui::{self, RichText, Ui};
 
 use crate::app::{Msg, State, proposal_kind};
-use crate::protocol::{Action, Call, Entry, EntryKind, PreviewRequest, RestoreKind};
+use crate::protocol::{Action, Call, CreateSession, Entry, EntryKind, PreviewRequest, RestoreKind};
 
 use super::widgets::*;
 
@@ -15,7 +15,7 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             if primary(ui, true, "+ New AI experiment", "New AI experiment").clicked() {
-                super::dialogs::open_new_experiment(st);
+                out.push(Msg::NewExperiment { from: None, note: None });
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if primary(ui, true, "Create checkpoint", "Create checkpoint").clicked() {
@@ -46,7 +46,7 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
         ui.horizontal(|ui| {
             ui.label(RichText::new(&w.name).size(22.0).strong());
             if let Some(g) = &w.git {
-                git_chip(ui, g);
+                git_chip(ui, g).on_hover_text("The workspace's current branch, as Amber reads it now.");
             }
             if let Some(p) = &w.experiment_of {
                 chip(ui, &format!("experiment of {p}"), BLUE);
@@ -97,6 +97,7 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
                             kind: proposal_kind(&p.reference),
                             reference: p.reference.clone(),
                             paths: None,
+                            hunks: None,
                         }));
                     }
                     if btn(ui, "Dismiss", &format!("Dismiss proposal {}", p.id)).clicked() {
@@ -107,34 +108,36 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
         }
     }
 
-    filters(st, ui, &status.entries);
+    filters(st, ui, &ws, &status.entries, out);
+    range_bar(st, ui, &ws, out);
 
-    let f = &st.filter;
-    let needle = f.text.to_lowercase();
+    let needle = st.filter.text.to_lowercase();
     let shown: Vec<&Entry> = status
         .entries
         .iter()
-        .filter(|e| f.who.as_ref().is_none_or(|w| &e.who == w))
-        .filter(|e| f.kind.as_ref().is_none_or(|k| &e.kind == k))
-        .filter(|e| f.confidence.as_ref().is_none_or(|c| e.confidence.as_ref() == Some(c)))
         .filter(|e| {
             needle.is_empty()
                 || e.title.to_lowercase().contains(&needle)
                 || e.summary.to_lowercase().contains(&needle)
+                || e.who.to_lowercase().contains(&needle)
                 || e.lines.iter().any(|l| l.to_lowercase().contains(&needle))
         })
         .collect();
 
     if status.entries.is_empty() {
-        empty_state(
-            ui,
-            "Nothing recorded yet",
-            "Changes made through the mount appear here as sessions, groups and checkpoints.",
-        );
+        if st.filter.applied.is_empty() {
+            empty_state(
+                ui,
+                "Nothing recorded yet",
+                "Changes made through the mount appear here as sessions, groups and checkpoints.",
+            );
+        } else {
+            empty_state(ui, "Amber lists no entries for this filter", "Clear the filters to see everything.");
+        }
         return;
     }
     if shown.is_empty() {
-        empty_state(ui, "No entries match the filters", "Clear the filters to see everything.");
+        empty_state(ui, "No entries match the search", "Clear the search to see every entry Amber listed.");
         return;
     }
 
@@ -147,7 +150,7 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
                 ui.label(RichText::new(day).size(16.0).strong().color(AMBER));
                 ui.separator();
             }
-            entry(ui, &ws, e, out);
+            entry(st, ui, &ws, e, out);
             ui.add_space(4.0);
         }
         if status.entries.len() as u64 >= st.status_limit {
@@ -159,59 +162,177 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
     });
 }
 
-fn filters(st: &mut State, ui: &mut Ui, entries: &[Entry]) {
-    let mut whos: Vec<String> = entries.iter().map(|e| e.who.clone()).collect();
-    whos.sort();
-    whos.dedup();
-    ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
-        let l = ui.label("Search");
-        ui.add(egui::TextEdit::singleline(&mut st.filter.text).hint_text("title, summary").desired_width(160.0))
-            .labelled_by(l.id);
-        let l = ui.label("Who");
-        egui::ComboBox::from_id_salt("who-filter")
-            .selected_text(st.filter.who.clone().unwrap_or_else(|| "anyone".into()))
+fn combo<T: Clone + PartialEq>(
+    ui: &mut Ui,
+    label: &str,
+    id: &str,
+    value: &mut Option<T>,
+    options: &[(T, String)],
+    enabled: bool,
+) {
+    let l = ui.label(label);
+    let shown = value
+        .as_ref()
+        .and_then(|v| options.iter().find(|(o, _)| o == v).map(|(_, t)| t.clone()))
+        .unwrap_or_else(|| "any".into());
+    ui.add_enabled_ui(enabled, |ui| {
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(shown)
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut st.filter.who, None, "anyone");
-                for w in whos {
-                    ui.selectable_value(&mut st.filter.who, Some(w.clone()), w);
-                }
-            })
-            .response
-            .labelled_by(l.id);
-        let l = ui.label("Kind");
-        egui::ComboBox::from_id_salt("kind-filter")
-            .selected_text(st.filter.kind.as_ref().map_or("any", |k| k.as_str()).to_string())
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut st.filter.kind, None, "any");
-                for k in [
-                    EntryKind::Session,
-                    EntryKind::Group,
-                    EntryKind::Checkpoint,
-                    EntryKind::Restoration,
-                    EntryKind::External,
-                    EntryKind::FirstRecord,
-                ] {
-                    let t = k.as_str().to_string();
-                    ui.selectable_value(&mut st.filter.kind, Some(k), t);
-                }
-            })
-            .response
-            .labelled_by(l.id);
-        let l = ui.label("Attribution");
-        egui::ComboBox::from_id_salt("conf-filter")
-            .selected_text(st.filter.confidence.as_ref().map_or("any".to_string(), confidence_text))
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut st.filter.confidence, None, "any");
-                use crate::protocol::Confidence::*;
-                for c in [Confirmed, Observed, Mixed, Unattributed] {
-                    let t = confidence_text(&c);
-                    ui.selectable_value(&mut st.filter.confidence, Some(c), t);
+                ui.selectable_value(value, None, "any");
+                for (o, t) in options {
+                    ui.selectable_value(value, Some(o.clone()), t);
                 }
             })
             .response
             .labelled_by(l.id);
     });
+}
+
+fn text_filter(ui: &mut Ui, label: &str, value: &mut String, hint: &str, width: f32) {
+    let l = ui.label(label);
+    ui.add(egui::TextEdit::singleline(value).hint_text(hint).desired_width(width)).labelled_by(l.id);
+}
+
+fn filters(st: &mut State, ui: &mut Ui, ws: &str, entries: &[Entry], out: &mut Vec<Msg>) {
+    let _ = ws;
+    ui.add_space(4.0);
+    let participants: Vec<(String, String)> = st
+        .coverage
+        .integrations
+        .as_ref()
+        .map(|i| i.participants.iter().map(|p| (p.id.clone(), format!("{} ({})", p.label, p.id))).collect())
+        .unwrap_or_default();
+    let branches: Vec<(String, String)> = st
+        .overview
+        .overview
+        .as_ref()
+        .map(|o| o.branches.iter().map(|b| (b.clone(), b.clone())).collect())
+        .unwrap_or_default();
+    let mut sessions: Vec<(String, String)> = entries
+        .iter()
+        .filter(|e| e.kind == EntryKind::Session)
+        .filter_map(|e| e.reference.clone().map(|r| (r.clone(), format!("{r} {}", e.title))))
+        .collect();
+    sessions.dedup();
+    egui::CollapsingHeader::new("Filters").id_salt("filters").default_open(true).show(ui, |ui| {
+        let f = &mut st.filter;
+        ui.horizontal_wrapped(|ui| {
+            text_filter(ui, "Search", &mut f.text, "in the entries shown", 160.0);
+            ui.label(RichText::new("(searches what is listed; the fields below ask Amber)").weak().small());
+        });
+        ui.horizontal_wrapped(|ui| {
+            combo(ui, "Participant", "f-participant", &mut f.participant, &participants, !participants.is_empty());
+            text_filter(ui, "Application", &mut f.application, "a participant's label", 120.0);
+            let mut s = if f.session.is_empty() { None } else { Some(f.session.clone()) };
+            combo(ui, "Session", "f-session", &mut s, &sessions, true);
+            f.session = s.unwrap_or_default();
+            text_filter(ui, "File or folder", &mut f.path, "src/ or src/main.rs", 160.0);
+        });
+        ui.horizontal_wrapped(|ui| {
+            use crate::protocol::{ChangeKind as K, Confidence as C, Coverage as V};
+            let changes: Vec<_> = [K::Created, K::Modified, K::Deleted, K::Renamed].into_iter().map(|k| { let t = k.as_str().to_string(); (k, t) }).collect();
+            combo(ui, "Operation", "f-change", &mut f.change, &changes, true);
+            let confs: Vec<_> = [C::Confirmed, C::Observed, C::Mixed, C::Unattributed].into_iter().map(|c| { let t = confidence_text(&c); (c, t) }).collect();
+            combo(ui, "Attribution", "f-confidence", &mut f.confidence, &confs, true);
+            let covs: Vec<_> = [V::Complete, V::Partial, V::None].into_iter().map(|c| { let t = c.as_str().to_string(); (c, t) }).collect();
+            combo(ui, "Capture", "f-coverage", &mut f.coverage, &covs, true);
+            let results = vec![("passed".to_string(), "passed".to_string()), ("failed".to_string(), "failed".to_string())];
+            combo(ui, "Test result", "f-result", &mut f.result, &results, true);
+        });
+        ui.horizontal_wrapped(|ui| {
+            combo(ui, "Branch", "f-branch", &mut f.branch, &branches, !branches.is_empty());
+            text_filter(ui, "From", &mut f.from, "-2h, 14:00, YYYY-MM-DD HH:MM", 140.0);
+            text_filter(ui, "To", &mut f.to, "now", 100.0);
+            if primary(ui, true, "Apply filters", "Apply filters").clicked() {
+                out.push(Msg::ApplyFilter);
+            }
+            if btn(ui, "Clear", "Clear filters").clicked() {
+                out.push(Msg::ClearFilter);
+            }
+        });
+        ui.label(
+            RichText::new(
+                "Branches are as Amber recorded them: a checkout's own writes are recorded on the branch it left; \
+                 a change found outside the mount carries the branch when Amber found it; an entry with none \
+                 recorded shows none.",
+            )
+            .weak()
+            .small(),
+        );
+        if branches.is_empty() {
+            let why = match &st.overview.error {
+                Some(e) => format!("Amber offered no branches to filter by ({e})."),
+                None => "Amber offered no branches to filter by.".to_string(),
+            };
+            ui.label(RichText::new(why).weak().small());
+        }
+        let applied = st.filter.applied.describe();
+        if !applied.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Amber selected the entries for:").strong());
+                for a in &applied {
+                    chip(ui, a, BLUE);
+                }
+            });
+        }
+    });
+}
+
+fn range_bar(st: &mut State, ui: &mut Ui, ws: &str, out: &mut Vec<Msg>) {
+    let f = &mut st.filter;
+    if f.range_from.is_none() && f.range_to.is_none() {
+        return;
+    }
+    card(ui, |ui| {
+        ui.label(RichText::new("Make a session from a time range").strong());
+        let show = |x: &Option<(String, String)>| x.as_ref().map_or("not chosen".to_string(), |(_, t)| t.clone());
+        ui.label(format!("From {} to {}", show(&f.range_from), show(&f.range_to)));
+        ui.label(
+            RichText::new("A session made afterwards claims nothing about who made the changes.").weak().small(),
+        );
+        ui.horizontal(|ui| {
+            let l = ui.label("Range session name");
+            ui.add(egui::TextEdit::singleline(&mut f.range_name).desired_width(220.0)).labelled_by(l.id);
+            let ok = f.range_from.is_some() && !f.range_name.trim().is_empty();
+            if primary(ui, ok, "Create session from this range", "Create session from range").clicked()
+                && let Some((from, _)) = &f.range_from
+            {
+                out.push(Msg::Call(Call::SessionsCreate(CreateSession {
+                    workspace: ws.to_string(),
+                    from: from.clone(),
+                    to: f.range_to.as_ref().map(|(w, _)| w.clone()),
+                    name: f.range_name.trim().to_string(),
+                    process: None,
+                    note: None,
+                })));
+                f.range_from = None;
+                f.range_to = None;
+                f.range_name.clear();
+            }
+            if btn(ui, "Clear range", "Clear range").clicked() {
+                f.range_from = None;
+                f.range_to = None;
+            }
+        });
+    });
+}
+
+/// Sets one end of the range; the earlier of the two is always "from".
+fn set_range(st: &mut State, e: &Entry, is_from: bool) {
+    let v = (format!("@{}", e.time.unix), e.time.text.clone());
+    let f = &mut st.filter;
+    if is_from {
+        f.range_from = Some(v);
+    } else {
+        f.range_to = Some(v);
+    }
+    let unix = |x: &(String, String)| x.0.trim_start_matches('@').parse::<i64>().unwrap_or(0);
+    if let (Some(a), Some(b)) = (&f.range_from, &f.range_to)
+        && unix(a) > unix(b)
+    {
+        std::mem::swap(&mut f.range_from, &mut f.range_to);
+    }
 }
 
 fn kind_label(k: &EntryKind) -> &str {
@@ -230,7 +351,7 @@ fn kind_label(k: &EntryKind) -> &str {
     }
 }
 
-fn entry(ui: &mut Ui, ws: &str, e: &Entry, out: &mut Vec<Msg>) {
+fn entry(st: &mut State, ui: &mut Ui, ws: &str, e: &Entry, out: &mut Vec<Msg>) {
     card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new(e.time.clock()).monospace().size(15.0).strong());
@@ -255,17 +376,29 @@ fn entry(ui: &mut Ui, ws: &str, e: &Entry, out: &mut Vec<Msg>) {
                 ui.horizontal_wrapped(|ui| {
                     confidence_chip(ui, e.confidence.as_ref());
                     coverage_chip(ui, e.coverage.as_ref());
+                    // Only branches Amber recorded; none is inferred.
+                    for b in &e.branches {
+                        chip(ui, &format!("on {b}"), BLUE).on_hover_text("The branch Amber recorded this on.");
+                    }
                 });
                 for l in &e.lines {
                     ui.label(RichText::new(l).weak());
                 }
-                if let Some(r) = &e.reference {
-                    ui.horizontal_wrapped(|ui| {
+                let id = e.reference.clone().unwrap_or_else(|| e.time.text.clone());
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(r) = &e.reference {
                         for a in &e.actions {
                             action_button(ui, ws, r, e, a, out);
                         }
-                    });
-                }
+                    }
+                    ui.add_space(8.0);
+                    if btn(ui, RichText::new("From here").small(), &format!("Range from {id}")).clicked() {
+                        set_range(st, e, true);
+                    }
+                    if btn(ui, RichText::new("To here").small(), &format!("Range to {id}")).clicked() {
+                        set_range(st, e, false);
+                    }
+                });
             });
         });
     });
@@ -301,6 +434,7 @@ fn action_button(ui: &mut Ui, ws: &str, r: &str, e: &Entry, a: &Action, out: &mu
                     kind: RestoreKind::Undo,
                     reference: r.into(),
                     paths: None,
+                    hunks: None,
                 }));
             }
         }
@@ -311,6 +445,7 @@ fn action_button(ui: &mut Ui, ws: &str, r: &str, e: &Entry, a: &Action, out: &mu
                     kind: RestoreKind::Restore,
                     reference: r.into(),
                     paths: None,
+                    hunks: None,
                 }));
             }
         }

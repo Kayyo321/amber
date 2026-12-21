@@ -15,7 +15,7 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
         title(ui, "Experiments");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if primary(ui, true, "+ New AI experiment", "New AI experiment").clicked() {
-                super::dialogs::open_new_experiment(st);
+                out.push(Msg::NewExperiment { from: None, note: None });
             }
         });
     });
@@ -80,6 +80,15 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
                     };
                 });
                 egui::Grid::new(("exp", &x.name)).num_columns(2).spacing([12.0, 2.0]).show(ui, |ui| {
+                    ui.label(RichText::new("Application").weak());
+                    ui.label(x.application.as_deref().unwrap_or("none chosen"));
+                    ui.end_row();
+                    ui.label(RichText::new("Started").weak());
+                    ui.label(match &x.started {
+                        Some(t) => format!("{} ({})", t.text, running_for(t.unix)),
+                        None => "not recorded".into(),
+                    });
+                    ui.end_row();
                     ui.label(RichText::new("Mountpoint").weak());
                     ui.monospace(&x.mountpoint);
                     ui.end_row();
@@ -111,9 +120,12 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
                     }
                     let open = btn_enabled(ui, x.mounted, "Open in application", &format!("Open in application {}", x.name));
                     if open.clicked() {
-                        out.push(Msg::OpenFolder(x.mountpoint.clone()));
+                        match &x.application {
+                            Some(a) => out.push(Msg::OpenWith { command: a.clone(), folder: x.mountpoint.clone() }),
+                            None => out.push(Msg::OpenFolder(x.mountpoint.clone())),
+                        }
                     }
-                    if btn(ui, "Review changes", &format!("Review experiment {}", x.name)).clicked() {
+                    if btn(ui, "Review", &format!("Review experiment {}", x.name)).clicked() {
                         out.push(Msg::OpenReview {
                             workspace: x.name.clone(),
                             reference: "experiment".into(),
@@ -124,7 +136,21 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
                     if btn(ui, "Timeline", &format!("Timeline of {}", x.name)).clicked() {
                         out.push(Msg::SelectWorkspace(x.name.clone()));
                     }
-                    if primary(ui, true, "Import...", &format!("Import {}", x.name))
+                    if btn(ui, "Import selected changes...", &format!("Import selected changes {}", x.name))
+                        .on_hover_text("Opens the experiment's review, where you choose the files.")
+                        .clicked()
+                    {
+                        out.push(Msg::OpenReview {
+                            workspace: x.name.clone(),
+                            reference: "experiment".into(),
+                            actions: vec![Action::Diff],
+                            compare: false,
+                        });
+                    }
+                    if btn(ui, "Keep", &format!("Keep {}", x.name)).on_hover_text("Leaves the experiment as it is.").clicked() {
+                        out.push(Msg::KeepExperiment(x.name.clone()));
+                    }
+                    if primary(ui, true, "Import all...", &format!("Import {}", x.name))
                         .on_hover_text("Previews merging this experiment's changes into the workspace.")
                         .clicked()
                     {
@@ -133,6 +159,7 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
                             kind: RestoreKind::Import,
                             reference: x.name.clone(),
                             paths: None,
+                            hunks: None,
                         }));
                     }
                     if btn(ui, "Discard...", &format!("Discard {}", x.name)).clicked() {
@@ -198,4 +225,21 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
             });
         }
     });
+}
+
+/// How long ago `unix` was, roughly, from this machine's clock.
+fn running_for(unix: i64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(unix);
+    let s = (now - unix).max(0);
+    let (d, h, m) = (s / 86_400, s % 86_400 / 3600, s % 3600 / 60);
+    if d > 0 {
+        format!("{d} d {h} h ago")
+    } else if h > 0 {
+        format!("{h} h {m} min ago")
+    } else {
+        format!("{m} min ago")
+    }
 }

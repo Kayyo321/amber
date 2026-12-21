@@ -23,7 +23,7 @@ fn request_lines_have_the_documented_framing() {
 #[test]
 fn every_workspace_method_but_workspaces_takes_workspace() {
     let calls = [
-        Call::Status { workspace: "w".into(), days: None, limit: Some(50) },
+        Call::Status { workspace: "w".into(), days: None, limit: Some(50), filter: None },
         Call::Subject { workspace: "w".into(), reference: "s1".into() },
         Call::CheckpointsList { workspace: "w".into() },
         Call::Coverage { workspace: "w".into() },
@@ -31,7 +31,7 @@ fn every_workspace_method_but_workspaces_takes_workspace() {
     for c in calls {
         assert_eq!(c.params()["workspace"], json!("w"), "{}", c.method());
     }
-    let p = Call::Status { workspace: "w".into(), days: None, limit: Some(50) }.params();
+    let p = Call::Status { workspace: "w".into(), days: None, limit: Some(50), filter: None }.params();
     assert_eq!(p, json!({"workspace": "w", "limit": 50}));
 }
 
@@ -42,6 +42,7 @@ fn apply_sends_choices_and_leaves_out_empty_lists() {
         kind: RestoreKind::Undo,
         reference: "s3".into(),
         paths: Some(vec!["a.rs".into()]),
+        hunks: None,
     };
     let call = Call::Apply(ApplyRequest {
         preview,
@@ -50,6 +51,7 @@ fn apply_sends_choices_and_leaves_out_empty_lists() {
         earlier: vec![],
         theirs: vec![],
         keep: vec!["b\\x80.rs".into()],
+        edited: Default::default(),
     });
     assert!(call.needs_confirmation());
     assert_eq!(
@@ -72,7 +74,8 @@ fn destructive_requests_need_confirmation() {
         workspace: ws(),
         kind: RestoreKind::Restore,
         reference: "c1".into(),
-        paths: None
+        paths: None,
+        hunks: None,
     })
     .needs_confirmation());
 }
@@ -290,4 +293,105 @@ fn merged_server_shapes() {
     assert_eq!(s.kind, EntryKind::Revision);
     let e: Entry = decode(json!({"ref": null, "kind": "something-new", "time": t(1, "x")})).unwrap();
     assert_eq!(e.kind, EntryKind::Other("something-new".into()));
+}
+
+#[test]
+fn second_round_requests() {
+    let f = Filter { branch: Some("main".into()), confidence: Some(Confidence::Observed), from: Some("-2h".into()), ..Default::default() };
+    let p = Call::Status { workspace: "w".into(), days: None, limit: None, filter: Some(f) }.params();
+    assert_eq!(p, json!({"workspace": "w", "filter": {"branch": "main", "confidence": "observed", "from": "-2h"}}));
+    // An empty filter isn't sent.
+    let p = Call::Status { workspace: "w".into(), days: None, limit: None, filter: Some(Filter::default()) }.params();
+    assert_eq!(p, json!({"workspace": "w"}));
+
+    let p = Call::Compare { workspace: "w".into(), path: "a".into(), from: End::Text("x\n".into()), to: End::Named("v3".into()) };
+    assert_eq!(p.method(), "diff");
+    assert_eq!(p.params(), json!({"workspace": "w", "path": "a", "from": {"text": "x\n"}, "to": "v3"}));
+
+    let p = Call::History { workspace: "w".into(), path: "a".into(), limit: None, follow: true }.params();
+    assert_eq!(p["follow"], true);
+    let p = Call::History { workspace: "w".into(), path: "a".into(), limit: None, follow: false }.params();
+    assert!(p.get("follow").is_none());
+
+    let p = Call::Export { workspace: "w".into(), reference: "s1".into(), to: "/t/x.patch".into(), format: Format::Patch };
+    assert_eq!(p.params(), json!({"workspace": "w", "ref": "s1", "to": "/t/x.patch", "format": "patch"}));
+    assert!(!p.needs_confirmation());
+
+    let mut req = PreviewRequest::new("w", RestoreKind::Restore, "v9");
+    req.hunks = Some(vec![0, 2]);
+    assert_eq!(Call::Preview(req.clone()).params()["hunks"], json!([0, 2]));
+    let pf = Call::PreviewFile { request: req.clone(), path: "a".into() };
+    assert_eq!(pf.method(), "preview.file");
+    assert_eq!(pf.params()["path"], "a");
+    let mut edited = std::collections::BTreeMap::new();
+    edited.insert("a".to_string(), "mine\n".to_string());
+    let a = Call::Apply(ApplyRequest { preview: req, token: "t".into(), select: vec![], earlier: vec![], theirs: vec![], keep: vec![], edited });
+    assert_eq!(a.params()["edited"], json!({"a": "mine\n"}));
+    assert_eq!(a.params()["hunks"], json!([0, 2]));
+
+    let x = Call::ExperimentsNew(NewExperiment {
+        workspace: "w".into(),
+        name: "e".into(),
+        dir: Some("/wt".into()),
+        from: Some("c4".into()),
+        overlay: true,
+        application: Some("code".into()),
+        ..Default::default()
+    });
+    assert_eq!(x.params(), json!({"workspace": "w", "name": "e", "dir": "/wt", "from": "c4", "overlay": true, "application": "code"}));
+}
+
+#[test]
+fn second_round_shapes_parse_and_new_fields_are_optional() {
+    let o: Overview = decode(json!({
+        "workspace": {"name": "w", "protection": "degraded"},
+        "branches": ["main", "detached:9f5ab5f"],
+        "applications": [{"label": "Codex", "connected": true, "last_seen": t(1, "x")}, {"label": "vim", "connected": null, "last_seen": t(2, "y")}],
+        "recent": {"since": t(0, "z"), "modified": 3, "created": 1, "deleted": 0},
+        "storage": {"logical": 100, "physical": 40},
+        "exclusions": ["target/"]
+    }))
+    .unwrap();
+    assert_eq!(o.applications[1].connected, None);
+    assert_eq!(o.branches[1], "detached:9f5ab5f");
+    // An overview without the newer fields.
+    let o: Overview = decode(json!({"workspace": {"name": "w", "protection": "protected"}})).unwrap();
+    assert!(o.branches.is_empty() && o.recent.is_none());
+
+    let e: Entry = decode(json!({"ref": "s1", "kind": "session", "time": t(1, "a"), "branches": ["main"]})).unwrap();
+    assert_eq!(e.branches, vec!["main"]);
+    let e: Entry = decode(json!({"ref": "s1", "kind": "session", "time": t(1, "a")})).unwrap();
+    assert!(e.branches.is_empty());
+
+    let r: Revision = decode(json!({"ref": "v1", "time": t(1, "a"), "path": "b.rs", "renamed_from": "a.rs", "branch": null})).unwrap();
+    assert_eq!(r.renamed_from.as_deref(), Some("a.rs"));
+    assert_eq!(r.branch, None);
+
+    let s: Subject = decode(json!({"ref": "s1", "kind": "session", "from": t(1, "a"),
+        "counts": {"modified": 2, "created": 1, "deleted": 0, "revisions": 9},
+        "attribution": {"confirmed": 2, "observed": 1, "mixed": 0, "unattributed": 0},
+        "files": [{"path": "a", "change": "modified", "confidence": "observed", "renamed_from": null}]}))
+    .unwrap();
+    assert_eq!(s.counts.unwrap().revisions, 9);
+    assert_eq!(s.files[0].confidence, Some(Confidence::Observed));
+
+    let p: Planned = decode(json!({"path": "a", "decision": "conflict", "choices": ["keep", "edited"], "default": "keep",
+        "hunks": [{"before_start": 1, "after_start": 1, "lines": [{"kind": "-", "text": "x"}]}]}))
+    .unwrap();
+    assert_eq!(p.choices[1], Choice::Edited);
+    assert_eq!(p.hunks.len(), 1);
+
+    let d: Detail = decode(json!({"path": "a", "decision": "conflict", "note": "",
+        "before": {"state": "present", "text": "a\n", "binary": false, "bytes": 2},
+        "after": {"state": "present", "text": "b\n", "binary": false, "bytes": 2},
+        "current": {"state": "present", "text": "c\n", "binary": false, "bytes": 2},
+        "proposed": null, "marked": "<<<<<<<\nc\n=======\na\n>>>>>>>\n", "conflicts": 1}))
+    .unwrap();
+    assert!(d.proposed.is_none());
+
+    let x: Experiment = decode(json!({"name": "e", "protection": "inactive", "application": "code", "started": t(5, "b")})).unwrap();
+    assert_eq!(x.application.as_deref(), Some("code"));
+
+    let p: Participant = decode(json!({"id": "p1", "label": "Codex", "confidence": "confirmed", "revisions": 4, "notes": ["n"]})).unwrap();
+    assert_eq!(p.revisions, Some(4));
 }

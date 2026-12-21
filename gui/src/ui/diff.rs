@@ -144,6 +144,9 @@ pub fn show(ui: &mut Ui, view: &DiffView, mode: &mut DiffMode, id: &str) {
             }
         });
     });
+    for line in &view.sources {
+        ui.label(RichText::new(line).weak().small());
+    }
     if view.loading {
         loading(ui, "the diff");
         return;

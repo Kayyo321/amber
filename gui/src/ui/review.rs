@@ -1,22 +1,26 @@
 //! Review of a session, group, checkpoint, restoration or experiment: the
-//! facts, attribution and coverage with their notes, the files, results,
-//! and a diff per file.
+//! facts, attribution and coverage with their notes, what an undo would do
+//! now, the files, results, revisions, and a diff per file.
 
 use eframe::egui::{self, RichText, Ui};
 
-use crate::app::{Msg, State};
-use crate::protocol::{Action, ChangeKind, EntryKind, PreviewRequest, RestoreKind};
+use crate::app::{Confirm, Msg, State};
+use crate::protocol::{
+    Action, Call, ChangeKind, Decision, End, EntryKind, Format, PreviewRequest, RestoreKind, UpdateSession,
+};
 
 use super::widgets::*;
 
 pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
+    let checkpoints = st.checkpoints.list.clone().unwrap_or_default();
+    let current = st.current.clone().unwrap_or_default();
     let Some(rv) = &mut st.review else { return };
     ui.horizontal(|ui| {
         if btn(ui, "< Back", "Back").on_hover_text("Escape").clicked() {
             out.push(Msg::CloseReview);
         }
         ui.label(RichText::new(format!("Review {}", rv.reference)).size(20.0).strong());
-        if rv.workspace != st.current.clone().unwrap_or_default() {
+        if rv.workspace != current {
             chip(ui, &format!("in {}", rv.workspace), BLUE);
         }
     });
@@ -28,105 +32,260 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
         loading(ui, &rv.reference);
         return;
     };
+    let is_session = matches!(s.kind, EntryKind::Session | EntryKind::Group);
 
-    card(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(&s.who).strong().color(AMBER).size(16.0));
-            ui.label(RichText::new("-").weak());
-            ui.label(RichText::new(&s.title).strong().size(16.0));
-            chip(ui, s.kind.as_str(), GREY);
-            if s.pinned == Some(true) {
-                chip(ui, "pinned", AMBER);
+    egui::ScrollArea::vertical().id_salt("review-top").max_height(ui.available_height() * 0.6).auto_shrink([false, true]).show(ui, |ui| {
+        card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(&s.who).strong().color(AMBER).size(16.0));
+                ui.label(RichText::new("-").weak());
+                ui.label(RichText::new(&s.title).strong().size(16.0));
+                chip(ui, s.kind.as_str(), GREY);
+                if s.pinned == Some(true) {
+                    chip(ui, "pinned", AMBER);
+                }
+            });
+            egui::Grid::new("facts").num_columns(2).spacing([14.0, 3.0]).show(ui, |ui| {
+                ui.label(RichText::new("Ref").weak());
+                ui.monospace(&s.reference);
+                ui.end_row();
+                ui.label(RichText::new("Who").weak());
+                ui.label(format!("{} (a label, not an identity)", s.who));
+                ui.end_row();
+                ui.label(RichText::new("From").weak());
+                ui.label(&s.from.text);
+                ui.end_row();
+                ui.label(RichText::new("To").weak());
+                ui.label(s.to.as_ref().map_or("not ended", |t| t.text.as_str()));
+                ui.end_row();
+                ui.label(RichText::new("Files").weak());
+                match &s.counts {
+                    Some(c) => ui.label(format!(
+                        "{} modified, {} created, {} deleted; {} revisions",
+                        c.modified, c.created, c.deleted, c.revisions
+                    )),
+                    None => ui.label(format!("{} files listed", s.files.len())),
+                };
+                ui.end_row();
+                if let Some(a) = &s.attribution {
+                    ui.label(RichText::new("Attribution").weak());
+                    ui.label(format!(
+                        "files by the confidence of their changes: {} confirmed, {} observed, {} mixed, {} unattributed",
+                        a.confirmed, a.observed, a.mixed, a.unattributed
+                    ));
+                    ui.end_row();
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                confidence_chip(ui, s.confidence.as_ref());
+                coverage_chip(ui, s.coverage.as_ref());
+            });
+            let color = match (&s.confidence, &s.coverage) {
+                (Some(crate::protocol::Confidence::Confirmed), Some(crate::protocol::Coverage::Complete)) => GREY,
+                _ => ORANGE,
+            };
+            notes_box(ui, &s.notes, color);
+            if !s.results.is_empty() {
+                ui.label(RichText::new("Recorded results").strong());
+                for r in &s.results {
+                    result_line(ui, r);
+                }
             }
         });
-        egui::Grid::new("facts").num_columns(2).spacing([14.0, 3.0]).show(ui, |ui| {
-            ui.label(RichText::new("Ref").weak());
-            ui.monospace(&s.reference);
-            ui.end_row();
-            ui.label(RichText::new("Who").weak());
-            ui.label(format!("{} (a label, not an identity)", s.who));
-            ui.end_row();
-            ui.label(RichText::new("From").weak());
-            ui.label(&s.from.text);
-            ui.end_row();
-            ui.label(RichText::new("To").weak());
-            ui.label(s.to.as_ref().map_or("not ended", |t| t.text.as_str()));
-            ui.end_row();
-            let created = s.files.iter().filter(|f| f.change == ChangeKind::Created).count();
-            let modified = s.files.iter().filter(|f| f.change == ChangeKind::Modified).count();
-            let deleted = s.files.iter().filter(|f| f.change == ChangeKind::Deleted).count();
-            let revs: u64 = s.files.iter().map(|f| f.revisions).sum();
-            ui.label(RichText::new("Files").weak());
-            ui.label(format!(
-                "{} files: {modified} modified, {created} created, {deleted} deleted; {revs} revisions",
-                s.files.len()
-            ));
-            ui.end_row();
-        });
-        ui.horizontal_wrapped(|ui| {
-            confidence_chip(ui, s.confidence.as_ref());
-            coverage_chip(ui, s.coverage.as_ref());
-        });
-        let color = match (&s.confidence, &s.coverage) {
-            (Some(crate::protocol::Confidence::Confirmed), Some(crate::protocol::Coverage::Complete)) => GREY,
-            _ => ORANGE,
-        };
-        notes_box(ui, &s.notes, color);
-        if !s.results.is_empty() {
-            ui.label(RichText::new("Recorded results").strong());
-            for r in &s.results {
-                result_line(ui, r);
-            }
+
+        if rv.recovery_request.is_some() {
+            card(ui, |ui| {
+                ui.label(RichText::new("What an undo would do now").strong());
+                ui.label(
+                    RichText::new(format!("Amber's preview of undoing {}; showing it applies nothing.", rv.reference))
+                        .weak()
+                        .small(),
+                );
+                match &rv.recovery {
+                    None => loading(ui, "the preview"),
+                    Some(Err(e)) => {
+                        ui.label(RichText::new(format!("Amber didn't preview it: {e}")).color(ORANGE));
+                    }
+                    Some(Ok(pv)) => {
+                        ui.horizontal_wrapped(|ui| {
+                            for (d, words) in [
+                                (Decision::Exact, "restore exactly"),
+                                (Decision::Review, "need review"),
+                                (Decision::Merged, "merge around later changes"),
+                                (Decision::Conflict, "conflict"),
+                                (Decision::AlreadyRestored, "already restored"),
+                                (Decision::MissingHistory, "missing history"),
+                            ] {
+                                let n = pv.files.iter().filter(|f| f.decision == d).count();
+                                if n > 0 {
+                                    decision_chip(ui, &d);
+                                    ui.label(format!("{n} {words}"));
+                                }
+                            }
+                        });
+                        for f in &pv.facts {
+                            ui.label(RichText::new(format!("- {f}")).weak());
+                        }
+                    }
+                }
+            });
         }
     });
 
-    // Actions: only those the timeline entry listed.
+    // Actions: restorations only where the timeline entry listed them.
     let ws = rv.workspace.clone();
     let reference = rv.reference.clone();
     let selected: Vec<String> = rv.selected.iter().cloned().collect();
+    let n = selected.len();
     ui.horizontal_wrapped(|ui| {
         for a in &rv.actions {
             match a {
                 Action::Undo => {
                     let text = if s.kind == EntryKind::Restoration { "Take back" } else { "Undo eligible changes" };
                     if primary(ui, true, text, &format!("{text} {reference}")).clicked() {
-                        out.push(Msg::OpenPreview(PreviewRequest {
-                            workspace: ws.clone(),
-                            kind: RestoreKind::Undo,
-                            reference: reference.clone(),
-                            paths: None,
-                        }));
+                        out.push(Msg::OpenPreview(PreviewRequest::new(&ws, RestoreKind::Undo, &reference)));
+                    }
+                    if is_session
+                        && btn_enabled(ui, n > 0, format!("Undo selected files ({n})"), "Undo selected files")
+                            .on_hover_text("Previews the undo with only these files chosen; every other file is kept.")
+                            .clicked()
+                    {
+                        out.push(Msg::OpenPreviewSelect(
+                            PreviewRequest::new(&ws, RestoreKind::Undo, &reference),
+                            selected.clone(),
+                        ));
                     }
                 }
                 Action::Restore => {
                     if primary(ui, true, "Restore", &format!("Restore {reference}")).clicked() {
-                        out.push(Msg::OpenPreview(PreviewRequest {
-                            workspace: ws.clone(),
-                            kind: RestoreKind::Restore,
-                            reference: reference.clone(),
-                            paths: None,
-                        }));
+                        out.push(Msg::OpenPreview(PreviewRequest::new(&ws, RestoreKind::Restore, &reference)));
                     }
                     // Only a checkpoint's restore takes a list of paths.
-                    let n = selected.len();
                     if s.kind == EntryKind::Checkpoint
                         && btn_enabled(ui, n > 0, format!("Restore selected files ({n})"), "Restore selected files").clicked()
                     {
-                        out.push(Msg::OpenPreview(PreviewRequest {
-                            workspace: ws.clone(),
-                            kind: RestoreKind::Restore,
-                            reference: reference.clone(),
-                            paths: Some(selected.clone()),
-                        }));
+                        let mut req = PreviewRequest::new(&ws, RestoreKind::Restore, &reference);
+                        req.paths = Some(selected.clone());
+                        out.push(Msg::OpenPreview(req));
                     }
                 }
                 _ => {}
             }
         }
-        if !rv.actions.iter().any(|a| matches!(a, Action::Undo | Action::Restore)) {
+        if let Some(parent) = rv.import_into.clone() {
+            if primary(ui, n > 0, &format!("Import selected changes ({n})"), "Import selected changes").clicked() {
+                let mut req = PreviewRequest::new(&parent, RestoreKind::Import, &ws);
+                req.paths = Some(selected.clone());
+                out.push(Msg::OpenPreview(req));
+            }
+            if btn(ui, "Keep", &format!("Keep {ws}")).on_hover_text("Leaves the experiment as it is.").clicked() {
+                out.push(Msg::KeepExperiment(ws.clone()));
+            }
+            if btn(ui, "Discard...", &format!("Discard {ws}")).clicked() {
+                out.push(Msg::Ask(Confirm {
+                    title: format!("Discard experiment {ws}?"),
+                    body: vec!["Amber removes the experiment's registration and its recorded history.".into()],
+                    button: format!("Discard {ws}"),
+                    call: Call::ExperimentsDiscard { workspace: parent.clone(), name: ws.clone() },
+                }));
+            }
+        } else if !rv.actions.iter().any(|a| matches!(a, Action::Undo | Action::Restore)) {
             ui.label(RichText::new("Amber offers no restoration for this entry.").weak());
         }
     });
+    ui.horizontal_wrapped(|ui| {
+        let exportable = matches!(reference.chars().next(), Some('s' | 'g' | 'c' | 'v')) || reference == "experiment";
+        if exportable && btn(ui, "Export Git patch...", &format!("Export patch {reference}")).clicked() {
+            out.push(Msg::OpenExport {
+                workspace: ws.clone(),
+                reference: reference.clone(),
+                format: Format::Patch,
+                suggested: String::new(),
+            });
+        }
+        if is_session {
+            if btn(ui, "Show revisions", &format!("Show revisions {reference}")).clicked() {
+                out.push(Msg::LoadRevisions);
+            }
+            if ws == current && btn(ui, "Create an experiment...", &format!("Create experiment from {reference}")).clicked() {
+                // The last checkpoint taken before the session began, if any.
+                let start = checkpoints
+                    .iter()
+                    .filter(|c| c.time.unix <= s.from.unix)
+                    .max_by_key(|c| c.time.unix);
+                let (from, note) = match start {
+                    Some(c) => (
+                        Some(c.reference.clone()),
+                        format!(
+                            "Starts from checkpoint {}, taken {}: the last one before {} began at {}. \
+                             Anything changed between the two is included.",
+                            c.reference, c.time.text, reference, s.from.text
+                        ),
+                    ),
+                    None => (
+                        None,
+                        format!(
+                            "No checkpoint was taken before {} began, so the experiment starts from the files as they are now.",
+                            reference
+                        ),
+                    ),
+                };
+                out.push(Msg::NewExperiment { from, note: Some(note) });
+            }
+        }
+        if s.kind == EntryKind::Session && let Some(p) = s.pinned {
+            let (text, lab) = if p { ("Unpin", "Unpin session") } else { ("Pin", "Pin session") };
+            if btn(ui, text, lab).on_hover_text("Retention keeps a pinned session's revisions.").clicked() {
+                out.push(Msg::Call(Call::SessionsUpdate(UpdateSession {
+                    workspace: ws.clone(),
+                    reference: reference.clone(),
+                    pinned: Some(!p),
+                    ..Default::default()
+                })));
+            }
+        }
+    });
+
+    if let Some(revs) = &rv.revisions {
+        subtitle(ui, "Revisions, oldest first (Amber's record)");
+        match revs {
+            Err(e) => error_box(ui, &format!("Amber didn't list the revisions: {e}")),
+            Ok(list) if list.is_empty() => {
+                ui.label(RichText::new("No revisions.").weak());
+            }
+            Ok(list) => {
+                egui::ScrollArea::vertical().id_salt("review-revs").max_height(160.0).show(ui, |ui| {
+                    for r in list {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.monospace(&r.reference);
+                            ui.label(RichText::new(&r.time.text).weak());
+                            let path = r.path.clone().unwrap_or_default();
+                            ui.monospace(&path);
+                            if let Some(f) = &r.renamed_from {
+                                chip(ui, &format!("renamed from {f}"), GREY);
+                            }
+                            ui.label(&r.what);
+                            if !r.writer.is_empty() {
+                                ui.label(RichText::new(format!("by {}", r.writer)).weak());
+                            }
+                            if let Some(b) = &r.branch {
+                                chip(ui, &format!("on {b}"), BLUE);
+                            }
+                            if btn(ui, "Show change", &format!("Show change {}", r.reference)).clicked() {
+                                out.push(Msg::ReviewRevision { reference: r.reference.clone(), path: path.clone() });
+                            }
+                            if btn(ui, "Undo this change", &format!("Undo change {}", r.reference)).clicked() {
+                                out.push(Msg::OpenPreview(PreviewRequest::new(&ws, RestoreKind::Undo, &r.reference)));
+                            }
+                            if btn(ui, "Restore this version", &format!("Restore version {}", r.reference)).clicked() {
+                                out.push(Msg::OpenPreview(PreviewRequest::new(&ws, RestoreKind::Restore, &r.reference)));
+                            }
+                        });
+                    }
+                });
+            }
+        }
+    }
 
     subtitle(ui, "Files");
     if s.files.is_empty() {
@@ -134,9 +293,11 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
     }
     let mut open_diff = None;
     let mut open_history = None;
-    let list_h = if rv.diff.is_some() { 180.0 } else { ui.available_height() - 10.0 };
+    let list_h = if rv.diff.is_some() { 160.0 } else { ui.available_height() - 10.0 };
+    let selectable = (s.kind == EntryKind::Checkpoint && rv.actions.contains(&Action::Restore))
+        || (is_session && rv.actions.contains(&Action::Undo))
+        || rv.import_into.is_some();
     egui::ScrollArea::vertical().id_salt("review-files").max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
-        let selectable = s.kind == EntryKind::Checkpoint && rv.actions.contains(&Action::Restore);
         for (i, f) in s.files.iter().enumerate() {
             let open = rv.diff.as_ref().is_some_and(|d| d.path == f.path);
             let bg = if open {
@@ -183,10 +344,16 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
                     if f.outside {
                         chip(ui, "changed outside the mount", ORANGE);
                     }
+                    if let Some(c) = &f.confidence {
+                        chip(ui, &confidence_text(c), GREY);
+                    }
                     if !f.writers.is_empty() {
                         ui.label(RichText::new(format!("by {}", f.writers.join(", "))).weak());
                     }
                     ui.add(egui::Label::new(RichText::new(&f.path).monospace().strong()).wrap());
+                    if let Some(old) = &f.renamed_from {
+                        ui.label(RichText::new(format!("(renamed from {old})")).weak());
+                    }
                 });
             });
         }
@@ -198,6 +365,46 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
         out.push(Msg::OpenHistory { path: p });
     }
     if let Some(d) = &rv.diff {
+        let path = d.path.clone();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("Compare {path}:")).weak());
+            let l = ui.label("Checkpoint");
+            egui::ComboBox::from_id_salt("review-checkpoint")
+                .selected_text(rv.checkpoint.clone().unwrap_or_else(|| "choose".into()))
+                .show_ui(ui, |ui| {
+                    for c in &checkpoints {
+                        let t = format!("{} {} ({})", c.reference, c.name.clone().unwrap_or_default(), c.time.text);
+                        ui.selectable_value(&mut rv.checkpoint, Some(c.reference.clone()), t);
+                    }
+                })
+                .response
+                .labelled_by(l.id);
+            if let Some(c) = rv.checkpoint.clone()
+                && btn(ui, "Compare with checkpoint", "Compare with checkpoint").clicked()
+            {
+                out.push(Msg::ReviewCompare {
+                    path: path.clone(),
+                    from: End::Named(c.clone()),
+                    to: End::current(),
+                    title: format!("checkpoint {c} to the file now"),
+                });
+            }
+            if s.kind == EntryKind::Session
+                && btn(ui, "Session start to now", "Compare session start with now").clicked()
+            {
+                out.push(Msg::ReviewCompare {
+                    path: path.clone(),
+                    from: End::Named(format!("start:{reference}")),
+                    to: End::current(),
+                    title: format!("{path} when {reference} began, to the file now"),
+                });
+            }
+            if !matches!(d.reference.as_str(), r if r == reference)
+                && btn(ui, "This entry's change", "Show this entry's change").clicked()
+            {
+                out.push(Msg::OpenDiff { path: path.clone() });
+            }
+        });
         ui.separator();
         super::diff::show(ui, d, &mut rv.mode, "review");
     }

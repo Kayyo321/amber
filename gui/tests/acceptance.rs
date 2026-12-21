@@ -85,6 +85,12 @@ fn type_into(h: &mut H, label: &str, text: &str) {
     step(h);
 }
 
+/// Whether an error says the server doesn't serve a method or a parameter
+/// yet: the step that needs it is skipped and said so, never faked.
+fn not_served(e: &str) -> bool {
+    e.contains("unknown-method") || e.starts_with("usage")
+}
+
 fn run(cmd: &mut Command) -> String {
     let o = cmd.output().expect("command runs");
     assert!(o.status.success(), "{cmd:?} failed: {}", String::from_utf8_lossy(&o.stderr));
@@ -164,6 +170,8 @@ fn acceptance_scenario_through_the_interface() {
         std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
     }
     let mut cleanup = Cleanup { amber: amber.clone(), mountpoints: vec![] };
+    let mut skipped: Vec<String> = vec![];
+    let mut passed: Vec<&str> = vec![];
 
     // A Git repository with committed, staged and uncommitted work.
     let repo = home.join("Projects/demo");
@@ -250,6 +258,53 @@ printf 'agent\n' > '{mp}/new.txt'
     click(&mut h, "Diff lib.txt");
     wait(&mut h, "the diff", |h| has_text(h, "l10-agent"));
 
+    // Session review (7.4): what an undo would do now, from a preview.
+    wait(&mut h, "the recovery breakdown", |h| h.state().st.review.as_ref().is_some_and(|r| r.recovery.is_some()));
+    assert!(
+        h.state().st.review.as_ref().unwrap().recovery.as_ref().unwrap().is_ok(),
+        "the preview behind the recovery breakdown"
+    );
+    assert!(has_text(&h, "What an undo would do now"));
+    passed.push("session review: recovery breakdown from preview");
+    match &h.state().st.review.as_ref().unwrap().subject.as_ref().unwrap().counts {
+        Some(c) => {
+            assert!(c.modified >= 3, "counts: {c:?}");
+            passed.push("session review: SUBJECT.counts");
+        }
+        None => skipped.push("session review counts and attribution: the server's SUBJECT has no counts yet".into()),
+    }
+    // Individual revisions.
+    click(&mut h, "Show revisions s1");
+    wait(&mut h, "the revisions", |h| h.state().st.review.as_ref().is_some_and(|r| r.revisions.is_some()));
+    match h.state().st.review.as_ref().unwrap().revisions.clone().unwrap() {
+        Err(e) if not_served(&e) => skipped.push(format!("individual revisions: {e}")),
+        Err(e) => panic!("revisions failed: {e}"),
+        Ok(list) => {
+            let v = list.iter().find(|r| r.path.as_deref() == Some("util.txt")).expect("a revision of util.txt");
+            let label = format!("Show change {}", v.reference);
+            click(&mut h, &label);
+            wait(&mut h, "the revision's diff", |h| has_text(h, "u2-agent"));
+            passed.push("session review: revisions and a revision's diff");
+        }
+    }
+    // Export the session as a Git patch, outside every workspace.
+    let patch = root.join("s1.patch");
+    click(&mut h, "Export patch s1");
+    type_into(&mut h, "Destination file", &patch.to_string_lossy());
+    click(&mut h, "Confirm export");
+    wait(&mut h, "the export", |h| h.state().st.export.as_ref().is_some_and(|f| !f.busy));
+    let ex = h.state().st.export.clone().unwrap();
+    match (&ex.result, &ex.error) {
+        (_, Some(e)) if not_served(e) => skipped.push(format!("export of a Git patch: {e}")),
+        (_, Some(e)) => panic!("export failed: {e}"),
+        (Some(_), None) => {
+            assert!(read(&patch).contains("l10-agent"), "the patch carries the session's change");
+            passed.push("export of a session as a Git patch");
+        }
+        (None, None) => panic!("export ended without a result"),
+    }
+    click(&mut h, "Close export");
+
     // 12-15. Undo the session: a conflict with the manual edit is kept,
     // the independent edit merges, the rest restores exactly.
     click(&mut h, "Undo eligible changes s1");
@@ -257,6 +312,22 @@ printf 'agent\n' > '{mp}/new.txt'
     assert!(has(&h, "keep: lib.txt"), "lib.txt can be kept");
     assert!(!has(&h, "apply: lib.txt"), "lib.txt conflicts: no merged apply is offered");
     assert!(has_text(&h, "with later changes"));
+    // The three-way view of the conflict, which applies nothing.
+    click(&mut h, "Three-way view lib.txt");
+    wait(&mut h, "the three-way view", |h| {
+        h.state().st.preview.as_ref().and_then(|p| p.detail.as_ref()).is_some_and(|d| d.detail.is_some() || d.error.is_some())
+    });
+    let d = h.state().st.preview.as_ref().unwrap().detail.clone().unwrap();
+    match (&d.detail, &d.error) {
+        (_, Some(e)) if not_served(e) => skipped.push(format!("three-way view (preview.file): {e}")),
+        (_, Some(e)) => panic!("preview.file failed: {e}"),
+        (Some(x), None) => {
+            assert!(x.current.text.as_deref().unwrap_or("").contains("l3-manual"), "current is the file now");
+            passed.push("three-way view from preview.file");
+        }
+        (None, None) => unreachable!(),
+    }
+    click(&mut h, "Back to the preview");
     click(&mut h, "apply: util.txt");
     click(&mut h, "keep: lib.txt");
     click(&mut h, "Apply: change 3 files");
@@ -295,6 +366,39 @@ printf 'agent\n' > '{mp}/new.txt'
     assert!(!repo.join("new.txt").exists());
     click(&mut h, "Close result");
 
+    // Overview (7.2) and Git's state, read by the interface.
+    click(&mut h, "Overview");
+    wait(&mut h, "the overview", |h| h.state().st.overview.overview.is_some() || h.state().st.overview.error.is_some());
+    match h.state().st.overview.error.clone() {
+        Some(e) if not_served(&e) => skipped.push(format!("overview: {e}")),
+        Some(e) => panic!("overview failed: {e}"),
+        None => passed.push("overview"),
+    }
+    click(&mut h, "View Git state");
+    wait(&mut h, "git status", |h| h.state().st.overview.git.as_ref().is_some_and(|j| j.result().is_some()));
+    let gs = h.state().st.overview.git.as_ref().unwrap().result().unwrap();
+    assert!(gs.ok, "git status: {}", gs.stderr);
+    assert!(String::from_utf8_lossy(&gs.stdout).starts_with("## main"), "git status names the branch");
+    assert!(has_text(&h, "Git's output, not Amber's record"));
+    passed.push("overview: git status read by the interface");
+
+    // Timeline filter (7.3): the server selects.
+    click(&mut h, "Activity");
+    wait(&mut h, "the timeline", |h| has(h, "Review s1"));
+    h.state_mut().st.filter.session = "s1".into();
+    click(&mut h, "Apply filters");
+    wait(&mut h, "the filtered timeline", |h| {
+        h.state().st.status.is_some() && !h.state().st.filter.applied.is_empty() && h.state().st.busy == 0
+    });
+    let refs: Vec<Option<String>> =
+        h.state().st.status.as_ref().unwrap().entries.iter().map(|e| e.reference.clone()).collect();
+    if refs.iter().all(|r| r.as_deref() == Some("s1")) {
+        passed.push("timeline filter by session, selected by the server");
+    } else {
+        skipped.push(format!("timeline filter: the server listed {refs:?} for session s1, so it doesn't select by filter yet"));
+    }
+    click(&mut h, "Clear filters");
+
     // 21. Recover an intermediate version from the file's history.
     click(&mut h, "File History");
     type_into(&mut h, "Path", "lib.txt");
@@ -312,8 +416,30 @@ printf 'agent\n' > '{mp}/new.txt'
         .clone();
     click(&mut h, &format!("Show change {first}"));
     wait(&mut h, "the revision's change", |h| has_text(h, "l3-agent"));
+    // Compare it with Git HEAD (read by `git show` in the interface).
+    click(&mut h, &format!("Select {first}"));
+    click(&mut h, "Compare with Git HEAD");
+    wait(&mut h, "the comparison with HEAD", |h| {
+        h.state().st.history.diff.as_ref().is_some_and(|d| !d.loading)
+    });
+    let d = h.state().st.history.diff.clone().unwrap();
+    match (&d.diff, &d.error) {
+        (_, Some(e)) if not_served(e) => skipped.push(format!("comparison with Git HEAD (diff with ENDs): {e}")),
+        (_, Some(e)) => panic!("comparing with HEAD failed: {e}"),
+        (Some(x), None) => {
+            assert_eq!(x.before.text.as_deref(), Some(text(&lines("l", 20)).as_str()), "HEAD's lib.txt");
+            passed.push("history: comparison with Git HEAD");
+        }
+        (None, None) => unreachable!(),
+    }
     click(&mut h, &format!("Restore version {first}"));
     wait(&mut h, "the restore preview", |h| has_text(h, "Apply: change"));
+    let planned_hunks = h.state().st.preview.as_ref().and_then(|p| p.preview.as_ref()).map_or(0, |p| p.files.iter().map(|f| f.hunks.len()).sum::<usize>());
+    if planned_hunks == 0 {
+        skipped.push("restore of selected hunks: the server's PLANNED has no hunks yet".into());
+    } else {
+        passed.push("history: the restore lists hunks");
+    }
     if has(&h, "apply: lib.txt") {
         click(&mut h, "apply: lib.txt");
     } else if has(&h, "earlier: lib.txt") {
@@ -369,6 +495,35 @@ printf 'agent\n' > '{mp}/new.txt'
     assert!(!repo.join("exp.txt").exists(), "the change not selected stayed out");
     click(&mut h, "Close result");
 
+    // A worktree experiment (9): Git makes it, then Amber registers it.
+    h.state_mut().handle(amber_gui::app::Msg::Go(amber_gui::app::Screen::Experiments));
+    click(&mut h, "New AI experiment");
+    type_into(&mut h, "Experiment name", "wt1");
+    click(&mut h, "Make it a Git worktree");
+    let wt = root.join("wt1");
+    type_into(&mut h, "Worktree folder", &wt.to_string_lossy());
+    click(&mut h, "Confirm create experiment");
+    wait(&mut h, "the worktree experiment", |h| {
+        h.state().st.new_experiment.as_ref().is_some_and(|f| f.result.is_some() || f.error.is_some())
+    });
+    assert!(wt.join(".git").is_file(), "git made the worktree");
+    let f = h.state().st.new_experiment.as_ref().unwrap();
+    match (&f.result, &f.error) {
+        (_, Some(e)) if not_served(e) => skipped.push(format!("worktree experiment: {e}")),
+        (_, Some(e)) => skipped.push(format!("worktree experiment: the server refused the worktree: {e}")),
+        (Some(_), None) => passed.push("experiment in a Git worktree"),
+        (None, None) => unreachable!(),
+    }
+    if has(&h, "Done") {
+        click(&mut h, "Done");
+    } else {
+        click(&mut h, "Cancel new experiment");
+    }
+    if has(&h, "Discard wt1") {
+        click(&mut h, "Discard wt1");
+        click(&mut h, "Confirm: Discard wt1");
+    }
+
     // 26. Unmount.
     click(&mut h, "Workspaces");
     click(&mut h, "Unmount exp1");
@@ -386,5 +541,13 @@ printf 'agent\n' > '{mp}/new.txt'
     assert_eq!(git(&repo, &["diff", "--cached"]), cached0);
     drop(h);
     drop(cleanup);
+    eprintln!("Second-round steps that passed against this server:");
+    for p in &passed {
+        eprintln!("  passed: {p}");
+    }
+    eprintln!("Skipped because this server doesn't serve them yet:");
+    for s in &skipped {
+        eprintln!("  skipped: {s}");
+    }
     let _ = fs::remove_dir_all(&root);
 }

@@ -447,3 +447,484 @@ fn every_screen_renders_and_has_an_empty_state() {
         h.get_by_label_contains(text);
     }
 }
+
+
+// Second round: overview, filters, ranges, session review, history
+// comparisons, hunks, the three-way view, worktrees and participants.
+
+#[test]
+fn overview_shows_what_amber_gives_and_git_state_as_gits() {
+    let (mut h, fake) = harness(Fake::demo());
+    h.get_by_label("Overview of neura").click();
+    h.run();
+    h.get_by_label_contains("31 modified, 4 created, 2 deleted");
+    h.get_by_label_contains("every recorded version");
+    h.get_by_label_contains("observed process name");
+    h.get_by_label_contains("Working directory protected");
+    assert!(h.query_by_label_contains("node_modules/").is_none(), "exclusions are listed on request");
+    h.get_by_label("Inspect exclusions").click();
+    h.run();
+    h.get_by_label_contains("node_modules/");
+    h.state().launcher.respond(
+        "git -C /home/user/Projects/neura status --porcelain=v1 --branch",
+        amber_gui::launch::Captured::success("## experiment/concurrent-gc\n M src/main.rs\n"),
+    );
+    h.get_by_label("View Git state").click();
+    h.run();
+    h.get_by_label_contains("Git's output, not Amber's record");
+    h.get_by_label_contains("M src/main.rs");
+    h.get_by_label("Unmount safely").click();
+    h.run();
+    assert_eq!(fake.lock().unwrap().requests("workspaces.unmount").len(), 1);
+    assert_eq!(
+        h.state().launcher.recorded(),
+        vec!["git -C /home/user/Projects/neura status --porcelain=v1 --branch"],
+        "git only reads"
+    );
+}
+
+#[test]
+fn an_older_server_without_overview_is_said_plainly() {
+    let mut f = Fake::demo();
+    f.unknown = vec!["overview".into()];
+    let (mut h, _) = harness(f);
+    h.get_by_label("Overview of neura").click();
+    h.run();
+    h.get_by_label_contains("Amber didn't give an overview: unknown-method");
+    h.get_by_label("Activity").click();
+    h.run();
+    h.get_by_label_contains("Amber offered no branches to filter by (unknown-method");
+    h.get_by_label("Review s4");
+}
+
+#[test]
+fn filters_are_sent_for_the_server_to_select() {
+    let (mut h, fake) = harness(Fake::demo());
+    open_timeline(&mut h);
+    // Branches are shown only where Amber recorded them.
+    assert_eq!(h.query_all_by_label("on main").count(), 2);
+    assert!(h.query_by_label("on detached:9f5ab5f").is_none());
+    h.get_by_label_contains("a checkout's own writes are recorded on the branch it left");
+    h.get_by_label("Branch").click();
+    h.run();
+    h.get_by_label("main").click();
+    h.run();
+    type_into(&mut h, "File or folder", "src/");
+    h.get_by_label("Apply filters").click();
+    h.run();
+    let last = fake.lock().unwrap().requests("status").last().cloned().unwrap();
+    assert_eq!(last["params"]["filter"], json!({"branch": "main", "path": "src/"}));
+    // The server selected: s4 (another branch) isn't listed.
+    assert!(h.query_by_label("Review s4").is_none());
+    h.get_by_label("Review s3");
+    h.get_by_label_contains("branch: main");
+    h.get_by_label("Clear filters").click();
+    h.run();
+    let last = fake.lock().unwrap().requests("status").last().cloned().unwrap();
+    assert!(last["params"].get("filter").is_none());
+    h.get_by_label("Review s4");
+}
+
+#[test]
+fn a_time_range_on_the_timeline_makes_a_session() {
+    let (mut h, fake) = harness(Fake::demo());
+    open_timeline(&mut h);
+    h.get_by_label("Range from s3").click();
+    h.run();
+    h.get_by_label("Range to s4").click();
+    h.run();
+    type_into(&mut h, "Range session name", "Afternoon refactor");
+    h.get_by_label("Create session from range").click();
+    h.run();
+    let f = fake.lock().unwrap();
+    let c = &f.requests("sessions.create")[0]["params"];
+    assert_eq!(c["name"], "Afternoon refactor");
+    assert_eq!(c["from"], "@1797000000");
+    assert_eq!(c["to"], "@1797000000");
+}
+
+#[test]
+fn session_review_counts_recovery_revisions_and_selected_undo() {
+    let (mut h, fake) = harness(Fake::demo());
+    open_timeline(&mut h);
+    h.get_by_label("Review s4").click();
+    h.run();
+    h.get_by_label_contains("4 modified, 1 created, 1 deleted; 61 revisions");
+    h.get_by_label_contains("5 confirmed, 0 observed, 1 mixed, 0 unattributed");
+    h.get_by_label_contains("What an undo would do now");
+    h.get_by_label_contains("2 restore exactly");
+    assert!(fake.lock().unwrap().requests("apply").is_empty());
+
+    h.get_by_label("Show revisions s4").click();
+    h.run();
+    h.get_by_label("Show change v182").click();
+    h.run();
+    {
+        let f = fake.lock().unwrap();
+        let d = f.requests("diff").last().cloned().unwrap();
+        assert_eq!(d["params"]["ref"], "v182");
+        assert_eq!(d["params"]["path"], "src/scheduler.rs");
+    }
+    h.state_mut().st.review.as_mut().unwrap().checkpoint = Some("c182".into());
+    h.run();
+    h.get_by_label("Compare with checkpoint").click();
+    h.run();
+    {
+        let f = fake.lock().unwrap();
+        let d = f.requests("diff").last().cloned().unwrap();
+        assert_eq!(d["params"]["from"], "c182");
+        assert_eq!(d["params"]["to"], "current");
+    }
+    h.get_by_label("Compare session start with now").click();
+    h.run();
+    assert_eq!(fake.lock().unwrap().requests("diff").last().unwrap()["params"]["from"], "start:s4");
+
+    h.get_by_label("Select src/runtime.rs").click();
+    h.run();
+    h.get_by_label("Undo selected files").click();
+    h.run();
+    h.get_by_label("Apply: change 1 file").click();
+    h.run();
+    let f = fake.lock().unwrap();
+    let a = &f.requests("apply")[0]["params"];
+    assert_eq!(a["select"], json!(["src/runtime.rs"]));
+    assert!(a["keep"].as_array().unwrap().contains(&json!("src/pool.rs")), "an exact file not chosen is kept");
+}
+
+#[test]
+fn undo_of_one_revision_from_a_session_review() {
+    let (mut h, fake) = harness(Fake::demo());
+    open_timeline(&mut h);
+    h.get_by_label("Review s4").click();
+    h.run();
+    h.get_by_label("Show revisions s4").click();
+    h.run();
+    assert!(h.query_all_by_label_contains("on experiment/concurrent-gc").count() >= 2);
+    h.get_by_label("Undo change v184").click();
+    h.run();
+    let p = fake.lock().unwrap().requests("preview").last().cloned().unwrap();
+    assert_eq!(p["params"]["kind"], "undo");
+    assert_eq!(p["params"]["ref"], "v184");
+}
+
+#[test]
+fn export_names_a_destination_and_shows_refusals_as_given() {
+    let mut f = Fake::demo();
+    f.existing = vec!["/tmp/s4.patch".into()];
+    let (mut h, fake) = harness(f);
+    open_timeline(&mut h);
+    h.get_by_label("Review s4").click();
+    h.run();
+    h.get_by_label("Export patch s4").click();
+    h.run();
+    type_into(&mut h, "Destination file", "/tmp/s4.patch");
+    h.get_by_label("Confirm export").click();
+    h.run();
+    h.get_by_label_contains("Amber didn't export: refused: /tmp/s4.patch exists");
+    type_into(&mut h, "Destination file", "-2");
+    h.get_by_label("Confirm export").click();
+    h.run();
+    h.get_by_label_contains("Amber wrote 2.0 KiB to /tmp/s4.patch-2");
+    let f = fake.lock().unwrap();
+    let e = f.requests("export");
+    assert_eq!(e.len(), 2);
+    assert_eq!(e[1]["params"], json!({"workspace": "neura", "ref": "s4", "to": "/tmp/s4.patch-2", "format": "patch"}));
+}
+
+#[test]
+fn an_experiment_from_a_session_starts_at_the_checkpoint_before_it() {
+    let (mut h, fake) = harness(Fake::demo());
+    open_timeline(&mut h);
+    h.get_by_label("Review s4").click();
+    h.run();
+    h.get_by_label("Create experiment from s4").click();
+    h.run();
+    h.get_by_label_contains("Starts from checkpoint c182");
+    type_into(&mut h, "Experiment name", "retry-s4");
+    h.get_by_label("Confirm create experiment").click();
+    h.run();
+    let f = fake.lock().unwrap();
+    let x = &f.requests("experiments.new")[0]["params"];
+    assert_eq!(x["from"], "c182");
+    assert_eq!(x["workspace"], "neura");
+    assert!(x.get("overlay").is_none());
+}
+
+#[test]
+fn history_follows_renames_and_compares_with_git() {
+    let (mut h, fake) = harness(Fake::demo());
+    h.get_by_label("File History").click();
+    h.run();
+    type_into(&mut h, "Path", "src/scheduler.rs");
+    h.get_by_label("Show history").click();
+    h.run();
+    assert_eq!(fake.lock().unwrap().requests("history").last().unwrap()["params"]["follow"], true);
+    h.get_by_label_contains("renamed from src/sched.rs");
+    h.get_by_label_contains("recorded as src/sched.rs");
+    h.get_by_label_contains("Amber's record, newest first");
+
+    h.get_by_label("Select v183").click();
+    h.run();
+    h.state().launcher.respond(
+        "git -C /home/user/Projects/neura show HEAD:./src/scheduler.rs",
+        amber_gui::launch::Captured::success("head version\n"),
+    );
+    h.get_by_label("Compare with Git HEAD").click();
+    h.run();
+    {
+        let f = fake.lock().unwrap();
+        let d = f.requests("diff").last().cloned().unwrap();
+        assert_eq!(d["params"]["from"], json!({"text": "head version\n"}));
+        assert_eq!(d["params"]["to"], "v183");
+    }
+    h.get_by_label_contains("Left: Git's output (git show), not Amber's record.");
+    h.get_by_label_contains("+ v183 of src/scheduler.rs");
+
+    // Content that isn't UTF-8 is not compared here.
+    let n = fake.lock().unwrap().requests("diff").len();
+    h.state().launcher.respond(
+        "git -C /home/user/Projects/neura show :./src/scheduler.rs",
+        amber_gui::launch::Captured::success(vec![0xff, 0x00, 0xfe]),
+    );
+    h.get_by_label("Compare with the Git index").click();
+    h.run();
+    h.get_by_label_contains("can't be compared here: Git's version isn't UTF-8 text");
+    assert_eq!(fake.lock().unwrap().requests("diff").len(), n);
+
+    h.get_by_label("Compare with the file now").click();
+    h.run();
+    assert!(h.query_by_label("Compare with session start").is_none(), "v183 has no session");
+}
+
+#[test]
+fn history_compares_two_revisions_and_exports_one() {
+    let (mut h, fake) = harness(Fake::demo());
+    h.get_by_label("File History").click();
+    h.run();
+    type_into(&mut h, "Path", "src/scheduler.rs");
+    h.get_by_label("Show history").click();
+    h.run();
+    h.get_by_label("Select v184").click();
+    h.run();
+    h.get_by_label("Compare with session start").click();
+    h.run();
+    assert_eq!(fake.lock().unwrap().requests("diff").last().unwrap()["params"]["from"], "start:s4");
+    h.state_mut().st.history.other = Some("v182".into());
+    h.run();
+    h.get_by_label("Compare the two revisions").click();
+    h.run();
+    {
+        let f = fake.lock().unwrap();
+        let d = f.requests("diff").last().cloned().unwrap();
+        assert_eq!((d["params"]["from"].clone(), d["params"]["to"].clone()), (json!("v182"), json!("v184")));
+    }
+    h.get_by_label("Export v184").click();
+    h.run();
+    type_into(&mut h, "Destination file", "/tmp/old-scheduler.rs");
+    h.get_by_label("Confirm export").click();
+    h.run();
+    let f = fake.lock().unwrap();
+    assert_eq!(f.requests("export")[0]["params"]["format"], "content");
+    assert_eq!(f.requests("export")[0]["params"]["ref"], "v184");
+}
+
+#[test]
+fn restoring_selected_hunks_previews_again() {
+    let (mut h, fake) = harness(Fake::demo());
+    h.get_by_label("File History").click();
+    h.run();
+    type_into(&mut h, "Path", "src/scheduler.rs");
+    h.get_by_label("Show history").click();
+    h.run();
+    h.get_by_label("Restore version v183").click();
+    h.run();
+    h.get_by_label("Hunk 1 of src/scheduler.rs").click();
+    h.run();
+    h.get_by_label("Preview selected hunks").click();
+    h.run();
+    assert_eq!(fake.lock().unwrap().requests("preview").last().unwrap()["params"]["hunks"], json!([1]));
+    h.get_by_label_contains("Only hunks 1 of this revision");
+    assert!(fake.lock().unwrap().requests("apply").is_empty());
+    h.get_by_label("apply: src/scheduler.rs").click();
+    h.run();
+    h.get_by_label("Apply: change 1 file").click();
+    h.run();
+    let f = fake.lock().unwrap();
+    let a = &f.requests("apply")[0]["params"];
+    assert_eq!(a["hunks"], json!([1]));
+    assert_eq!(a["ref"], "v183");
+}
+
+#[test]
+fn the_three_way_view_applies_nothing_and_edits_are_confirmed_in_full() {
+    let (mut h, fake) = harness(Fake::demo());
+    open_timeline(&mut h);
+    h.get_by_label("Undo eligible changes s4").click();
+    h.run();
+    h.get_by_label("Three-way view src/scheduler.rs").click();
+    h.run();
+    h.get_by_label_contains("Opening this view changes nothing");
+    assert!(h.query_all_by_label_contains("queue.take_batch(128)").count() >= 1);
+    h.get_by_label_contains("none: Amber proposes no result for a conflict");
+    assert!(h.query_by_label("Accept proposed merge src/scheduler.rs").is_none(), "a conflict has no proposed result");
+    {
+        let f = fake.lock().unwrap();
+        assert!(f.requests("apply").is_empty());
+        assert_eq!(f.requests("preview.file")[0]["params"]["path"], "src/scheduler.rs");
+        assert_eq!(f.requests("preview.file")[0]["params"]["ref"], "s4");
+    }
+    h.get_by_label("Edit from marked src/scheduler.rs").click();
+    h.run();
+    h.get_by_label_contains("conflict marker lines remain");
+    // Leftover markers: the full-text step is refused without an explicit yes.
+    h.get_by_label("Review edited text").click();
+    h.run();
+    assert!(h.query_by_label("Confirm edited text src/scheduler.rs").is_none());
+    h.get_by_label("Keep the marker lines: I mean to write them into the file").click();
+    h.run();
+    h.get_by_label("Review edited text").click();
+    h.run();
+    h.get_by_label_contains("This exact text is written to src/scheduler.rs");
+    h.get_by_label("Confirm edited text src/scheduler.rs").click();
+    h.run();
+    h.get_by_label_contains("Your choice for this file: your edited text");
+
+    // A merge: start from the proposed result, no markers.
+    h.get_by_label("Back to the preview").click();
+    h.run();
+    h.get_by_label_contains("Your text (10 lines) is written to this file when you apply.");
+    h.get_by_label("Three-way view src/main.rs").click();
+    h.run();
+    h.get_by_label("Edit from proposed src/main.rs").click();
+    h.run();
+    assert!(h.query_by_label_contains("conflict marker lines remain").is_none());
+    h.get_by_label("Review edited text").click();
+    h.run();
+    h.get_by_label("Confirm edited text src/main.rs").click();
+    h.run();
+    h.get_by_label("Back to the preview").click();
+    h.run();
+    assert!(fake.lock().unwrap().requests("apply").is_empty());
+    h.get_by_label("Apply: change 4 files").click();
+    h.run();
+    let f = fake.lock().unwrap();
+    let a = &f.requests("apply")[0]["params"];
+    assert_eq!(a["edited"]["src/main.rs"], "a\nb\nc\n");
+    assert!(a["edited"]["src/scheduler.rs"].as_str().unwrap().contains("<<<<<<< now"));
+    assert!(!a["keep"].as_array().unwrap().contains(&json!("src/main.rs")));
+}
+
+#[test]
+fn skip_and_cancel_in_the_three_way_view() {
+    let (mut h, fake) = harness(Fake::demo());
+    open_timeline(&mut h);
+    h.get_by_label("Undo eligible changes s4").click();
+    h.run();
+    h.get_by_label("Three-way view src/main.rs").click();
+    h.run();
+    h.get_by_label("Accept proposed merge src/main.rs").click();
+    h.run();
+    h.get_by_label_contains("Your choice for this file: apply");
+    h.get_by_label("Skip src/main.rs").click();
+    h.run();
+    h.get_by_label("Three-way view src/scheduler.rs").click();
+    h.run();
+    h.get_by_label("Cancel everything").click();
+    h.run();
+    assert!(h.state().st.preview.is_none());
+    assert!(fake.lock().unwrap().requests("apply").is_empty());
+}
+
+#[test]
+fn a_worktree_experiment_runs_git_first_then_registers_it() {
+    let (mut h, fake) = harness(Fake::demo());
+    h.get_by_label("Experiments").click();
+    h.run();
+    h.get_by_label("New AI experiment").click();
+    h.run();
+    type_into(&mut h, "Experiment name", "wt-exp");
+    h.get_by_label("Make it a Git worktree").click();
+    h.run();
+    type_into(&mut h, "Worktree folder", "/home/user/wt/wt-exp");
+    h.get_by_label_contains("git -C /home/user/Projects/neura worktree add --detach /home/user/wt/wt-exp");
+    h.get_by_label("Include uncommitted changes").click();
+    h.run();
+    type_into(&mut h, "Preferred application", "code");
+    assert!(h.state().launcher.recorded().is_empty(), "shown before it runs");
+    h.get_by_label("Confirm create experiment").click();
+    h.run();
+    assert_eq!(h.state().launcher.recorded(), vec!["git -C /home/user/Projects/neura worktree add --detach /home/user/wt/wt-exp"]);
+    let f = fake.lock().unwrap();
+    let x = &f.requests("experiments.new")[0]["params"];
+    assert_eq!(x["dir"], "/home/user/wt/wt-exp");
+    assert_eq!(x["overlay"], true);
+    assert_eq!(x["application"], "code");
+    drop(f);
+    h.get_by_label_contains("Amber created the experiment.");
+    h.get_by_label("Done").click();
+    h.run();
+}
+
+#[test]
+fn a_failed_worktree_creates_no_experiment() {
+    let (mut h, fake) = harness(Fake::demo());
+    h.get_by_label("Experiments").click();
+    h.run();
+    h.get_by_label("New AI experiment").click();
+    h.run();
+    type_into(&mut h, "Experiment name", "wt-bad");
+    h.get_by_label("Make it a Git worktree").click();
+    h.run();
+    type_into(&mut h, "Worktree folder", "/home/user/wt/bad");
+    h.state().launcher.respond(
+        "git -C /home/user/Projects/neura worktree add --detach /home/user/wt/bad",
+        amber_gui::launch::Captured::failure("fatal: '/home/user/wt/bad' already exists"),
+    );
+    h.get_by_label("Confirm create experiment").click();
+    h.run();
+    h.get_by_label_contains("already exists");
+    assert!(fake.lock().unwrap().requests("experiments.new").is_empty());
+}
+
+#[test]
+fn experiment_cards_show_application_and_keep_changes_nothing() {
+    let mut f = Fake::demo();
+    f.ws_mut("faster-scheduler").application = Some("code -n".into());
+    let (mut h, fake) = harness(f);
+    h.get_by_label("Experiments").click();
+    h.run();
+    assert!(h.query_all_by_label_contains(" ago)").count() >= 1, "how long it has run");
+    h.get_by_label("Open in application faster-scheduler").click();
+    h.run();
+    assert_eq!(h.state().launcher.recorded(), vec!["code -n /home/user/Amber/faster-scheduler"]);
+    h.get_by_label("Import selected changes faster-scheduler").click();
+    h.run();
+    h.get_by_label("Select src/pool.rs").click();
+    h.run();
+    h.get_by_label("Import selected changes").click();
+    h.run();
+    {
+        let p = fake.lock().unwrap().requests("preview").last().cloned().unwrap();
+        assert_eq!(p["params"]["kind"], "import");
+        assert_eq!(p["params"]["workspace"], "neura");
+        assert_eq!(p["params"]["paths"], json!(["src/pool.rs"]));
+    }
+    h.get_by_label("Cancel preview").click();
+    h.run();
+    h.get_by_label("Keep faster-scheduler").click();
+    h.run();
+    h.get_by_label_contains("Kept experiment faster-scheduler as it is; nothing changed.");
+    let f = fake.lock().unwrap();
+    assert!(f.requests("apply").is_empty() && f.requests("experiments.discard").is_empty());
+}
+
+#[test]
+fn participants_are_labels_not_identities() {
+    let (mut h, _) = harness(Fake::demo());
+    h.get_by_label("Coverage & Privacy").click();
+    h.run();
+    h.get_by_label_contains("A label isn't an identity");
+    h.get_by_label_contains("registered integration");
+    h.get_by_label_contains("the name of a process, not who ran it");
+    h.get_by_label_contains("112");
+}

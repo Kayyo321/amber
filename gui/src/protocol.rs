@@ -90,7 +90,15 @@ text_enum!(EntryKind {
     Revision = "revision",
     Experiment = "experiment",
 });
-text_enum!(ChangeKind { Created = "created", Modified = "modified", Deleted = "deleted" });
+text_enum!(ChangeKind { Created = "created", Modified = "modified", Deleted = "deleted", Renamed = "renamed" });
+text_enum!(Format { Content = "content", Patch = "patch" });
+
+#[allow(clippy::derivable_impls)] // the enum comes from a macro
+impl Default for Format {
+    fn default() -> Self {
+        Format::Content
+    }
+}
 text_enum!(SideState { Absent = "absent", Present = "present", Unknown = "unknown" });
 text_enum!(LineKind { Context = " ", Removed = "-", Added = "+" });
 text_enum!(Decision {
@@ -101,7 +109,7 @@ text_enum!(Decision {
     AlreadyRestored = "already-restored",
     MissingHistory = "missing-history",
 });
-text_enum!(Choice { Keep = "keep", Apply = "apply", Earlier = "earlier", Theirs = "theirs" });
+text_enum!(Choice { Keep = "keep", Apply = "apply", Earlier = "earlier", Theirs = "theirs", Edited = "edited" });
 text_enum!(Outcome { Restored = "restored", Left = "left" });
 text_enum!(ResultKind { Tests = "tests", Benchmark = "benchmark" });
 text_enum!(Sight {
@@ -228,6 +236,9 @@ pub struct Entry {
     pub coverage: Option<Coverage>,
     #[serde(default)]
     pub in_progress: bool,
+    /// The branches the entry's changes were recorded on; empty where none was.
+    #[serde(default)]
+    pub branches: Vec<String>,
     #[serde(default)]
     pub lines: Vec<String>,
     #[serde(default)]
@@ -268,6 +279,10 @@ pub struct FileChange {
     pub outside: bool,
     #[serde(default)]
     pub writers: Vec<String>,
+    #[serde(default)]
+    pub confidence: Option<Confidence>,
+    #[serde(default)]
+    pub renamed_from: Option<String>,
 }
 
 /// `RESULT`: a recorded test or benchmark result.
@@ -309,6 +324,36 @@ pub struct Subject {
     pub results: Vec<RunResult>,
     #[serde(default)]
     pub pinned: Option<bool>,
+    /// A session's or group's file counts.
+    #[serde(default)]
+    pub counts: Option<Counts>,
+    /// A session's or group's files by the confidence of their changes.
+    #[serde(default)]
+    pub attribution: Option<AttributionCounts>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Counts {
+    #[serde(default)]
+    pub modified: u64,
+    #[serde(default)]
+    pub created: u64,
+    #[serde(default)]
+    pub deleted: u64,
+    #[serde(default)]
+    pub revisions: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AttributionCounts {
+    #[serde(default)]
+    pub confirmed: u64,
+    #[serde(default)]
+    pub observed: u64,
+    #[serde(default)]
+    pub mixed: u64,
+    #[serde(default)]
+    pub unattributed: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -350,6 +395,9 @@ pub struct Diff {
 pub struct Revision {
     #[serde(rename = "ref")]
     pub reference: String,
+    /// The name the revision was recorded under.
+    #[serde(default)]
+    pub path: Option<String>,
     pub time: Time,
     #[serde(default)]
     pub what: String,
@@ -363,6 +411,11 @@ pub struct Revision {
     pub outside: bool,
     #[serde(default)]
     pub held: bool,
+    #[serde(default)]
+    pub renamed_from: Option<String>,
+    /// The branch it was recorded on; null where none was.
+    #[serde(default)]
+    pub branch: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -394,6 +447,28 @@ pub struct Planned {
     #[serde(default)]
     pub choices: Vec<Choice>,
     pub default: Choice,
+    /// For the restore of a `v` ref: the changes from the file now to that
+    /// revision, numbered from 0.
+    #[serde(default)]
+    pub hunks: Vec<Hunk>,
+}
+
+/// `DETAIL`: the versions a plan weighs for one file, and what it would write.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Detail {
+    pub path: String,
+    pub decision: Decision,
+    #[serde(default)]
+    pub note: String,
+    pub before: Side,
+    pub after: Side,
+    pub current: Side,
+    #[serde(default)]
+    pub proposed: Option<Side>,
+    #[serde(default)]
+    pub marked: Option<String>,
+    #[serde(default)]
+    pub conflicts: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -509,6 +584,10 @@ pub struct Experiment {
     #[serde(default)]
     pub mounted: bool,
     pub protection: Protection,
+    #[serde(default)]
+    pub application: Option<String>,
+    #[serde(default)]
+    pub started: Option<Time>,
     #[serde(default)]
     pub changed: Option<u64>,
     #[serde(default)]
@@ -630,10 +709,149 @@ pub struct Participant {
     pub confidence: Confidence,
     #[serde(default)]
     pub processes: Vec<String>,
+    #[serde(default)]
     pub first_seen: Time,
+    #[serde(default)]
     pub last_seen: Time,
     #[serde(default)]
     pub sessions: Vec<String>,
+    #[serde(default)]
+    pub revisions: Option<u64>,
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
+/// `OVERVIEW`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Overview {
+    pub workspace: Workspace,
+    /// The branches history has changes on, most recent first.
+    #[serde(default)]
+    pub branches: Vec<String>,
+    #[serde(default)]
+    pub applications: Vec<OverviewApplication>,
+    #[serde(default)]
+    pub recent: Option<Recent>,
+    #[serde(default)]
+    pub storage: Option<Storage>,
+    #[serde(default)]
+    pub exclusions: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OverviewApplication {
+    #[serde(default)]
+    pub label: String,
+    /// Null for one that is only an observed process name.
+    #[serde(default)]
+    pub connected: Option<bool>,
+    #[serde(default)]
+    pub last_seen: Option<Time>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Recent {
+    #[serde(default)]
+    pub since: Option<Time>,
+    #[serde(default)]
+    pub modified: u64,
+    #[serde(default)]
+    pub created: u64,
+    #[serde(default)]
+    pub deleted: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Storage {
+    #[serde(default)]
+    pub logical: u64,
+    #[serde(default)]
+    pub physical: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Exported {
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub lines: Vec<String>,
+}
+
+/// `FILTER` of `status`: the server selects the entries. Absent fields are
+/// not sent.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Filter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub participant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub application: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<ChangeKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<Confidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<Coverage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+}
+
+impl Filter {
+    pub fn is_empty(&self) -> bool {
+        *self == Filter::default()
+    }
+
+    /// The fields given, as `name: value` pairs, for showing.
+    pub fn describe(&self) -> Vec<String> {
+        let mut v = vec![];
+        let mut add = |k: &str, x: Option<&str>| {
+            if let Some(x) = x {
+                v.push(format!("{k}: {x}"));
+            }
+        };
+        add("participant", self.participant.as_deref());
+        add("application", self.application.as_deref());
+        add("session", self.session.as_deref());
+        add("path", self.path.as_deref());
+        add("change", self.change.as_ref().map(|c| c.as_str()));
+        add("attribution", self.confidence.as_ref().map(|c| c.as_str()));
+        add("coverage", self.coverage.as_ref().map(|c| c.as_str()));
+        add("result", self.result.as_deref());
+        add("branch", self.branch.as_deref());
+        add("from", self.from.as_deref());
+        add("to", self.to.as_deref());
+        v
+    }
+}
+
+/// `END`: one side of a comparison of a path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum End {
+    /// `v<N>`, `before:v<N>`, `c<N>`, `start:s<N>` or `current`.
+    Named(String),
+    /// Content the client supplies, such as Git's version of the file.
+    Text(String),
+}
+
+impl End {
+    pub fn current() -> End {
+        End::Named("current".into())
+    }
+    pub fn to_value(&self) -> Value {
+        match self {
+            End::Named(s) => json!(s),
+            End::Text(t) => json!({"text": t}),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -728,12 +946,18 @@ pub enum Call {
     WorkspacesAdd(AddWorkspace),
     WorkspacesRemove { name: String },
     WorkspacesUnmount { name: String },
-    Status { workspace: String, days: Option<u64>, limit: Option<u64> },
+    Overview { workspace: String },
+    Status { workspace: String, days: Option<u64>, limit: Option<u64>, filter: Option<Filter> },
     Subject { workspace: String, reference: String },
+    Revisions { workspace: String, reference: String },
     Diff { workspace: String, reference: String, path: String },
-    History { workspace: String, path: String, limit: Option<u64> },
+    /// `diff` of `path` between two ENDs.
+    Compare { workspace: String, path: String, from: End, to: End },
+    History { workspace: String, path: String, limit: Option<u64>, follow: bool },
+    Export { workspace: String, reference: String, to: String, format: Format },
     Check { workspace: String, full: bool },
     Preview(PreviewRequest),
+    PreviewFile { request: PreviewRequest, path: String },
     Apply(ApplyRequest),
     RestoresList { workspace: String },
     CheckpointsList { workspace: String },
@@ -745,7 +969,7 @@ pub enum Call {
     SessionsDelete { workspace: String, reference: String },
     ProposalsDismiss { workspace: String, id: u64 },
     ExperimentsList { workspace: String },
-    ExperimentsNew { workspace: String, name: String, dir: Option<String>, mountpoint: Option<String> },
+    ExperimentsNew(NewExperiment),
     ExperimentsCompare { workspace: String, names: Option<Vec<String>> },
     ExperimentsDiscard { workspace: String, name: String },
     Coverage { workspace: String },
@@ -773,6 +997,26 @@ pub struct PreviewRequest {
     pub kind: RestoreKind,
     pub reference: String,
     pub paths: Option<Vec<String>>,
+    /// For the restore of a `v` ref: only these of its hunks.
+    pub hunks: Option<Vec<u64>>,
+}
+
+impl PreviewRequest {
+    pub fn new(workspace: &str, kind: RestoreKind, reference: &str) -> PreviewRequest {
+        PreviewRequest { workspace: workspace.into(), kind, reference: reference.into(), paths: None, hunks: None }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NewExperiment {
+    pub workspace: String,
+    pub name: String,
+    pub dir: Option<String>,
+    pub mountpoint: Option<String>,
+    /// A starting checkpoint, `c<N>`.
+    pub from: Option<String>,
+    pub overlay: bool,
+    pub application: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -783,6 +1027,8 @@ pub struct ApplyRequest {
     pub earlier: Vec<String>,
     pub theirs: Vec<String>,
     pub keep: Vec<String>,
+    /// The user's own text for a file, seen in full before it is sent.
+    pub edited: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -844,12 +1090,16 @@ impl Call {
             Call::WorkspacesAdd(_) => "workspaces.add",
             Call::WorkspacesRemove { .. } => "workspaces.remove",
             Call::WorkspacesUnmount { .. } => "workspaces.unmount",
+            Call::Overview { .. } => "overview",
             Call::Status { .. } => "status",
             Call::Subject { .. } => "subject",
-            Call::Diff { .. } => "diff",
+            Call::Revisions { .. } => "revisions",
+            Call::Diff { .. } | Call::Compare { .. } => "diff",
             Call::History { .. } => "history",
+            Call::Export { .. } => "export",
             Call::Check { .. } => "check",
             Call::Preview(_) => "preview",
+            Call::PreviewFile { .. } => "preview.file",
             Call::Apply(_) => "apply",
             Call::RestoresList { .. } => "restores.list",
             Call::CheckpointsList { .. } => "checkpoints.list",
@@ -903,27 +1153,45 @@ impl Call {
             Call::WorkspacesRemove { name } | Call::WorkspacesUnmount { name } => {
                 Params::new().set("name", name).done()
             }
-            Call::Status { workspace, days, limit } => {
-                Params::ws(workspace).opt("days", *days).opt("limit", *limit).done()
-            }
-            Call::Subject { workspace, reference } => {
+            Call::Overview { workspace } => Params::ws(workspace).done(),
+            Call::Status { workspace, days, limit, filter } => Params::ws(workspace)
+                .opt("days", *days)
+                .opt("limit", *limit)
+                .opt("filter", filter.as_ref().filter(|f| !f.is_empty()))
+                .done(),
+            Call::Subject { workspace, reference } | Call::Revisions { workspace, reference } => {
                 Params::ws(workspace).set("ref", reference).done()
             }
             Call::Diff { workspace, reference, path } => {
                 Params::ws(workspace).set("ref", reference).set("path", path).done()
             }
-            Call::History { workspace, path, limit } => {
-                Params::ws(workspace).set("path", path).opt("limit", *limit).done()
+            Call::Compare { workspace, path, from, to } => Params::ws(workspace)
+                .set("path", path)
+                .set("from", from.to_value())
+                .set("to", to.to_value())
+                .done(),
+            Call::History { workspace, path, limit, follow } => {
+                let p = Params::ws(workspace).set("path", path).opt("limit", *limit);
+                // Sent only when asked for, so that a server without it isn't given it.
+                if *follow { p.set("follow", true).done() } else { p.done() }
             }
+            Call::Export { workspace, reference, to, format } => Params::ws(workspace)
+                .set("ref", reference)
+                .set("to", to)
+                .set("format", format)
+                .done(),
             Call::Check { workspace, full } => Params::ws(workspace).set("full", full).done(),
             Call::Preview(p) => preview_params(p).done(),
-            Call::Apply(a) => preview_params(&a.preview)
-                .set("token", &a.token)
-                .list("select", &a.select)
-                .list("earlier", &a.earlier)
-                .list("theirs", &a.theirs)
-                .list("keep", &a.keep)
-                .done(),
+            Call::PreviewFile { request, path } => preview_params(request).set("path", path).done(),
+            Call::Apply(a) => {
+                let p = preview_params(&a.preview)
+                    .set("token", &a.token)
+                    .list("select", &a.select)
+                    .list("earlier", &a.earlier)
+                    .list("theirs", &a.theirs)
+                    .list("keep", &a.keep);
+                if a.edited.is_empty() { p.done() } else { p.set("edited", &a.edited).done() }
+            }
             Call::RestoresList { workspace }
             | Call::CheckpointsList { workspace }
             | Call::ExperimentsList { workspace }
@@ -955,11 +1223,15 @@ impl Call {
                 .opt("end", u.end.as_ref())
                 .done(),
             Call::ProposalsDismiss { workspace, id } => Params::ws(workspace).set("id", id).done(),
-            Call::ExperimentsNew { workspace, name, dir, mountpoint } => Params::ws(workspace)
-                .set("name", name)
-                .opt("dir", dir.as_ref())
-                .opt("mountpoint", mountpoint.as_ref())
-                .done(),
+            Call::ExperimentsNew(x) => {
+                let p = Params::ws(&x.workspace)
+                    .set("name", &x.name)
+                    .opt("dir", x.dir.as_ref())
+                    .opt("mountpoint", x.mountpoint.as_ref())
+                    .opt("from", x.from.as_ref())
+                    .opt("application", x.application.as_ref());
+                if x.overlay { p.set("overlay", true).done() } else { p.done() }
+            }
             Call::ExperimentsCompare { workspace, names } => {
                 Params::ws(workspace).opt("names", names.as_ref()).done()
             }
@@ -981,6 +1253,7 @@ fn preview_params(p: &PreviewRequest) -> Params {
         .set("kind", &p.kind)
         .set("ref", &p.reference)
         .opt("paths", p.paths.as_ref())
+        .opt("hunks", p.hunks.as_ref())
 }
 
 #[cfg(test)]

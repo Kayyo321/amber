@@ -70,6 +70,7 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
                             kind: RestoreKind::Restore,
                             reference: c.reference.clone(),
                             paths: None,
+                            hunks: None,
                         }));
                     }
                     if !renaming && btn(ui, "Rename", &format!("Rename {}", c.reference)).clicked() {

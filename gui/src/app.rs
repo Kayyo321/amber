@@ -7,13 +7,14 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 use crate::client::{Client, Event, find_amber};
-use crate::launch::{Launcher, MountJob, StepsJob};
+use crate::launch::{CaptureJob, GitSide, Launcher, MountJob, StepState, StepsJob, git_text};
 use crate::protocol::*;
 
 /// The screens of the main navigation (section 7.1 of the requirements).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Screen {
     Workspaces,
+    Overview,
     Activity,
     Sessions,
     FileHistory,
@@ -25,8 +26,9 @@ pub enum Screen {
 }
 
 impl Screen {
-    pub const ALL: [Screen; 9] = [
+    pub const ALL: [Screen; 10] = [
         Screen::Workspaces,
+        Screen::Overview,
         Screen::Activity,
         Screen::Sessions,
         Screen::FileHistory,
@@ -40,6 +42,7 @@ impl Screen {
     pub fn title(self) -> &'static str {
         match self {
             Screen::Workspaces => "Workspaces",
+            Screen::Overview => "Overview",
             Screen::Activity => "Activity",
             Screen::Sessions => "AI Sessions",
             Screen::FileHistory => "File History",
@@ -105,11 +108,39 @@ pub enum Msg {
     RunService,
     CloseService,
     OpenFolder(String),
+    /// Open a folder with a given command, such as an experiment's
+    /// preferred application.
+    OpenWith { command: String, folder: String },
     Restart,
     DismissError(usize),
     DismissNotice(usize),
     StatusMore,
     LoadSessionSubject(String),
+    /// Send the timeline filter's fields as `filter`.
+    ApplyFilter,
+    ClearFilter,
+    /// Preview, with the user's files chosen and every other file kept.
+    OpenPreviewSelect(PreviewRequest, Vec<String>),
+    /// Preview the shown restore again with only these hunks.
+    PreviewHunks(Vec<u64>),
+    /// The three-way view of one file of the shown preview.
+    OpenDetail(String),
+    CloseDetail,
+    /// A diff in the review: a revision's own change.
+    ReviewRevision { reference: String, path: String },
+    /// A diff in the review between two ENDs.
+    ReviewCompare { path: String, from: End, to: End, title: String },
+    LoadRevisions,
+    OpenExport { workspace: String, reference: String, format: Format, suggested: String },
+    GitStatus,
+    HistoryCompare { from: End, to: End, title: String },
+    /// Compare Git's version of the history's file with `to`.
+    HistoryGit { side: GitSide, to: End, title: String },
+    /// Open the new-experiment form, starting from a checkpoint or now.
+    NewExperiment { from: Option<String>, note: Option<String> },
+    CreateExperiment,
+    KeepExperiment(String),
+    LoadCheckpointsFor(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -122,7 +153,12 @@ pub enum DiffMode {
 #[derive(Clone, Debug, Default)]
 pub struct DiffView {
     pub path: String,
+    /// What is compared, in words: a ref, or "FROM to TO".
     pub reference: String,
+    /// Where each side comes from, said plainly (Amber's record, Git's output).
+    pub sources: Vec<String>,
+    /// The request whose answer this view waits for.
+    pub request: Option<u64>,
     pub diff: Option<Diff>,
     pub loading: bool,
     pub error: Option<String>,
@@ -141,6 +177,14 @@ pub struct Review {
     pub mode: DiffMode,
     /// Opened to compare: the first file's diff opens with the subject.
     pub compare: bool,
+    /// What an undo would do now: Amber's preview of the same ref.
+    pub recovery: Option<Result<Preview, String>>,
+    pub recovery_request: Option<PreviewRequest>,
+    pub revisions: Option<Result<Vec<Revision>, String>>,
+    /// The checkpoint chosen to compare with.
+    pub checkpoint: Option<String>,
+    /// For an experiment's review: the workspace it imports into.
+    pub import_into: Option<String>,
 }
 
 /// A restoration preview and the user's choices.
@@ -154,6 +198,41 @@ pub struct PreviewState {
     pub stale: Option<String>,
     pub applying: bool,
     pub show_text: bool,
+    /// Files the user chose before the preview; the others are kept.
+    pub preselect: Option<BTreeSet<String>>,
+    /// Hunks ticked for a partial restore of a revision.
+    pub hunk_pick: BTreeSet<u64>,
+    /// The user's own text per file, seen in full and confirmed.
+    pub edited: BTreeMap<String, String>,
+    pub detail: Option<DetailView>,
+}
+
+/// The three-way view of one file of a preview, and the editor.
+#[derive(Clone, Debug, Default)]
+pub struct DetailView {
+    pub path: String,
+    pub request: Option<u64>,
+    pub detail: Option<Detail>,
+    pub error: Option<String>,
+    pub editor: Option<Editor>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Editor {
+    pub text: String,
+    /// The user confirmed keeping conflict marker lines.
+    pub allow_markers: bool,
+    /// The full text is shown for the last confirmation.
+    pub reviewing: bool,
+}
+
+/// Lines of `text` that are conflict markers.
+pub fn marker_lines(text: &str) -> Vec<usize> {
+    text.lines()
+        .enumerate()
+        .filter(|(_, l)| l.starts_with("<<<<<<<") || l.starts_with("=======") || l.starts_with(">>>>>>>"))
+        .map(|(i, _)| i + 1)
+        .collect()
 }
 
 impl PreviewState {
@@ -166,12 +245,24 @@ impl PreviewState {
             stale: None,
             applying: false,
             show_text: false,
+            preselect: None,
+            hunk_pick: BTreeSet::new(),
+            edited: BTreeMap::new(),
+            detail: None,
         }
     }
 
     /// The files that the chosen choices would change.
     pub fn changing(&self) -> usize {
-        self.choices.values().filter(|c| **c != Choice::Keep).count()
+        self.choices
+            .iter()
+            .filter(|(path, c)| match c {
+                Choice::Keep | Choice::Other(_) => false,
+                // Without text the user confirmed, the file is kept.
+                Choice::Edited => self.edited.contains_key(*path),
+                _ => true,
+            })
+            .count()
     }
 
     /// The `apply` request for the current choices.
@@ -184,6 +275,7 @@ impl PreviewState {
             earlier: vec![],
             theirs: vec![],
             keep: vec![],
+            edited: BTreeMap::new(),
         };
         for f in &p.files {
             match self.choices.get(&f.path).unwrap_or(&f.default) {
@@ -191,6 +283,13 @@ impl PreviewState {
                 Choice::Apply => a.select.push(f.path.clone()),
                 Choice::Earlier => a.earlier.push(f.path.clone()),
                 Choice::Theirs => a.theirs.push(f.path.clone()),
+                Choice::Edited => match self.edited.get(&f.path) {
+                    Some(t) => {
+                        a.edited.insert(f.path.clone(), t.clone());
+                    }
+                    // No confirmed text: the file is left as it is.
+                    None => a.keep.push(f.path.clone()),
+                },
                 Choice::Other(_) => a.keep.push(f.path.clone()),
             }
         }
@@ -204,7 +303,7 @@ pub struct AppliedView {
     pub applied: Applied,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 pub struct HistoryView {
     pub input: String,
     pub path: Option<String>,
@@ -213,6 +312,14 @@ pub struct HistoryView {
     pub diff: Option<DiffView>,
     pub mode: DiffMode,
     pub limit: u64,
+    /// Continue under the names the file was renamed from.
+    pub follow: bool,
+    /// The revision chosen for comparing and exporting.
+    pub selected: Option<String>,
+    /// Another revision to compare the chosen one with.
+    pub other: Option<String>,
+    /// Git's version being read, and what it is compared with.
+    pub git: Option<(CaptureJob, GitSide, End, String)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -230,14 +337,50 @@ pub struct AddWorkspaceForm {
     pub busy: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 pub struct NewExperimentForm {
     pub name: String,
+    /// The workspace it copies.
+    pub source: String,
+    /// The starting checkpoint; none means the files as they are now.
+    pub from: Option<String>,
+    /// Why the starting point was chosen, said plainly.
+    pub from_note: Option<String>,
+    pub checkpoints: Option<Vec<Checkpoint>>,
+    pub worktree: bool,
+    pub overlay: bool,
     pub dir: String,
     pub mountpoint: String,
+    pub application: String,
+    pub picker: Option<crate::ui::picker::Picker>,
+    /// `git worktree add`, shown, then run before the experiment is made.
+    pub worktree_job: Option<StepsJob>,
+    pub pending: Option<NewExperiment>,
     pub result: Option<Vec<String>>,
     pub error: Option<String>,
     pub busy: bool,
+}
+
+/// Writing a version or a patch to a file outside every workspace.
+#[derive(Clone, Debug, Default)]
+pub struct ExportForm {
+    pub workspace: String,
+    pub reference: String,
+    pub format: Format,
+    pub to: String,
+    pub picker: Option<crate::ui::picker::Picker>,
+    pub busy: bool,
+    pub result: Option<Exported>,
+    pub error: Option<String>,
+}
+
+#[derive(Default)]
+pub struct OverviewView {
+    pub overview: Option<Overview>,
+    pub error: Option<String>,
+    pub show_exclusions: bool,
+    /// `git status` as Git printed it.
+    pub git: Option<CaptureJob>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -284,12 +427,50 @@ pub struct CoverageView {
     pub error: Option<String>,
 }
 
+/// The timeline's filter form. `text` searches the entries shown; every
+/// other field is sent as `filter` and the server selects.
 #[derive(Clone, Debug, Default)]
 pub struct TimelineFilter {
     pub text: String,
-    pub who: Option<String>,
-    pub kind: Option<EntryKind>,
+    pub participant: Option<String>,
+    pub application: String,
+    pub session: String,
+    pub path: String,
+    pub change: Option<ChangeKind>,
     pub confidence: Option<Confidence>,
+    pub coverage: Option<Coverage>,
+    pub result: Option<String>,
+    pub branch: Option<String>,
+    pub from: String,
+    pub to: String,
+    /// The filter last sent.
+    pub applied: Filter,
+    /// A time range picked on the timeline: (WHEN, shown text).
+    pub range_from: Option<(String, String)>,
+    pub range_to: Option<(String, String)>,
+    pub range_name: String,
+}
+
+impl TimelineFilter {
+    pub fn form(&self) -> Filter {
+        let o = |s: &str| {
+            let t = s.trim();
+            if t.is_empty() { None } else { Some(t.to_string()) }
+        };
+        Filter {
+            participant: self.participant.clone(),
+            application: o(&self.application),
+            session: o(&self.session),
+            path: o(&self.path),
+            change: self.change.clone(),
+            confidence: self.confidence.clone(),
+            coverage: self.coverage.clone(),
+            result: self.result.clone(),
+            branch: self.branch.clone(),
+            from: o(&self.from),
+            to: o(&self.to),
+        }
+    }
 }
 
 /// Everything the rendering reads.
@@ -301,6 +482,8 @@ pub struct State {
     pub status_error: Option<String>,
     pub status_limit: u64,
     pub filter: TimelineFilter,
+    pub overview: OverviewView,
+    pub export: Option<ExportForm>,
     pub review: Option<Review>,
     pub preview: Option<PreviewState>,
     pub applied: Option<AppliedView>,
@@ -361,10 +544,12 @@ impl App {
                 status_error: None,
                 status_limit: 200,
                 filter: TimelineFilter::default(),
+                overview: OverviewView::default(),
+                export: None,
                 review: None,
                 preview: None,
                 applied: None,
-                history: HistoryView { limit: 200, ..Default::default() },
+                history: HistoryView { limit: 200, follow: true, ..Default::default() },
                 checkpoints: CheckpointsView::default(),
                 experiments: ExperimentsView::default(),
                 restorations: None,
@@ -510,11 +695,76 @@ impl App {
         for job in self.st.mounts.values_mut() {
             job.poll();
         }
+        self.poll_jobs();
         self.st.launch_log = self.launcher.log_lines();
         if self.ready() && now - self.last_poll >= REFRESH_EVERY {
             self.last_poll = now;
             self.refresh_quietly();
         }
+    }
+
+    /// Acts on Git commands that ended.
+    fn poll_jobs(&mut self) {
+        // Git's version of a file, read for a comparison.
+        if let Some((job, side, _, _)) = &self.st.history.git
+            && let Some(c) = job.result()
+        {
+            let side = *side;
+            let Some((_, _, to, title)) = self.st.history.git.take() else { return };
+            self.settle = 8;
+            match git_text(&c) {
+                Ok(text) => self.handle(Msg::HistoryCompare { from: End::Text(text), to, title }),
+                Err(why) => {
+                    let path = self.st.history.path.clone().unwrap_or_default();
+                    self.st.history.diff = Some(DiffView {
+                        path,
+                        reference: title,
+                        error: Some(format!("{} can't be compared here: {why}.", side.words())),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        // The worktree for a new experiment: when it was made, make the
+        // experiment in it.
+        if let Some(f) = &mut self.st.new_experiment
+            && let Some(job) = &f.worktree_job
+            && job.finished()
+        {
+            let steps = job.snapshot();
+            f.worktree_job = None;
+            self.settle = 8;
+            let ok = steps.iter().all(|s| matches!(s.state, StepState::Done { ok: true, .. }));
+            if ok {
+                if let Some(x) = f.pending.take() {
+                    self.send(Call::ExperimentsNew(x));
+                }
+            } else {
+                f.busy = false;
+                f.pending = None;
+                let out: Vec<String> = steps
+                    .iter()
+                    .filter_map(|s| match &s.state {
+                        StepState::Done { ok: false, status, output } => {
+                            Some(format!("{} ({status})\n{}", s.argv.display(), output.trim()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                f.error = Some(format!("Git didn't make the worktree, so no experiment was created:\n{}", out.join("\n")));
+            }
+        }
+    }
+
+    /// The timeline request for the current screen: the Activity screen
+    /// sends the filter; the others list everything.
+    fn status_call(&self, ws: String) -> Call {
+        let filter = if self.st.screen == Screen::Activity && !self.st.filter.applied.is_empty() {
+            Some(self.st.filter.applied.clone())
+        } else {
+            None
+        };
+        Call::Status { workspace: ws, days: None, limit: Some(self.st.status_limit), filter }
     }
 
     /// Refreshes the workspace list and the timeline without disturbing
@@ -528,7 +778,8 @@ impl App {
             && self.st.review.is_none()
             && let Some(ws) = self.st.current.clone()
         {
-            self.send(Call::Status { workspace: ws, days: None, limit: Some(self.st.status_limit) });
+            let c = self.status_call(ws);
+            self.send(c);
         }
     }
 
@@ -541,16 +792,29 @@ impl App {
         let Some(ws) = self.st.current.clone() else { return };
         match self.st.screen {
             Screen::Workspaces | Screen::Settings => {}
-            Screen::Activity | Screen::Sessions => {
-                self.send(Call::Status {
-                    workspace: ws,
-                    days: None,
-                    limit: Some(self.st.status_limit),
-                });
+            Screen::Overview => {
+                self.send(Call::Overview { workspace: ws });
+            }
+            Screen::Activity => {
+                let c = self.status_call(ws.clone());
+                self.send(c);
+                // The branches and participants the filter offers.
+                self.send(Call::Overview { workspace: ws.clone() });
+                self.send(Call::IntegrationsList { workspace: ws });
+            }
+            Screen::Sessions => {
+                let c = self.status_call(ws);
+                self.send(c);
             }
             Screen::FileHistory => {
+                self.send(Call::CheckpointsList { workspace: ws.clone() });
                 if let Some(p) = self.st.history.path.clone() {
-                    self.send(Call::History { workspace: ws, path: p, limit: Some(self.st.history.limit) });
+                    self.send(Call::History {
+                        workspace: ws,
+                        path: p,
+                        limit: Some(self.st.history.limit),
+                        follow: self.st.history.follow,
+                    });
                 }
             }
             Screen::Checkpoints => {
@@ -560,7 +824,8 @@ impl App {
                 self.send(Call::ExperimentsList { workspace: ws });
             }
             Screen::Recovery => {
-                self.send(Call::Status { workspace: ws.clone(), days: None, limit: Some(self.st.status_limit) });
+                let c = self.status_call(ws.clone());
+                self.send(c);
                 self.send(Call::RestoresList { workspace: ws });
             }
             Screen::Coverage => {
@@ -576,7 +841,9 @@ impl App {
         st.status = None;
         st.status_error = None;
         st.review = None;
-        st.history = HistoryView { limit: st.history.limit, ..Default::default() };
+        st.history = HistoryView { limit: st.history.limit, follow: st.history.follow, ..Default::default() };
+        st.overview = OverviewView::default();
+        st.filter = TimelineFilter::default();
         st.checkpoints = CheckpointsView::default();
         st.experiments = ExperimentsView::default();
         st.restorations = None;
@@ -628,32 +895,193 @@ impl App {
                 self.load_screen();
             }
             Msg::OpenReview { workspace, reference, actions, compare } => {
+                let import_into = if reference == "experiment" {
+                    self.st
+                        .workspaces
+                        .as_ref()
+                        .and_then(|l| l.iter().find(|w| w.name == workspace))
+                        .and_then(|w| w.experiment_of.clone())
+                } else {
+                    None
+                };
+                // What an undo would do now, from Amber's own preview of the
+                // same ref. Nothing is applied by asking.
+                let recovery_request = (actions.contains(&Action::Undo)
+                    && matches!(reference.chars().next(), Some('s') | Some('g')))
+                .then(|| PreviewRequest::new(&workspace, RestoreKind::Undo, &reference));
                 self.st.review = Some(Review {
                     workspace: workspace.clone(),
                     reference: reference.clone(),
                     actions,
                     compare,
+                    recovery_request: recovery_request.clone(),
+                    import_into,
                     ..Default::default()
                 });
-                self.send(Call::Subject { workspace, reference });
+                self.send(Call::Subject { workspace: workspace.clone(), reference });
+                if let Some(r) = recovery_request {
+                    self.send(Call::Preview(r));
+                }
+                self.send(Call::CheckpointsList { workspace });
             }
-            Msg::CloseReview => self.st.review = None,
-            Msg::OpenDiff { path } => {
+            Msg::LoadRevisions => {
+                if let Some(r) = &mut self.st.review {
+                    r.revisions = None;
+                    let c = Call::Revisions { workspace: r.workspace.clone(), reference: r.reference.clone() };
+                    self.send(c);
+                }
+            }
+            Msg::ReviewRevision { reference, path } => {
+                let Some(r) = &self.st.review else { return };
+                let call = Call::Diff { workspace: r.workspace.clone(), reference: reference.clone(), path: path.clone() };
+                let id = self.send(call);
                 if let Some(r) = &mut self.st.review {
                     r.diff = Some(DiffView {
-                        path: path.clone(),
-                        reference: r.reference.clone(),
+                        path,
+                        reference: format!("{reference}, one change"),
+                        sources: vec!["Both sides are Amber's record of this revision.".into()],
+                        request: id,
                         loading: true,
                         ..Default::default()
                     });
-                    let call = Call::Diff { workspace: r.workspace.clone(), reference: r.reference.clone(), path };
-                    self.send(call);
+                }
+            }
+            Msg::ReviewCompare { path, from, to, title } => {
+                let Some(r) = &self.st.review else { return };
+                let call = Call::Compare { workspace: r.workspace.clone(), path: path.clone(), from, to };
+                let id = self.send(call);
+                if let Some(r) = &mut self.st.review {
+                    r.diff = Some(DiffView {
+                        path,
+                        reference: title,
+                        sources: vec!["Both sides are Amber's record; the comparison is Amber's.".into()],
+                        request: id,
+                        loading: true,
+                        ..Default::default()
+                    });
+                }
+            }
+            Msg::CloseReview => self.st.review = None,
+            Msg::OpenDiff { path } => {
+                let Some(r) = &self.st.review else { return };
+                let call = Call::Diff { workspace: r.workspace.clone(), reference: r.reference.clone(), path: path.clone() };
+                let id = self.send(call);
+                if let Some(r) = &mut self.st.review {
+                    r.diff = Some(DiffView {
+                        path,
+                        reference: r.reference.clone(),
+                        request: id,
+                        loading: true,
+                        ..Default::default()
+                    });
                 }
             }
             Msg::OpenPreview(req) => {
                 self.st.applied = None;
                 self.st.preview = Some(PreviewState::new(req.clone()));
                 self.send(Call::Preview(req));
+            }
+            Msg::OpenPreviewSelect(req, paths) => {
+                self.st.applied = None;
+                let mut p = PreviewState::new(req.clone());
+                p.preselect = Some(paths.into_iter().collect());
+                self.st.preview = Some(p);
+                self.send(Call::Preview(req));
+            }
+            Msg::PreviewHunks(hunks) => {
+                let Some(p) = &self.st.preview else { return };
+                let mut req = p.request.clone();
+                req.hunks = Some(hunks);
+                self.handle(Msg::OpenPreview(req));
+            }
+            Msg::OpenDetail(path) => {
+                let Some(p) = &self.st.preview else { return };
+                let call = Call::PreviewFile { request: p.request.clone(), path: path.clone() };
+                let id = self.send(call);
+                if let Some(p) = &mut self.st.preview {
+                    p.detail = Some(DetailView { path, request: id, ..Default::default() });
+                }
+            }
+            Msg::CloseDetail => {
+                if let Some(p) = &mut self.st.preview {
+                    p.detail = None;
+                }
+            }
+            Msg::ApplyFilter => {
+                self.st.filter.applied = self.st.filter.form();
+                self.load_screen();
+            }
+            Msg::ClearFilter => {
+                let text = std::mem::take(&mut self.st.filter.text);
+                self.st.filter = TimelineFilter { text, ..Default::default() };
+                self.load_screen();
+            }
+            Msg::OpenExport { workspace, reference, format, suggested } => {
+                self.st.export = Some(ExportForm { workspace, reference, format, to: suggested, ..Default::default() });
+            }
+            Msg::GitStatus => {
+                let Some(w) = self.st.current_workspace().cloned() else { return };
+                let job = self.launcher.capture(Launcher::git_status_argv(&w.backing));
+                self.st.overview.git = Some(job);
+            }
+            Msg::HistoryCompare { from, to, title } => {
+                let Some(path) = self.st.history.path.clone() else { return };
+                let Some(ws) = self.st.current.clone() else { return };
+                let mut sources = vec![];
+                for (side, e) in [("Left", &from), ("Right", &to)] {
+                    sources.push(match e {
+                        End::Text(_) => format!("{side}: Git's output (git show), not Amber's record."),
+                        End::Named(n) if n == "current" => format!("{side}: the file now, as Amber reads it."),
+                        End::Named(n) => format!("{side}: Amber's record ({n})."),
+                    });
+                }
+                let id = self.send(Call::Compare { workspace: ws, path: path.clone(), from, to });
+                self.st.history.diff = Some(DiffView {
+                    path,
+                    reference: title,
+                    sources,
+                    request: id,
+                    loading: true,
+                    ..Default::default()
+                });
+            }
+            Msg::HistoryGit { side, to, title } => {
+                let Some(path) = self.st.history.path.clone() else { return };
+                let Some(w) = self.st.current_workspace().cloned() else { return };
+                let job = self.launcher.capture(Launcher::git_show_argv(&w.backing, side, &path));
+                self.st.history.diff = Some(DiffView {
+                    path,
+                    reference: title.clone(),
+                    loading: true,
+                    ..Default::default()
+                });
+                self.st.history.git = Some((job, side, to, title));
+                self.poll_jobs();
+            }
+            Msg::NewExperiment { from, note } => {
+                let source = self
+                    .st
+                    .current_workspace()
+                    .map(|w| w.experiment_of.clone().unwrap_or(w.name.clone()))
+                    .unwrap_or_default();
+                self.st.new_experiment = Some(NewExperimentForm {
+                    source: source.clone(),
+                    from,
+                    from_note: note,
+                    ..Default::default()
+                });
+                self.handle(Msg::LoadCheckpointsFor(source));
+            }
+            Msg::LoadCheckpointsFor(ws) => {
+                if let Some(f) = &mut self.st.new_experiment {
+                    f.checkpoints = None;
+                }
+                self.send(Call::CheckpointsList { workspace: ws });
+            }
+            Msg::CreateExperiment => self.create_experiment(),
+            Msg::KeepExperiment(name) => {
+                self.st.review = None;
+                self.st.notices.push(format!("Kept experiment {name} as it is; nothing changed."));
             }
             Msg::ClosePreview => self.st.preview = None,
             Msg::Apply => {
@@ -678,25 +1106,40 @@ impl App {
             Msg::OpenHistory { path } => {
                 self.st.screen = Screen::FileHistory;
                 self.st.review = None;
-                self.st.history.input = path.clone();
-                self.st.history.path = Some(path.clone());
-                self.st.history.revisions = None;
-                self.st.history.error = None;
-                self.st.history.diff = None;
-                if let Some(ws) = self.st.current.clone() {
-                    self.send(Call::History { workspace: ws, path, limit: Some(self.st.history.limit) });
-                }
+                let h = &mut self.st.history;
+                h.input = path.clone();
+                h.path = Some(path.clone());
+                h.revisions = None;
+                h.error = None;
+                h.diff = None;
+                h.selected = None;
+                h.other = None;
+                h.git = None;
+                self.load_screen();
             }
             Msg::HistoryDiff { reference } => {
                 let Some(path) = self.st.history.path.clone() else { return };
                 let Some(ws) = self.st.current.clone() else { return };
+                // A revision recorded under an earlier name is asked for
+                // under that name.
+                let rpath = self
+                    .st
+                    .history
+                    .revisions
+                    .as_ref()
+                    .and_then(|l| l.iter().find(|r| r.reference == reference))
+                    .and_then(|r| r.path.clone())
+                    .unwrap_or(path);
+                let id = self.send(Call::Diff { workspace: ws, reference: reference.clone(), path: rpath.clone() });
+                self.st.history.selected = Some(reference.clone());
                 self.st.history.diff = Some(DiffView {
-                    path: path.clone(),
-                    reference: reference.clone(),
+                    path: rpath,
+                    reference: format!("{reference}, its own change"),
+                    sources: vec!["Both sides are Amber's record of this revision.".into()],
+                    request: id,
                     loading: true,
                     ..Default::default()
                 });
-                self.send(Call::Diff { workspace: ws, reference, path });
             }
             Msg::Mount(name) => {
                 let job = self.launcher.mount(&self.st.amber_bin, &name);
@@ -717,6 +1160,10 @@ impl App {
                 self.st.service = None;
                 self.load_screen();
             }
+            Msg::OpenWith { command, folder } => match self.launcher.open_folder(&command, &folder) {
+                Ok(cmd) => self.st.notices.push(format!("Started: {cmd}")),
+                Err(e) => self.st.errors.push(e),
+            },
             Msg::OpenFolder(folder) => match self.launcher.open_folder(&self.st.open_with, &folder) {
                 Ok(cmd) => self.st.notices.push(format!("Started: {cmd}")),
                 Err(e) => self.st.errors.push(e),
@@ -889,7 +1336,7 @@ impl App {
                     self.err(what, e);
                 }
             }
-            Call::Diff { reference, path, .. } => {
+            Call::Diff { .. } | Call::Compare { .. } => {
                 let r = result.and_then(decode::<Diff>);
                 let mut targets: Vec<&mut DiffView> = vec![];
                 if let Some(rv) = &mut self.st.review
@@ -901,13 +1348,64 @@ impl App {
                     targets.push(d);
                 }
                 for d in targets {
-                    if d.path == path && d.reference == reference {
+                    if d.request == Some(id) {
                         d.loading = false;
                         match &r {
                             Ok(x) => d.diff = Some(x.clone()),
                             Err(e) => d.error = Some(e.to_string()),
                         }
                     }
+                }
+            }
+            Call::Overview { workspace } => {
+                if self.st.current.as_deref() != Some(&workspace) {
+                    return;
+                }
+                match result.and_then(decode::<Overview>) {
+                    Ok(o) => {
+                        self.st.overview.overview = Some(o);
+                        self.st.overview.error = None;
+                    }
+                    Err(e) => self.st.overview.error = Some(e.to_string()),
+                }
+            }
+            Call::Revisions { workspace, reference } => {
+                if let Some(rv) = &mut self.st.review
+                    && rv.workspace == workspace
+                    && rv.reference == reference
+                {
+                    rv.revisions = Some(result.and_then(decode::<History>).map(|h| h.revisions).map_err(|e| e.to_string()));
+                }
+            }
+            Call::Export { reference, .. } => {
+                let r = result.and_then(decode::<Exported>);
+                match &mut self.st.export {
+                    Some(f) if f.reference == reference => {
+                        f.busy = false;
+                        match r {
+                            Ok(x) => {
+                                f.result = Some(x);
+                                f.error = None;
+                            }
+                            Err(e) => f.error = Some(e.to_string()),
+                        }
+                    }
+                    _ => {
+                        if let Err(e) = r {
+                            self.err(&format!("Exporting {reference} failed"), e);
+                        }
+                    }
+                }
+            }
+            Call::PreviewFile { .. } => {
+                let Some(p) = &mut self.st.preview else { return };
+                let Some(d) = &mut p.detail else { return };
+                if d.request != Some(id) {
+                    return;
+                }
+                match result.and_then(decode::<Detail>) {
+                    Ok(x) => d.detail = Some(x),
+                    Err(e) => d.error = Some(e.to_string()),
                 }
             }
             Call::History { path, .. } => {
@@ -931,16 +1429,37 @@ impl App {
                 Err(e) => self.err("Checking for outside changes failed", e),
             },
             Call::Preview(req) => {
+                let r = result.and_then(decode::<Preview>);
+                if let Some(rv) = &mut self.st.review
+                    && rv.recovery_request.as_ref() == Some(&req)
+                {
+                    rv.recovery = Some(r.clone().map_err(|e| e.to_string()));
+                }
                 let Some(p) = &mut self.st.preview else { return };
                 if p.request != req {
                     return;
                 }
-                match result.and_then(decode::<Preview>) {
+                match r {
                     Ok(pv) => {
-                        p.choices =
-                            pv.files.iter().map(|f| (f.path.clone(), f.default.clone())).collect();
+                        p.choices = pv
+                            .files
+                            .iter()
+                            .map(|f| {
+                                let c = match &p.preselect {
+                                    // The user chose these files before the
+                                    // preview: each takes "apply" where the
+                                    // server offers it; every other file is kept.
+                                    Some(sel) if sel.contains(&f.path) && f.choices.contains(&Choice::Apply) => Choice::Apply,
+                                    Some(sel) if sel.contains(&f.path) => f.default.clone(),
+                                    Some(_) => Choice::Keep,
+                                    None => f.default.clone(),
+                                };
+                                (f.path.clone(), c)
+                            })
+                            .collect();
                         p.preview = Some(pv);
                         p.error = None;
+                        p.edited.clear();
                     }
                     Err(e) => p.error = Some(e.to_string()),
                 }
@@ -998,13 +1517,24 @@ impl App {
                 }
                 Err(e) => self.st.restorations_error = Some(e.to_string()),
             },
-            Call::CheckpointsList { .. } => match result.and_then(decode::<Checkpoints>) {
-                Ok(c) => {
-                    self.st.checkpoints.list = Some(c.checkpoints);
-                    self.st.checkpoints.error = None;
+            Call::CheckpointsList { workspace } => {
+                let r = result.and_then(decode::<Checkpoints>);
+                if let Some(f) = &mut self.st.new_experiment
+                    && f.source == workspace
+                {
+                    f.checkpoints = Some(r.as_ref().map(|c| c.checkpoints.clone()).unwrap_or_default());
                 }
-                Err(e) => self.st.checkpoints.error = Some(e.to_string()),
-            },
+                if self.st.current.as_deref() != Some(&workspace) {
+                    return;
+                }
+                match r {
+                    Ok(c) => {
+                        self.st.checkpoints.list = Some(c.checkpoints);
+                        self.st.checkpoints.error = None;
+                    }
+                    Err(e) => self.st.checkpoints.error = Some(e.to_string()),
+                }
+            }
             Call::CheckpointsCreate { .. } => {
                 match result.and_then(decode::<CheckpointCreated>) {
                     Ok(c) => {
@@ -1086,12 +1616,15 @@ impl App {
                 }
                 Err(e) => self.st.experiments.error = Some(e.to_string()),
             },
-            Call::ExperimentsNew { .. } => {
+            Call::ExperimentsNew(_) => {
                 let r = result.and_then(decode::<ExperimentCreated>);
                 match (&mut self.st.new_experiment, r) {
                     (Some(f), Ok(x)) => {
                         f.busy = false;
                         let mut lines = vec![format!("Created experiment {} in {}.", x.experiment.name, x.experiment.dir)];
+                        if let Some(c) = &x.experiment.started {
+                            lines.push(format!("Started {}.", c.text));
+                        }
                         lines.extend(x.lines);
                         f.result = Some(lines);
                     }
@@ -1158,6 +1691,50 @@ impl App {
                 }
                 self.load_screen();
             }
+        }
+    }
+
+    /// Makes the experiment the form describes: with a worktree, Git makes
+    /// it first (the form showed the command), then Amber registers it.
+    fn create_experiment(&mut self) {
+        let Some(f) = &mut self.st.new_experiment else { return };
+        if f.busy {
+            return;
+        }
+        let o = |s: &str| {
+            let t = s.trim();
+            if t.is_empty() { None } else { Some(t.to_string()) }
+        };
+        let x = NewExperiment {
+            workspace: f.source.clone(),
+            name: f.name.trim().to_string(),
+            dir: o(&f.dir),
+            mountpoint: o(&f.mountpoint),
+            from: f.from.clone(),
+            overlay: f.worktree && f.overlay,
+            application: o(&f.application),
+        };
+        f.error = None;
+        f.busy = true;
+        if f.worktree {
+            let backing = self
+                .st
+                .workspaces
+                .as_ref()
+                .and_then(|l| l.iter().find(|w| w.name == x.workspace))
+                .map(|w| w.backing.clone());
+            let (Some(backing), Some(dir)) = (backing, x.dir.clone()) else {
+                f.busy = false;
+                f.error = Some("A worktree needs the source workspace's folder and a folder for the worktree.".into());
+                return;
+            };
+            let mut job = Launcher::plan_steps("Make a Git worktree", vec![Launcher::worktree_argv(&backing, &dir)]);
+            f.pending = Some(x);
+            self.launcher.start_steps(&mut job);
+            f.worktree_job = Some(job);
+            self.poll_jobs();
+        } else {
+            self.send(Call::ExperimentsNew(x));
         }
     }
 

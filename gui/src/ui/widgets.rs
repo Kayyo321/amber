@@ -177,13 +177,13 @@ pub fn decision_chip(ui: &mut Ui, d: &Decision) {
     chip(ui, d.as_str(), color);
 }
 
-pub fn git_chip(ui: &mut Ui, g: &Git) {
+pub fn git_chip(ui: &mut Ui, g: &Git) -> Response {
     let text = match (&g.branch, &g.commit) {
         (Some(b), _) => format!("branch {b}"),
         (None, Some(c)) => format!("detached at {}", short(c)),
         (None, None) => "Git: unknown".into(),
     };
-    chip(ui, &text, BLUE);
+    chip(ui, &text, BLUE)
 }
 
 pub fn short(c: &str) -> &str {

@@ -24,6 +24,9 @@ fn text_side(s: &str) -> Side {
 
 #[derive(Clone, Default)]
 pub struct WsData {
+    pub branches: Vec<String>,
+    pub revisions: BTreeMap<String, Vec<Revision>>,
+    pub details: BTreeMap<String, Detail>,
     pub entries: Vec<Entry>,
     pub proposals: Vec<Proposal>,
     pub subjects: BTreeMap<String, Subject>,
@@ -42,6 +45,7 @@ pub struct WsData {
 struct Issued {
     key: String,
     paths: Option<Vec<String>>,
+    hunks: Option<Vec<u64>>,
     token: String,
     files: Vec<Planned>,
 }
@@ -55,6 +59,10 @@ pub struct Fake {
     pub stale_next_apply: bool,
     /// `(method, code, message)`: that method fails.
     pub fail: Option<(String, String, String)>,
+    /// Methods answered with `unknown-method`, as an older server would.
+    pub unknown: Vec<String>,
+    /// Paths that exist, for `export`'s refusal.
+    pub existing: Vec<String>,
     hello: bool,
     seq: u64,
     issued: Option<Issued>,
@@ -73,6 +81,8 @@ impl Fake {
             data: BTreeMap::new(),
             stale_next_apply: false,
             fail: None,
+            unknown: vec![],
+            existing: vec![],
             hello: false,
             seq: 100,
             issued: None,
@@ -134,6 +144,9 @@ impl Fake {
         {
             return Err((c.clone(), msg.clone()));
         }
+        if self.unknown.iter().any(|m| m == method) {
+            return e("unknown-method", method);
+        }
         let s = |k: &str| p[k].as_str().map(str::to_string);
         let wsname = s("workspace").unwrap_or_default();
         if !method.starts_with("workspaces.") && !self.workspaces.iter().any(|w| w.name == wsname) {
@@ -183,7 +196,17 @@ impl Fake {
                 let w = self.workspaces.iter().find(|w| w.name == wsname).unwrap().clone();
                 let d = self.data.entry(wsname).or_default();
                 let limit = p["limit"].as_u64().unwrap_or(u64::MAX) as usize;
-                let entries: Vec<_> = d.entries.iter().take(limit).cloned().collect();
+                let f = &p["filter"];
+                let entries: Vec<_> = d
+                    .entries
+                    .iter()
+                    .filter(|e| f["branch"].as_str().is_none_or(|b| e.branches.iter().any(|x| x == b)))
+                    .filter(|e| f["confidence"].as_str().is_none_or(|c| e.confidence.as_ref().is_some_and(|x| x.as_str() == c)))
+                    .filter(|e| f["coverage"].as_str().is_none_or(|c| e.coverage.as_ref().is_some_and(|x| x.as_str() == c)))
+                    .filter(|e| f["session"].as_str().is_none_or(|r| e.reference.as_deref() == Some(r)))
+                    .take(limit)
+                    .cloned()
+                    .collect();
                 Ok(json!({"workspace": w, "entries": entries, "proposals": d.proposals}))
             }
             "subject" => {
@@ -193,6 +216,59 @@ impl Fake {
                     Some(x) => Ok(to(x)),
                     None => e("usage", &format!("no such ref {r}")),
                 }
+            }
+            "overview" => {
+                let w = self.workspaces.iter().find(|w| w.name == wsname).unwrap().clone();
+                let d = self.data.entry(wsname).or_default();
+                Ok(json!({
+                    "workspace": w,
+                    "branches": d.branches,
+                    "applications": [
+                        {"label": "Codex", "connected": true, "last_seen": t(9, "2026-12-21 14:32")},
+                        {"label": "claude", "connected": null, "last_seen": t(8, "2026-12-21 13:50")}
+                    ],
+                    "recent": {"since": t(0, "2026-12-20 14:40"), "modified": 31, "created": 4, "deleted": 2},
+                    "storage": {"logical": 2_400_000_000u64, "physical": 640_000_000u64},
+                    "exclusions": ["target/", "node_modules/", "*.log"]
+                }))
+            }
+            "revisions" => {
+                let r = s("ref").unwrap_or_default();
+                let d = self.data.entry(wsname).or_default();
+                Ok(json!({"revisions": d.revisions.get(&r).cloned().unwrap_or_default()}))
+            }
+            "export" => {
+                let to = s("to").unwrap_or_default();
+                if !to.starts_with('/') {
+                    return e("refused", &format!("{to} isn't absolute"));
+                }
+                if self.existing.contains(&to) {
+                    return e("refused", &format!("{to} exists"));
+                }
+                if self.workspaces.iter().any(|w| to.starts_with(&w.backing) || to.starts_with(&w.mountpoint)) {
+                    return e("refused", &format!("{to} is inside a workspace"));
+                }
+                self.existing.push(to.clone());
+                Ok(json!({"bytes": 2048, "lines": [format!("wrote {to}")]}))
+            }
+            "preview.file" => {
+                let path = s("path").unwrap_or_default();
+                let d = self.data.entry(wsname).or_default();
+                match d.details.get(&path) {
+                    Some(x) => Ok(to(x)),
+                    None => e("usage", &format!("{path} isn't in the plan")),
+                }
+            }
+            "diff" if p.get("from").is_some() => {
+                let path = s("path").unwrap_or_default();
+                let side = |v: &Value| match v {
+                    Value::String(n) => text_side(&format!("{n} of {path}\n")),
+                    v => text_side(v["text"].as_str().unwrap_or("")),
+                };
+                let (before, after) = (side(&p["from"]), side(&p["to"]));
+                let first = |x: &Side| x.text.clone().unwrap_or_default().lines().next().unwrap_or("").to_string();
+                let hunks = vec![Hunk { before_start: 1, after_start: 1, lines: vec![hl("-", &first(&before)), hl("+", &first(&after))] }];
+                Ok(to(&Diff { path, before, after, hunks }))
             }
             "diff" => {
                 let r = s("ref").unwrap_or_default();
@@ -218,6 +294,7 @@ impl Fake {
                 let kind = s("kind").unwrap_or_default();
                 let r = s("ref").unwrap_or_default();
                 let paths: Option<Vec<String>> = p.get("paths").and_then(|v| serde_json::from_value(v.clone()).ok());
+                let hunks: Option<Vec<u64>> = p.get("hunks").and_then(|v| serde_json::from_value(v.clone()).ok());
                 let mounted = self.workspaces.iter().find(|w| w.name == wsname).is_some_and(|w| w.mounted);
                 let d = self.data.entry(wsname).or_default();
                 let Some(mut pv) = d.previews.get(&key(&kind, &r)).cloned() else {
@@ -226,10 +303,18 @@ impl Fake {
                 if let Some(ps) = &paths {
                     pv.files.retain(|f| ps.contains(&f.path));
                 }
+                if let Some(hs) = &hunks {
+                    for f in &mut pv.files {
+                        f.added = hs.len() as u64;
+                        f.removed = hs.len() as u64;
+                        f.note = format!("only hunks {hs:?}");
+                        f.hunks = f.hunks.iter().enumerate().filter(|(i, _)| hs.contains(&(*i as u64))).map(|(_, h)| h.clone()).collect();
+                    }
+                }
                 self.seq += 1;
                 pv.token = format!("token-{}", self.seq);
                 pv.mounted = mounted;
-                self.issued = Some(Issued { key: key(&kind, &r), paths, token: pv.token.clone(), files: pv.files.clone() });
+                self.issued = Some(Issued { key: key(&kind, &r), paths, hunks, token: pv.token.clone(), files: pv.files.clone() });
                 Ok(to(&pv))
             }
             "apply" => self.apply(&wsname, p),
@@ -287,6 +372,8 @@ impl Fake {
                     files: vec![],
                     results: vec![],
                     pinned: Some(false),
+                    counts: Some(Counts::default()),
+                    attribution: Some(AttributionCounts::default()),
                 });
                 Ok(json!({"ref": r}))
             }
@@ -331,6 +418,9 @@ impl Fake {
             }
             "experiments.new" => {
                 let name = s("name").unwrap_or_default();
+                if p.get("overlay").is_some() && p.get("dir").is_none() {
+                    return e("usage", "overlay needs a dir");
+                }
                 if self.workspaces.iter().any(|w| w.name == name) {
                     return e("refused", &format!("{name} exists"));
                 }
@@ -341,7 +431,7 @@ impl Fake {
                     state: format!("/home/user/.local/state/amber/{name}"),
                     automount: false,
                     hide_history: false,
-                    application: None,
+                    application: s("application"),
                     experiment_of: Some(wsname.clone()),
                     mounted: false,
                     protection: Protection::Inactive,
@@ -402,6 +492,8 @@ impl Fake {
             mountpoint: w.mountpoint.clone(),
             mounted: w.mounted,
             protection: w.protection.clone(),
+            application: w.application.clone(),
+            started: Some(t(1_797_000_000, "2026-12-21 13:00")),
             changed: Some(3),
             results: vec![RunResult {
                 kind: ResultKind::Tests,
@@ -418,6 +510,8 @@ impl Fake {
         let kind = p["kind"].as_str().unwrap_or("").to_string();
         let r = p["ref"].as_str().unwrap_or("").to_string();
         let paths: Option<Vec<String>> = p.get("paths").and_then(|v| serde_json::from_value(v.clone()).ok());
+        let hunks: Option<Vec<u64>> = p.get("hunks").and_then(|v| serde_json::from_value(v.clone()).ok());
+        let edited: BTreeMap<String, String> = p.get("edited").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
         let list = |k: &str| -> Vec<String> { p.get(k).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default() };
         if self.stale_next_apply {
             self.stale_next_apply = false;
@@ -426,7 +520,7 @@ impl Fake {
         let Some(iss) = self.issued.clone() else {
             return Err(("stale".into(), "no preview".into()));
         };
-        if iss.key != key(&kind, &r) || iss.paths != paths || Some(iss.token.as_str()) != p["token"].as_str() {
+        if iss.key != key(&kind, &r) || iss.paths != paths || iss.hunks != hunks || Some(iss.token.as_str()) != p["token"].as_str() {
             return Err(("stale".into(), "the plan token no longer matches".into()));
         }
         if !self.workspaces.iter().any(|w| w.name == wsname && w.mounted) {
@@ -443,6 +537,8 @@ impl Fake {
                 Choice::Earlier
             } else if theirs.contains(&f.path) {
                 Choice::Theirs
+            } else if edited.contains_key(&f.path) {
+                Choice::Edited
             } else if keep.contains(&f.path) {
                 Choice::Keep
             } else if f.decision == Decision::Exact {
@@ -467,6 +563,7 @@ impl Fake {
                     conflicts: 0,
                     choices: vec![Choice::Keep, Choice::Apply],
                     default: Choice::Apply,
+                    hunks: vec![],
                 });
             }
         }
@@ -499,6 +596,8 @@ impl Fake {
             files: vec![],
             results: vec![],
             pinned: None,
+            counts: None,
+            attribution: None,
         });
         d.previews.insert(key("undo", &rr), Preview {
             token: String::new(),
@@ -583,6 +682,37 @@ impl Fake {
                 e
             },
         ];
+        d.entries[0].branches = vec!["experiment/concurrent-gc".into()];
+        d.entries[1].branches = vec!["main".into()];
+        d.entries[2].branches = vec!["main".into(), "experiment/concurrent-gc".into()];
+        d.branches = vec!["experiment/concurrent-gc".into(), "main".into(), "detached:9f5ab5f".into()];
+        d.revisions.insert("s4".into(), vec![
+            Revision { reference: "v182".into(), path: Some("src/scheduler.rs".into()), renamed_from: None, branch: Some("experiment/concurrent-gc".into()), time: t(2, "2026-12-21 14:02"), what: "modified".into(), bytes: Some(3950), writer: "codex".into(), session: Some("s4".into()), outside: false, held: true },
+            Revision { reference: "v184".into(), path: Some("src/scheduler.rs".into()), renamed_from: None, branch: Some("experiment/concurrent-gc".into()), time: t(4, "2026-12-21 14:07"), what: "modified".into(), bytes: Some(4188), writer: "codex".into(), session: Some("s4".into()), outside: false, held: true },
+        ]);
+        let side = |x: &str| text_side(x);
+        d.details.insert("src/scheduler.rs".into(), Detail {
+            path: "src/scheduler.rs".into(),
+            decision: Decision::Conflict,
+            note: "you edited lines 40-44 after the session; the reversal overlaps them".into(),
+            before: side("fn schedule() {\n    for task in queue.drain() {\n        run(task);\n    }\n}\n"),
+            after: side("fn schedule() {\n    let batch = queue.take_batch(64);\n    batch.par_iter().for_each(run);\n}\n"),
+            current: side("fn schedule() {\n    let batch = queue.take_batch(128);\n    batch.par_iter().for_each(run);\n}\n"),
+            proposed: None,
+            marked: Some("fn schedule() {\n<<<<<<< now\n    let batch = queue.take_batch(128);\n    batch.par_iter().for_each(run);\n=======\n    for task in queue.drain() {\n        run(task);\n    }\n>>>>>>> restored\n}\n".into()),
+            conflicts: 1,
+        });
+        d.details.insert("src/main.rs".into(), Detail {
+            path: "src/main.rs".into(),
+            decision: Decision::Merged,
+            note: "your later edit at line 12 is kept".into(),
+            before: side("a\nb\n"),
+            after: side("a\nB\n"),
+            current: side("a\nB\nc\n"),
+            proposed: Some(side("a\nb\nc\n")),
+            marked: Some("a\nb\nc\n".into()),
+            conflicts: 0,
+        });
         d.proposals = vec![Proposal { id: 1, reference: "s3".into(), note: Some("go back to the previous scheduler".into()), by: "Claude".into() }];
         d.subjects.insert("s4".into(), subject_s4("s4", "Runtime optimization", "Codex"));
         let mut s3 = subject_s4("s3", "Scheduler refactor", "Claude");
@@ -626,11 +756,12 @@ impl Fake {
         });
 
         d.history.insert("src/scheduler.rs".into(), vec![
-            Revision { reference: "v185".into(), time: t(5, "2026-12-21 14:10"), what: "modified".into(), bytes: Some(4210), writer: "unknown".into(), session: None, outside: true, held: true },
-            Revision { reference: "v184".into(), time: t(4, "2026-12-21 14:07"), what: "modified".into(), bytes: Some(4188), writer: "codex".into(), session: Some("s4".into()), outside: false, held: true },
-            Revision { reference: "v183".into(), time: t(3, "2026-12-21 14:04"), what: "modified".into(), bytes: Some(4002), writer: "code".into(), session: None, outside: false, held: true },
-            Revision { reference: "v182".into(), time: t(2, "2026-12-21 14:02"), what: "modified".into(), bytes: Some(3950), writer: "codex".into(), session: Some("s4".into()), outside: false, held: true },
-            Revision { reference: "v100".into(), time: t(1, "2026-12-21 14:00"), what: "first recorded".into(), bytes: Some(3900), writer: "".into(), session: None, outside: false, held: false },
+            Revision { reference: "v185".into(), path: Some("src/scheduler.rs".into()), renamed_from: None, branch: Some("experiment/concurrent-gc".into()), time: t(5, "2026-12-21 14:10"), what: "modified".into(), bytes: Some(4210), writer: "unknown".into(), session: None, outside: true, held: true },
+            Revision { reference: "v184".into(), path: Some("src/scheduler.rs".into()), renamed_from: None, branch: Some("experiment/concurrent-gc".into()), time: t(4, "2026-12-21 14:07"), what: "modified".into(), bytes: Some(4188), writer: "codex".into(), session: Some("s4".into()), outside: false, held: true },
+            Revision { reference: "v183".into(), path: Some("src/scheduler.rs".into()), renamed_from: None, branch: Some("experiment/concurrent-gc".into()), time: t(3, "2026-12-21 14:04"), what: "modified".into(), bytes: Some(4002), writer: "code".into(), session: None, outside: false, held: true },
+            Revision { reference: "v182".into(), path: Some("src/scheduler.rs".into()), renamed_from: None, branch: Some("experiment/concurrent-gc".into()), time: t(2, "2026-12-21 14:02"), what: "modified".into(), bytes: Some(3950), writer: "codex".into(), session: Some("s4".into()), outside: false, held: true },
+            Revision { reference: "v101".into(), path: Some("src/scheduler.rs".into()), renamed_from: Some("src/sched.rs".into()), branch: Some("main".into()), time: t(1, "2026-12-21 14:01"), what: "renamed".into(), bytes: Some(3900), writer: "git".into(), session: None, outside: false, held: true },
+            Revision { reference: "v100".into(), path: Some("src/sched.rs".into()), renamed_from: None, branch: None, time: t(1, "2026-12-21 14:00"), what: "first recorded".into(), bytes: Some(3900), writer: "".into(), session: None, outside: false, held: false },
         ]);
 
         let undo_s4 = Preview {
@@ -646,8 +777,8 @@ impl Fake {
             files: vec![
                 planned("src/runtime.rs", Decision::Exact, "", 12, 30, 0, &[Choice::Keep, Choice::Apply], Choice::Apply),
                 planned("src/pool.rs", Decision::Exact, "", 4, 9, 0, &[Choice::Keep, Choice::Apply], Choice::Apply),
-                planned("src/scheduler.rs", Decision::Conflict, "you edited lines 40-44 after the session; the reversal overlaps them", 6, 3, 2, &[Choice::Keep, Choice::Earlier], Choice::Keep),
-                planned("src/main.rs", Decision::Merged, "your later edit at line 12 is kept; the session's change is reversed around it", 2, 5, 0, &[Choice::Keep, Choice::Apply, Choice::Earlier], Choice::Keep),
+                planned("src/scheduler.rs", Decision::Conflict, "you edited lines 40-44 after the session; the reversal overlaps them", 6, 3, 2, &[Choice::Keep, Choice::Earlier, Choice::Edited], Choice::Keep),
+                planned("src/main.rs", Decision::Merged, "your later edit at line 12 is kept; the session's change is reversed around it", 2, 5, 0, &[Choice::Keep, Choice::Apply, Choice::Earlier, Choice::Edited], Choice::Keep),
                 planned("README.md", Decision::Review, "written by a shared editor process: attribution is mixed", 1, 1, 0, &[Choice::Keep, Choice::Apply], Choice::Keep),
                 planned("docs/old-notes.md", Decision::MissingHistory, "the earlier state isn't recorded", 0, 0, 0, &[], Choice::Keep),
                 planned("assets/logo\\x80.png", Decision::AlreadyRestored, "already holds the earlier state", 0, 0, 0, &[], Choice::Keep),
@@ -676,7 +807,14 @@ impl Fake {
                 facts: vec![],
                 mounted: true,
                 text: String::new(),
-                files: vec![planned("src/scheduler.rs", Decision::Review, "", 2, 2, 0, &[Choice::Keep, Choice::Apply], Choice::Keep)],
+                files: vec![{
+                    let mut f = planned("src/scheduler.rs", Decision::Review, "", 2, 2, 0, &[Choice::Keep, Choice::Apply], Choice::Keep);
+                    f.hunks = vec![
+                        Hunk { before_start: 38, after_start: 38, lines: vec![hl("-", "    let batch = queue.take_batch(64);"), hl("+", "    for task in queue.drain() {")] },
+                        Hunk { before_start: 91, after_start: 91, lines: vec![hl("-", "const BATCH: usize = 64;"), hl("+", "const BATCH: usize = 1;")] },
+                    ];
+                    f
+                }],
             });
         }
         for x in ["faster-scheduler", "claude-scheduler"] {
@@ -709,7 +847,10 @@ impl Fake {
         d.privacy = Some(Privacy { revisions: 1840, objects: 1201, bytes: 640_000_000, state: "/home/user/.local/state/amber/neura".into(), history_hidden: Some(false), task_text: true, lines: vec![".amber/ is readable by any program running as you".into()] });
         d.integrations = Integrations {
             integrations: vec![Integration { id: 1, name: "Codex".into(), capabilities: vec!["task".into(), "result".into(), "propose".into()], connected: true, verified: true }],
-            participants: vec![],
+            participants: vec![
+                Participant { id: "p1".into(), label: "Codex".into(), kind: "integration".into(), method: "registered integration".into(), confidence: Confidence::Confirmed, processes: vec!["codex".into()], first_seen: t(1, "2026-12-20 18:00"), last_seen: t(9, "2026-12-21 14:32"), sessions: vec!["s4".into()], revisions: Some(112), notes: vec![] },
+                Participant { id: "p2".into(), label: "claude".into(), kind: "process".into(), method: "observed process name".into(), confidence: Confidence::Observed, processes: vec!["claude".into()], first_seen: t(1, "2026-12-21 13:40"), last_seen: t(8, "2026-12-21 13:50"), sessions: vec!["s3".into()], revisions: Some(64), notes: vec!["the name of a process, not who ran it".into()] },
+            ],
         };
         f.data.insert("neura".into(), d);
         f
@@ -728,6 +869,7 @@ pub fn entry(r: &str, kind: EntryKind, time: &str, who: &str, title: &str, summa
         confidence,
         coverage,
         in_progress: false,
+        branches: vec![],
         lines: vec![],
         actions,
     }
@@ -735,7 +877,7 @@ pub fn entry(r: &str, kind: EntryKind, time: &str, who: &str, title: &str, summa
 
 #[allow(clippy::too_many_arguments)]
 pub fn planned(path: &str, decision: Decision, note: &str, added: u64, removed: u64, conflicts: u64, choices: &[Choice], default: Choice) -> Planned {
-    Planned { path: path.into(), decision, note: note.into(), added, removed, conflicts, choices: choices.to_vec(), default }
+    Planned { path: path.into(), decision, note: note.into(), added, removed, conflicts, choices: choices.to_vec(), default, hunks: vec![] }
 }
 
 fn subject_s4(r: &str, title: &str, who: &str) -> Subject {
@@ -747,6 +889,8 @@ fn subject_s4(r: &str, title: &str, who: &str) -> Subject {
         revisions: rv,
         outside,
         writers: w.iter().map(|s| s.to_string()).collect(),
+        confidence: Some(Confidence::Confirmed),
+        renamed_from: None,
     };
     Subject {
         reference: r.into(),
@@ -768,6 +912,8 @@ fn subject_s4(r: &str, title: &str, who: &str) -> Subject {
         ],
         results: vec![RunResult { kind: ResultKind::Tests, passed: Some(true), name: Some("cargo test".into()), value: None, summary: Some("157/157 passed".into()), time: t(3, "2026-12-21 14:17") }, RunResult { kind: ResultKind::Benchmark, passed: None, name: Some("throughput".into()), value: Some("+26.3%".into()), summary: None, time: t(3, "2026-12-21 14:18") }],
         pinned: Some(false),
+        counts: Some(Counts { modified: 4, created: 1, deleted: 1, revisions: 61 }),
+        attribution: Some(AttributionCounts { confirmed: 5, observed: 0, mixed: 1, unattributed: 0 }),
     }
 }
 

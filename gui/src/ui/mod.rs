@@ -7,6 +7,7 @@ pub mod diff;
 pub mod dialogs;
 pub mod experiments;
 pub mod history;
+pub mod overview;
 pub mod picker;
 pub mod restore;
 pub mod review;
@@ -54,6 +55,8 @@ fn shortcuts(ui: &Ui, st: &State, out: &mut Vec<Msg>) {
         if i.key_pressed(Key::Escape) {
             if st.confirm.is_some() {
                 out.push(Msg::CancelConfirm);
+            } else if st.preview.as_ref().is_some_and(|p| p.detail.is_some()) {
+                out.push(Msg::CloseDetail);
             } else if st.preview.is_some() {
                 out.push(Msg::ClosePreview);
             } else if st.applied.is_some() {
@@ -167,6 +170,7 @@ fn render(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
         } else {
             match st.screen {
                 Screen::Workspaces => workspaces::show(st, ui, out),
+                Screen::Overview => overview::show(st, ui, out),
                 Screen::Activity => timeline::show(st, ui, out),
                 Screen::Sessions => sessions::show(st, ui, out),
                 Screen::FileHistory => history::show(st, ui, out),
@@ -183,6 +187,7 @@ fn render(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
     restore::preview_dialog(st, &ctx, out);
     dialogs::add_workspace(st, &ctx, out);
     dialogs::new_experiment(st, &ctx, out);
+    dialogs::export(st, &ctx, out);
     dialogs::service(st, &ctx, out);
     dialogs::confirm(st, &ctx, out);
 }

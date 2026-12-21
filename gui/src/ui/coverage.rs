@@ -161,16 +161,45 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
                         ui.label(RichText::new(g.capabilities.join(", ")).weak());
                     });
                 }
-                if !i.participants.is_empty() {
-                    ui.label(RichText::new("Participants").strong());
-                    for p in &i.participants {
+                subtitle(ui, "Participants");
+                ui.label(
+                    RichText::new("A label is a profile's name, an integration's name or a process name. A label isn't an identity.")
+                        .weak(),
+                );
+                if i.participants.is_empty() {
+                    ui.label(RichText::new("Amber lists no participants.").weak());
+                }
+                for p in &i.participants {
+                    card(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new(&p.label).strong());
-                            ui.label(format!("{} via {}", p.kind, p.method));
+                            ui.label(RichText::new(&p.id).monospace().weak());
+                            if !p.kind.is_empty() {
+                                chip(ui, &p.kind, GREY);
+                            }
                             confidence_chip(ui, Some(&p.confidence));
-                            ui.label(RichText::new(format!("{} to {}", p.first_seen.text, p.last_seen.text)).weak());
                         });
-                    }
+                        egui::Grid::new(("participant", &p.id)).num_columns(2).spacing([12.0, 2.0]).show(ui, |ui| {
+                            ui.label(RichText::new("Method").weak());
+                            ui.label(if p.method.is_empty() { "-" } else { &p.method });
+                            ui.end_row();
+                            ui.label(RichText::new("Processes").weak());
+                            ui.label(if p.processes.is_empty() { "-".to_string() } else { p.processes.join(", ") });
+                            ui.end_row();
+                            ui.label(RichText::new("Sessions").weak());
+                            ui.label(if p.sessions.is_empty() { "-".to_string() } else { p.sessions.join(", ") });
+                            ui.end_row();
+                            if let Some(n) = p.revisions {
+                                ui.label(RichText::new("Revisions").weak());
+                                ui.label(n.to_string());
+                                ui.end_row();
+                            }
+                            ui.label(RichText::new("Seen").weak());
+                            ui.label(format!("{} to {}", p.first_seen.text, p.last_seen.text));
+                            ui.end_row();
+                        });
+                        notes_box(ui, &p.notes, GREY);
+                    });
                 }
             }
         }
