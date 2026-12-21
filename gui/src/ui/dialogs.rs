@@ -18,7 +18,7 @@ fn opt(s: &str) -> Option<String> {
 pub fn add_workspace(st: &mut State, ctx: &egui::Context, out: &mut Vec<Msg>) {
     let Some(f) = &mut st.add_workspace else { return };
     let mut close = false;
-    super::widgets::modal("add-workspace").show(ctx, |ui| {
+    super::widgets::show_modal(ctx, "add-workspace", |ui| {
         ui.set_width(640.0);
         title(ui, "Add a workspace");
         if let Some(lines) = &f.result {
@@ -106,7 +106,7 @@ pub fn new_experiment(st: &mut State, ctx: &egui::Context, out: &mut Vec<Msg>) {
         .unwrap_or_default();
     let Some(f) = &mut st.new_experiment else { return };
     let mut close = false;
-    super::widgets::modal("new-experiment").show(ctx, |ui| {
+    super::widgets::show_modal(ctx, "new-experiment", |ui| {
         ui.set_width(680.0);
         title(ui, "New AI experiment");
         if let Some(lines) = &f.result {
@@ -267,7 +267,7 @@ pub fn new_experiment(st: &mut State, ctx: &egui::Context, out: &mut Vec<Msg>) {
 pub fn export(st: &mut State, ctx: &egui::Context, out: &mut Vec<Msg>) {
     let Some(f) = &mut st.export else { return };
     let mut close = false;
-    super::widgets::modal("export").show(ctx, |ui| {
+    super::widgets::show_modal(ctx, "export", |ui| {
         ui.set_width(640.0);
         let what = match f.format {
             crate::protocol::Format::Patch => format!("Export {} as a Git patch", f.reference),
@@ -336,7 +336,7 @@ pub fn service(st: &mut State, ctx: &egui::Context, out: &mut Vec<Msg>) {
     let steps = job.snapshot();
     let started = job.started;
     let finished = job.finished();
-    super::widgets::modal("service").show(ctx, |ui| {
+    super::widgets::show_modal(ctx, "service", |ui| {
         ui.set_width(640.0);
         title(ui, &format!("Mount {name} at login"));
         ui.label(
@@ -393,7 +393,7 @@ pub fn service(st: &mut State, ctx: &egui::Context, out: &mut Vec<Msg>) {
 
 pub fn confirm(st: &mut State, ctx: &egui::Context, out: &mut Vec<Msg>) {
     let Some(c) = &st.confirm else { return };
-    super::widgets::modal("confirm").show(ctx, |ui| {
+    super::widgets::show_modal(ctx, "confirm", |ui| {
         ui.set_width(520.0);
         title(ui, &c.title);
         ui.add_space(4.0);

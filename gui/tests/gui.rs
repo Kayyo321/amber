@@ -744,6 +744,10 @@ fn restoring_selected_hunks_previews_again() {
     h.run();
     assert_eq!(fake.lock().unwrap().requests("preview").last().unwrap()["params"]["hunks"], json!([1]));
     h.get_by_label_contains("Only hunks 1 of this revision");
+    h.get_by_label_contains("takes 1 of its 2 changes");
+    // Both hunks are still listed, numbered as before; the one taken is ticked.
+    h.get_by_label("Hunk 0 of src/scheduler.rs");
+    assert!(h.state().st.preview.as_ref().unwrap().hunk_pick.contains(&1));
     assert!(fake.lock().unwrap().requests("apply").is_empty());
     h.get_by_label("apply: src/scheduler.rs").click();
     h.run();
@@ -927,4 +931,78 @@ fn participants_are_labels_not_identities() {
     h.get_by_label_contains("registered integration");
     h.get_by_label_contains("the name of a process, not who ran it");
     h.get_by_label_contains("112");
+}
+
+#[test]
+fn a_reply_without_the_documented_shape_is_shown_not_waited_for() {
+    let mut f = Fake::demo();
+    f.malformed = vec!["diff".into(), "revisions".into(), "history".into(), "preview.file".into(), "overview".into()];
+    let (mut h, _) = harness(f);
+    open_timeline(&mut h);
+    h.get_by_label("Review s4").click();
+    h.run();
+    h.get_by_label("Diff src/scheduler.rs").click();
+    h.run();
+    h.get_by_label_contains("The diff could not be read: parse: the reply didn't have the documented shape");
+    let d = h.state().st.review.as_ref().unwrap().diff.clone().unwrap();
+    assert!(!d.loading && d.error.is_some());
+    h.get_by_label("Show revisions s4").click();
+    h.run();
+    h.get_by_label_contains("Amber didn't list the revisions: parse: the reply didn't have the documented shape");
+
+    h.get_by_label("Undo eligible changes s4").click();
+    h.run();
+    h.get_by_label("Three-way view src/scheduler.rs").click();
+    h.run();
+    h.get_by_label_contains("Amber could not describe src/scheduler.rs: parse: the reply didn't have the documented shape");
+    h.get_by_label("Back to the preview").click();
+    h.run();
+    h.get_by_label("Cancel preview").click();
+    h.run();
+    assert!(h.state().st.preview.is_none());
+
+    h.get_by_label("File History").click();
+    h.run();
+    type_into(&mut h, "Path", "src/scheduler.rs");
+    h.get_by_label("Show history").click();
+    h.run();
+    h.get_by_label_contains("The history of src/scheduler.rs could not be read: parse: the reply didn't have the documented shape");
+    h.get_by_label("Overview").click();
+    h.run();
+    h.get_by_label_contains("Amber didn't give an overview: parse: the reply didn't have the documented shape");
+    assert_eq!(h.state().st.busy, 0, "nothing is left waiting");
+}
+
+#[test]
+fn a_refused_comparison_is_shown_in_the_diff() {
+    let mut f = Fake::demo();
+    f.fail = Some(("diff".into(), "refused".into(), "start:s4 names no version of this file".into()));
+    let (mut h, _) = harness(f);
+    h.get_by_label("File History").click();
+    h.run();
+    type_into(&mut h, "Path", "src/scheduler.rs");
+    h.get_by_label("Show history").click();
+    h.run();
+    h.get_by_label("Select v184").click();
+    h.run();
+    h.get_by_label("Compare with session start").click();
+    h.run();
+    h.get_by_label_contains("The diff could not be read: refused: start:s4 names no version of this file");
+    assert!(!h.state().st.history.diff.as_ref().unwrap().loading);
+}
+
+#[test]
+/// A dialog that changes size settles before the next click lands.
+fn the_preview_can_be_cancelled_after_the_three_way_view() {
+    let (mut h, _) = harness(Fake::demo());
+    open_timeline(&mut h);
+    h.get_by_label("Undo eligible changes s4").click();
+    h.run();
+    h.get_by_label("Three-way view src/scheduler.rs").click();
+    h.run();
+    h.get_by_label("Back to the preview").click();
+    h.run();
+    h.get_by_label("Cancel preview").click();
+    h.run();
+    assert!(h.state().st.preview.is_none(), "after back");
 }

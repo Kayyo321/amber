@@ -991,8 +991,13 @@ impl App {
             Msg::PreviewHunks(hunks) => {
                 let Some(p) = &self.st.preview else { return };
                 let mut req = p.request.clone();
-                req.hunks = Some(hunks);
+                req.hunks = Some(hunks.clone());
                 self.handle(Msg::OpenPreview(req));
+                // The new plan lists every hunk again, numbered as before:
+                // the ones it takes stay ticked.
+                if let Some(p) = &mut self.st.preview {
+                    p.hunk_pick = hunks.into_iter().collect();
+                }
             }
             Msg::OpenDetail(path) => {
                 let Some(p) = &self.st.preview else { return };

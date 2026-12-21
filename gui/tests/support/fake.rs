@@ -63,6 +63,9 @@ pub struct Fake {
     pub unknown: Vec<String>,
     /// Paths that exist, for `export`'s refusal.
     pub existing: Vec<String>,
+    /// Methods whose successful result is replaced by one that doesn't
+    /// have the documented shape.
+    pub malformed: Vec<String>,
     hello: bool,
     seq: u64,
     issued: Option<Issued>,
@@ -83,6 +86,7 @@ impl Fake {
             fail: None,
             unknown: vec![],
             existing: vec![],
+            malformed: vec![],
             hello: false,
             seq: 100,
             issued: None,
@@ -125,6 +129,9 @@ impl Fake {
         let p = req.get("params").cloned().unwrap_or(json!({}));
         let r = self.dispatch(&method, &p);
         match r {
+            Ok(_) if self.malformed.contains(&method) => {
+                json!({"id": id, "ok": true, "result": {"revisions": 3, "path": 7, "before": "text", "workspace": []}}).to_string()
+            }
             Ok(v) => json!({"id": id, "ok": true, "result": v}).to_string(),
             Err((code, msg)) => json!({"id": id, "ok": false, "error": {"code": code, "message": msg}}).to_string(),
         }
@@ -303,12 +310,17 @@ impl Fake {
                 if let Some(ps) = &paths {
                     pv.files.retain(|f| ps.contains(&f.path));
                 }
+                // As the real server does: the plan takes only those hunks,
+                // and PLANNED still lists every hunk, numbered as before.
                 if let Some(hs) = &hunks {
+                    if let Some(bad) = hs.iter().find(|n| pv.files.iter().all(|f| **n as usize >= f.hunks.len())) {
+                        return e("usage", &format!("there is no hunk {bad}"));
+                    }
+                    pv.title = format!("{}: changes {} of {}", pv.title, hs.len(), pv.files.first().map_or(0, |f| f.hunks.len()));
                     for f in &mut pv.files {
                         f.added = hs.len() as u64;
                         f.removed = hs.len() as u64;
-                        f.note = format!("only hunks {hs:?}");
-                        f.hunks = f.hunks.iter().enumerate().filter(|(i, _)| hs.contains(&(*i as u64))).map(|(_, h)| h.clone()).collect();
+                        f.note = format!("takes {} of its {} changes", hs.len(), f.hunks.len());
                     }
                 }
                 self.seq += 1;
@@ -849,7 +861,7 @@ impl Fake {
             integrations: vec![Integration { id: 1, name: "Codex".into(), capabilities: vec!["task".into(), "result".into(), "propose".into()], connected: true, verified: true }],
             participants: vec![
                 Participant { id: "p1".into(), label: "Codex".into(), kind: "integration".into(), method: "registered integration".into(), confidence: Confidence::Confirmed, processes: vec!["codex".into()], first_seen: t(1, "2026-12-20 18:00"), last_seen: t(9, "2026-12-21 14:32"), sessions: vec!["s4".into()], revisions: Some(112), notes: vec![] },
-                Participant { id: "p2".into(), label: "claude".into(), kind: "process".into(), method: "observed process name".into(), confidence: Confidence::Observed, processes: vec!["claude".into()], first_seen: t(1, "2026-12-21 13:40"), last_seen: t(8, "2026-12-21 13:50"), sessions: vec!["s3".into()], revisions: Some(64), notes: vec!["the name of a process, not who ran it".into()] },
+                Participant { id: "p2".into(), label: "claude".into(), kind: "".into(), method: "observed process name".into(), confidence: Confidence::Observed, processes: vec!["claude (process 4121 started at tick 90122)".into()], first_seen: t(1, "2026-12-21 13:40"), last_seen: t(8, "2026-12-21 13:50"), sessions: vec!["s3".into()], revisions: Some(64), notes: vec!["the name of a process, not who ran it".into()] },
             ],
         };
         f.data.insert("neura".into(), d);

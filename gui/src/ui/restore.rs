@@ -31,7 +31,7 @@ fn choice_words(c: &Choice) -> String {
 pub fn preview_dialog(st: &mut State, ctx: &egui::Context, out: &mut Vec<Msg>) {
     let Some(p) = &mut st.preview else { return };
     let screen = ctx.content_rect();
-    super::widgets::modal("preview").show(ctx, |ui| {
+    super::widgets::show_modal(ctx, "preview", |ui| {
         ui.set_width((screen.width() - 80.0).clamp(400.0, 1100.0));
         let req = p.request.clone();
         ui.label(

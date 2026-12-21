@@ -25,7 +25,7 @@ cargo test                                   # protocol, launcher and interface 
 AMBER_BIN=/path/to/amber cargo test --test acceptance -- --nocapture
 ```
 
-The interface tests drive every screen through its accessible labels with `egui_kittest`. The acceptance test plays the acceptance scenario against the real binary: it needs FUSE (`/dev/fuse`, `fusermount3`) and Git, and works in a scratch HOME under `target/tmp`. Without `AMBER_BIN` it passes without doing anything. A step that needs a method or parameter the binary doesn't serve yet is skipped and listed at the end with the server's error; it is never faked.
+The interface tests drive every screen through its accessible labels with `egui_kittest`. The acceptance test plays the acceptance scenario against the real binary: it needs FUSE (`/dev/fuse`, `fusermount3`) and Git, and works in a scratch HOME under `target/tmp`. Without `AMBER_BIN` it passes without doing anything. Nothing in it is skipped or faked. It lists the steps it checked, and any answer that contradicts the [protocol document](../docs/client-protocol.md); with `AMBER_STRICT` set, such a contradiction fails the test.
 
 ## Trust boundary
 

@@ -315,3 +315,19 @@ pub fn modal(id: &str) -> egui::Modal {
     let id = egui::Id::unique(id);
     egui::Modal::new(id).area(egui::Modal::default_area(id).anchor(egui::Align2::CENTER_TOP, [0.0, 30.0]))
 }
+
+/// Shows a dialog, and draws it again while its size is still changing,
+/// so that a control is clicked where it is drawn rather than where it
+/// was a frame before (a dialog's content settles over a frame or two
+/// after it changes).
+pub fn show_modal<R>(ctx: &egui::Context, id: &str, add: impl FnOnce(&mut Ui) -> R) -> egui::ModalResponse<R> {
+    let r = modal(id).show(ctx, add);
+    let key = egui::Id::unique(("modal-rect", id));
+    let rect = r.response.rect;
+    let last: Option<egui::Rect> = ctx.data(|d| d.get_temp(key));
+    if last != Some(rect) {
+        ctx.data_mut(|d| d.insert_temp(key, rect));
+        ctx.request_repaint();
+    }
+    r
+}
