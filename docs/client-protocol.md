@@ -45,11 +45,18 @@ Mounting is not a method: Amber can't start a process. The client starts `amber 
 
 | Method | Params | Result |
 |---|---|---|
-| `status` | `{"days"?: N, "limit"?: N}` (default: every day, 200 entries) | `{"workspace": WORKSPACE, "entries": [ENTRY], "proposals": [PROPOSAL]}` |
+| `overview` | | `OVERVIEW` |
+| `status` | `{"days"?: N, "limit"?: N, "filter"?: FILTER}` (default: every day, 200 entries) | `{"workspace": WORKSPACE, "entries": [ENTRY], "proposals": [PROPOSAL]}` |
 | `subject` | `{"ref"}` | `SUBJECT` |
-| `diff` | `{"ref", "path"}` | `DIFF` |
-| `history` | `{"path", "limit"?: N}` (default 50), newest first | `{"revisions": [REVISION]}` |
+| `revisions` | `{"ref"}`, an `s` or `g` ref | `{"revisions": [REVISION]}`, oldest first: each change of the session or group |
+| `diff` | `{"ref", "path"}`, or `{"path", "from": END, "to": END}` | `DIFF` |
+| `history` | `{"path", "limit"?: N, "follow"?: bool}` (default 50), newest first | `{"revisions": [REVISION]}` |
+| `export` | `{"ref", "to": PATH, "format"?: "content"\|"patch"}` | `{"bytes": N, "lines": [TEXT]}` |
 | `check` | `{"full"?: bool}` | `{"lines": [TEXT], "changed": N}` |
+
+`OVERVIEW` is `{"workspace": WORKSPACE, "applications": [{"label": TEXT, "connected": bool|null, "last_seen": TIME}], "recent": {"since": TIME, "modified": N, "created": N, "deleted": N}, "storage": {"logical": N, "physical": N}, "exclusions": [TEXT]}`. `applications` are the participants seen in the last day, newest first, and every connected integration; `connected` is null for one that is only an observed process name. `recent` counts files changed in the last day. `logical` is the bytes of every recorded version, `physical` what the object store holds for them. `exclusions` are the patterns in effect that keep files out of history.
+
+`FILTER` is `{"participant"?: "p<N>", "application"?: TEXT, "session"?: REF, "path"?: PATH, "change"?: "created"|"modified"|"deleted"|"renamed", "confidence"?: CONFIDENCE, "coverage"?: COVERAGE, "result"?: "passed"|"failed", "from"?: WHEN, "to"?: WHEN}`. An entry is listed when it matches every field given: `path` is a file, or a directory and everything under it; `application` is a participant's label; `result` keeps entries with a recorded result of that outcome. Amber doesn't record which Git branch a change was made on, so there is no branch filter.
 
 `ENTRY` is `{"ref": REF|null, "kind": "session"|"group"|"checkpoint"|"restoration"|"external"|"first-record"|"result"|"gap", "time": TIME, "who": TEXT, "title": TEXT, "summary": TEXT, "confidence": CONFIDENCE|null, "coverage": COVERAGE|null, "in_progress": bool, "lines": [TEXT], "actions": [ACTION]}`, newest first.
 
@@ -59,9 +66,9 @@ Mounting is not a method: Amber can't start a process. The client starts `amber 
 
 `PROPOSAL` is `{"id": N, "ref": REF, "note": TEXT|null, "by": TEXT}`.
 
-`SUBJECT` is `{"ref", "kind": "session"|"group"|"checkpoint"|"restoration"|"revision"|"experiment", "title", "who", "from": TIME, "to": TIME|null, "confidence": CONFIDENCE|null, "coverage": COVERAGE|null, "notes": [TEXT], "files": [FILE], "results": [RESULT], "pinned": bool|null}`. `confidence` is null for a checkpoint, a restoration and a revision; `coverage` is null for a restoration and a revision, and for a checkpoint says whether it is complete. `pinned` is a session's alone.
+`SUBJECT` is `{"ref", "kind": "session"|"group"|"checkpoint"|"restoration"|"revision"|"experiment", "title", "who", "from": TIME, "to": TIME|null, "confidence": CONFIDENCE|null, "coverage": COVERAGE|null, "notes": [TEXT], "files": [FILE], "results": [RESULT], "pinned": bool|null}`. `confidence` is null for a checkpoint, a restoration and a revision; `coverage` is null for a restoration and a revision, and for a checkpoint says whether it is complete. `pinned` is a session's alone. A session's or group's `SUBJECT` also has `"counts": {"modified": N, "created": N, "deleted": N, "revisions": N}` and `"attribution": {"confirmed": N, "observed": N, "mixed": N, "unattributed": N}`, the files by the confidence of their changes. How many files would restore exactly, merge or conflict is what `preview` answers.
 
-- `FILE` is `{"path", "change": "created"|"modified"|"deleted", "added": N, "removed": N, "revisions": N, "outside": bool, "writers": [TEXT]}`.
+- `FILE` is `{"path", "change": "created"|"modified"|"deleted", "added": N, "removed": N, "revisions": N, "outside": bool, "writers": [TEXT], "confidence": CONFIDENCE|null, "renamed_from": PATH|null}`.
 - `RESULT` is `{"kind": "tests"|"benchmark", "passed": bool|null, "name": TEXT|null, "value": TEXT|null, "summary": TEXT|null, "time": TIME}`.
 
 `DIFF` is `{"path", "before": SIDE, "after": SIDE, "hunks": [HUNK]}`.
@@ -70,14 +77,19 @@ Mounting is not a method: Amber can't start a process. The client starts `amber 
 - `HUNK` is `{"before_start": N, "after_start": N, "lines": [{"kind": " "|"-"|"+", "text": TEXT}]}`: up to 3 equal lines around each change, starts numbered as `diff -u` numbers them. A line's `text` has no newline.
 - For a session or group, `before` is what the file held before its first change there and `after` what its last change left. For a checkpoint, `before` is the checkpoint and `after` the file now. For a revision, its own two sides.
 
-`REVISION` is `{"ref": "v<N>", "time": TIME, "what": TEXT, "bytes": N|null, "writer": TEXT, "session": REF|null, "outside": bool, "held": bool}`.
+`REVISION` is `{"ref": "v<N>", "path": PATH, "time": TIME, "what": TEXT, "bytes": N|null, "writer": TEXT, "session": REF|null, "outside": bool, "held": bool, "renamed_from": PATH|null}`. With `follow`, `history` continues under the name a file was renamed from, and each revision's `path` says which name it was recorded under.
+
+`END` names one side of a comparison of `path`: `"v<N>"` (what that revision left), `"before:v<N>"` (what it replaced), `"c<N>"` (the checkpoint's version), `"start:s<N>"` (what the file held when the session began), `"current"` (the file now), or `{"text": TEXT}` (content the client supplies, such as Git's version of the file). A revision named in an `END` may be one recorded under an earlier name of the file.
+
+`export` writes a new file outside every workspace. With `content` (the default), `ref` is a `v` ref and the file is what that revision left. With `patch`, `ref` is an `s`, `g`, `c` or `v` ref, or `"experiment"`, and the file is its changes as a unified diff that `git apply` takes; a binary file's change is named in the patch and not carried. `export` is `refused` if `to` exists, isn't absolute, or is inside a workspace's backing directory, mountpoint or state.
 
 ### Restoration
 
 | Method | Params | Result |
 |---|---|---|
-| `preview` | `{"kind": "undo"|"restore"|"import", "ref", "paths"?: [PATH]}` | `PREVIEW` |
-| `apply` | `{"kind", "ref", "paths"?, "token", "select"?: [PATH], "earlier"?: [PATH], "theirs"?: [PATH], "keep"?: [PATH]}` | `APPLIED`, or error `stale` |
+| `preview` | `{"kind": "undo"|"restore"|"import", "ref", "paths"?: [PATH], "hunks"?: [N]}` | `PREVIEW` |
+| `preview.file` | `{"kind", "ref", "paths"?, "hunks"?, "path"}` | `DETAIL` |
+| `apply` | `{"kind", "ref", "paths"?, "hunks"?, "token", "select"?: [PATH], "earlier"?: [PATH], "theirs"?: [PATH], "keep"?: [PATH], "edited"?: {PATH: TEXT}}` | `APPLIED`, or error `stale` |
 | `restores.list` | | `{"restorations": [{"ref": "r<N>", "time": TIME, "kind": TEXT, "source": TEXT, "state": TEXT, "applied": N, "steps": N, "checkpoint": REF|null}]}` |
 
 For `import`, `ref` is an experiment's name and `workspace` is its parent. `undo` takes `s`, `g`, `r` and `v` refs; `restore` takes `c` and `v` refs. Undoing a revision reverses that revision's own change and merges it around what came later; restoring a revision puts the file back as that revision left it. Only a checkpoint's `restore` and an import take `paths`.
@@ -86,11 +98,15 @@ For `import`, `ref` is an experiment's name and `workspace` is its parent. `undo
 
 `PLANNED` is `{"path", "decision": "exact"|"review"|"merged"|"conflict"|"already-restored"|"missing-history", "note": TEXT, "added": N, "removed": N, "conflicts": N, "choices": [CHOICE], "default": CHOICE}`.
 
-- `CHOICE` is `"keep"` (leave the file as it is), `"apply"` (the listed decision: the exact restore, the reviewed restore or the merge), or `"earlier"` (put the earlier state back over later changes; for an import, `"theirs"`).
+- `CHOICE` is `"keep"` (leave the file as it is), `"apply"` (the listed decision: the exact restore, the reviewed restore or the merge), `"earlier"` (put the earlier state back over later changes; for an import, `"theirs"`), or `"edited"` (the user's own text for the file, offered for a `merged` or `conflict` file whose three versions are text).
 - `choices` lists what `may_apply` could accept for the file. `default` is `"apply"` only for `exact`; otherwise `"keep"`.
 - A preview changes nothing. `mounted: false` means `apply` would fail with `unmounted`.
 
-`apply` sends the user's choices: a path in `select` takes `"apply"`, in `earlier` or `theirs` takes that, in `keep` is left alone. An `exact` file not in `keep` is applied. The server recomputes the plan; if `token` no longer matches, the error is `stale` and its `message` says so; the client asks for a new preview. `apply` is the user's approval at Amber's interface: a client sends it only after showing the preview that carried the token, on an explicit confirmation.
+The restore of a `v` ref can take part of the change. Its `PLANNED` has `"hunks": [HUNK]`: the changes from the file now to that revision, numbered from 0. `preview` again with `"hunks": [N]` plans only those, with a token of its own, and `apply` sends the same `hunks`.
+
+`DETAIL` is `{"path", "decision", "note", "before": SIDE, "after": SIDE, "current": SIDE, "proposed": SIDE|null, "marked": TEXT|null, "conflicts": N}`: the three versions that the plan weighs for one of its files, and what it would write. For an undo, `before` is the file before the changes being undone and `after` what they left; for an import, `before` is the experiment's baseline and `after` the experiment's version; `current` is the file now. `proposed` is the planned result, null for a conflict. `marked` is the merge as text with each overlap between `<<<<<<<`, `=======` and `>>>>>>>` lines (the file now first, the restored side second), null when a version isn't text: it is where a user starts an edit.
+
+`apply` sends the user's choices: a path in `select` takes `"apply"`, in `earlier` or `theirs` takes that, in `keep` is left alone, and a path in `edited` is written with the text given there, which the user wrote or approved in the client's editor. The token covers the versions that the edit was made against, not the edit: it is the user's own content, guarded like every other step and recorded in the restoration. An `exact` file not in `keep` is applied. The server recomputes the plan; if `token` no longer matches, the error is `stale` and its `message` says so; the client asks for a new preview. `apply` is the user's approval at Amber's interface: a client sends it only after showing the preview that carried the token, on an explicit confirmation.
 
 `APPLIED` is `{"restoration": "r<N>"|null, "checkpoint": REF|null, "applied": N, "total": N, "files": [{"path", "outcome": "restored"|"left", "reason": TEXT|null}], "lines": [TEXT]}`. When nothing was selected, nothing is changed: `restoration` is null and `applied` and `total` are 0.
 
@@ -116,11 +132,13 @@ Undoing a restoration (`preview` and `apply` with `kind: "undo"` and an `r` ref)
 | Method | Params | Result |
 |---|---|---|
 | `experiments.list` | | `{"experiments": [EXPERIMENT]}` |
-| `experiments.new` | `{"name", "dir"?, "mountpoint"?}` | `{"experiment": EXPERIMENT, "lines": [TEXT]}` |
+| `experiments.new` | `{"name", "dir"?, "mountpoint"?, "from"?: "c<N>", "overlay"?: bool, "application"?: TEXT}` | `{"experiment": EXPERIMENT, "lines": [TEXT]}` |
 | `experiments.compare` | `{"names"?: [NAME]}` | `{"columns": [NAME], "rows": [{"label": TEXT, "cells": [TEXT]}], "files": [{"path", "cells": [TEXT]}]}` |
 | `experiments.discard` | `{"name"}` | `{"lines": [TEXT]}` |
 
-`EXPERIMENT` is `{"name", "dir", "mountpoint", "mounted": bool, "protection", "changed": N|null, "results": [RESULT]}`. An experiment's own timeline and review are the ordinary methods with `workspace` set to the experiment's name. `subject` and `diff` with `"ref": "experiment"` on the experiment describe everything it changed since its baseline.
+`EXPERIMENT` is `{"name", "dir", "mountpoint", "mounted": bool, "protection", "application": TEXT|null, "started": TIME|null, "changed": N|null, "results": [RESULT]}`.
+
+An experiment starts from the workspace's files as they are, uncommitted changes included, or with `from` from a checkpoint. `dir` may be a directory that already holds files, such as a Git worktree that the client made with `git worktree add`; it is then registered as it is. With `overlay`, the starting checkpoint's files are also written over such a directory, which must be a Git worktree of the workspace's repository; files there that the checkpoint doesn't have are left, and `lines` names them. `application` is the label of the application the user means to open it in. An experiment's own timeline and review are the ordinary methods with `workspace` set to the experiment's name. `subject` and `diff` with `"ref": "experiment"` on the experiment describe everything it changed since its baseline.
 
 ### Coverage and privacy
 
@@ -138,6 +156,7 @@ Undoing a restoration (`preview` and `apply` with `kind: "undo"` and an `r` ref)
 ## Rules for a client
 
 1. Show protection, confidence and coverage exactly as given. Never derive them.
-2. Never call `apply`, `forget`, `checkpoints.delete`, `sessions.delete`, `workspaces.remove` or `experiments.discard` without an explicit confirmation by the user for that one action.
+2. Never call `apply`, `forget`, `checkpoints.delete`, `sessions.delete`, `workspaces.remove` or `experiments.discard` without an explicit confirmation by the user for that one action. Never send `edited` text that the user hasn't seen in full.
 3. Every restoration starts with `preview`. Show every file's decision and note before `apply`.
-4. A version of the protocol that the client doesn't know ends the session with a message, not a guess.
+4. Run Git only to read (`git status`, `git show`), and to make a worktree the user asked for. Leave the index, commits, branches and remotes to the user.
+5. A version of the protocol that the client doesn't know ends the session with a message, not a guess.

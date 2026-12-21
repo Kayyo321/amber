@@ -72,4 +72,4 @@ jobs:
       - name: Run the mount test and the release gates
         run: bazel test //tests:mount_test //tests:release_gates --run_under=sudo
       - name: Run the workspace, status, restoration and integration tests
-        run: bazel test //tests:workspace_test //tests:status_test //tests:review_test //tests:mcp_test
+        run: bazel test //tests:workspace_test //tests:status_test //tests:review_test //tests:mcp_test //tests:client_test
