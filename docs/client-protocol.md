@@ -80,7 +80,7 @@ Mounting is not a method: Amber can't start a process. The client starts `amber 
 | `apply` | `{"kind", "ref", "paths"?, "token", "select"?: [PATH], "earlier"?: [PATH], "theirs"?: [PATH], "keep"?: [PATH]}` | `APPLIED`, or error `stale` |
 | `restores.list` | | `{"restorations": [{"ref": "r<N>", "time": TIME, "kind": TEXT, "source": TEXT, "state": TEXT, "applied": N, "steps": N, "checkpoint": REF|null}]}` |
 
-For `import`, `ref` is an experiment's name and `workspace` is its parent. `undo` takes `s`, `g` and `r` refs; `restore` takes `c` and `v` refs. Only a checkpoint's `restore` and an import take `paths`.
+For `import`, `ref` is an experiment's name and `workspace` is its parent. `undo` takes `s`, `g`, `r` and `v` refs; `restore` takes `c` and `v` refs. Undoing a revision reverses that revision's own change and merges it around what came later; restoring a revision puts the file back as that revision left it. Only a checkpoint's `restore` and an import take `paths`.
 
 `PREVIEW` is `{"token": TEXT, "title": TEXT, "facts": [TEXT], "mounted": bool, "files": [PLANNED], "text": TEXT}`.
 
@@ -133,7 +133,7 @@ Undoing a restoration (`preview` and `apply` with `kind: "undo"` and an `r` ref)
 | `forget` | `{"path"}` | `{"revisions": N, "objects": N, "bytes": N}` |
 | `integrations.list` | | `{"integrations": [{"id": N, "name": TEXT, "capabilities": [TEXT], "connected": bool, "verified": bool}], "participants": [PARTICIPANT]}` |
 
-`PARTICIPANT` is `{"id": TEXT, "label": TEXT, "kind": TEXT, "method": TEXT, "confidence": CONFIDENCE, "processes": [TEXT], "first_seen": TIME, "last_seen": TIME, "sessions": [REF]}`. It is empty until the participant model exists in the index.
+`PARTICIPANT` is `{"id": TEXT, "label": TEXT, "kind": TEXT, "method": TEXT, "confidence": CONFIDENCE, "processes": [TEXT], "first_seen": TIME, "last_seen": TIME, "sessions": [REF], "revisions": N, "notes": [TEXT]}`. `label` is a profile's name, an integration's name or a process name, never an identity. `method` is `registered integration`, `observed process name`, `dedicated workspace`, `time window named by the user` or `none`.
 
 ## Rules for a client
 

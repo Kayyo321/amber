@@ -574,7 +574,27 @@ check('a dismissed proposal is not listed', c.ok('status', {'workspace': 'main'}
 
 # Integrations, coverage and privacy.
 integrations = c.ok('integrations.list', {'workspace': 'main'})
-shaped('integrations.list has its shape', integrations, {'integrations': [INTEGRATION], 'participants': []})
+PARTICIPANT = {'id': TEXT, 'label': TEXT, 'kind': TEXT, 'method': TEXT, 'confidence': TEXT, 'processes': [TEXT], 'first_seen': TIME,
+               'last_seen': TIME, 'sessions': [TEXT], 'revisions': INT, 'notes': [TEXT]}
+shaped('integrations.list has its shape', integrations, {'integrations': [INTEGRATION], 'participants': [PARTICIPANT]})
+people = integrations['participants']
+check('integrations.list lists the participants', len(people) > 0, people)
+check('a participant is confirmed only by a registration or a dedicated workspace',
+      all(it['confidence'] != 'confirmed' or it['method'] in ('registered integration', 'dedicated workspace') for it in people), people)
+check('the registered session is a participant', any(it['sessions'] == ['s1'] and it['method'] == 'registered integration' for it in people), people)
+
+# One revision's own change is undone, with what came after it left in place.
+write(mnt + '/lines.txt', b'one\ntwo\nthree\nfour\nfive\n')
+write(mnt + '/lines.txt', b'ONE\ntwo\nthree\nfour\nfive\n')
+write(mnt + '/lines.txt', b'ONE\ntwo\nthree\nfour\nFIVE\n')
+until(lambda: len(c.ok('history', {'workspace': 'main', 'path': 'lines.txt'})['revisions']) >= 3)
+revs = c.ok('history', {'workspace': 'main', 'path': 'lines.txt'})['revisions']
+middle = revs[1]['ref']
+p = c.ok('preview', {'workspace': 'main', 'kind': 'undo', 'ref': middle})
+check('preview undoes one revision by merging around later changes', [(f['path'], f['decision']) for f in p['files']] == [('lines.txt', 'merged')], p['files'])
+done = c.ok('apply', {'workspace': 'main', 'kind': 'undo', 'ref': middle, 'token': p['token'], 'select': ['lines.txt']})
+check('applying it changes that file', done['applied'] == 1, done)
+check('the later change is kept and the revision\'s own change is gone', read(mnt + '/lines.txt') == b'one\ntwo\nthree\nfour\nFIVE\n', read(mnt + '/lines.txt'))
 check('the integration is listed', [it['name'] for it in integrations['integrations']] == ['agent'], integrations)
 cov = c.ok('coverage', {'workspace': 'main'})
 shaped('coverage has its shape', cov, {'places': [PLACE]})

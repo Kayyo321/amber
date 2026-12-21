@@ -931,9 +931,7 @@ fn plan_of(params: &Params) -> Result<Planning, Fail> {
     let subject = subject_of(&word)?;
     match (kind.as_str(), &subject) {
         ("undo", Subject::Session(_)) | ("undo", Subject::Group(_)) | ("undo", Subject::Restoration(_)) => {}
-        ("undo", Subject::Revision(_)) => {
-            return Err(refusing("undoing one revision isn't available yet; `restore` takes a revision and puts its file back as that revision left it".to_string()))
-        }
+        ("undo", Subject::Revision(_)) => {}
         ("undo", _) => return Err(bad("a checkpoint is restored: kind restore".to_string())),
         ("restore", Subject::Checkpoint(_)) | ("restore", Subject::Revision(_)) => {}
         ("restore", _) => return Err(bad("a session, a group or a restoration is undone: kind undo".to_string())),
@@ -945,7 +943,14 @@ fn plan_of(params: &Params) -> Result<Planning, Fail> {
     let live = client::live(&target);
     let index = load(&target)?;
     let root = cli_restore::root_of(&target, live.as_ref(), &index).map_err(broke)?;
-    let plan = cli_restore::plan_for(&index, &root, &target, &subject, &paths).map_err(refusing)?;
+    let plan = match (kind.as_str(), &subject) {
+        // One revision's own change is reversed, with whatever came after it merged around.
+        ("undo", Subject::Revision(id)) => {
+            let apart = target.entry.as_ref().map(|it| it.parent.is_some()).unwrap_or(false);
+            cli_restore::plan_undo_revisions(&index, &root, &[*id], apart, client::now_ns()).map_err(refusing)?
+        }
+        _ => cli_restore::plan_for(&index, &root, &target, &subject, &paths).map_err(refusing)?,
+    };
     drop(index);
     Ok(Planning { plan, target, live, experiment: None })
 }
@@ -1948,8 +1953,38 @@ impl ApiServer {
                 ])
             })
             .collect();
-        // The participant model isn't in the index yet.
-        Ok(json::map(vec![("integrations", json::list(integrations)), ("participants", json::list(Vec::new()))]))
+        let apart = target.entry.as_ref().map(|it| it.parent.is_some()).unwrap_or(false);
+        let workspace = target.name.clone().unwrap_or(target.state.clone());
+        let offset = self.offset;
+        let participants: Vec<Json> = crate::participants::participants(&index, &workspace, apart, client::now_ns())
+            .iter()
+            .map(|it| {
+                let processes: Vec<Json> = it
+                    .process_observations
+                    .iter()
+                    .map(|seen| Json::Text(format!(
+                        "{} ({})",
+                        seen.comm.as_ref().map(|comm| text::display(comm)).unwrap_or("unnamed".to_string()),
+                        crate::participants::instance_words(seen.pid, seen.start)
+                    )))
+                    .collect();
+                json::map(vec![
+                    ("id", Json::Text(it.participant_id.map(|id| format!("p{}", id)).unwrap_or(text::display(&it.key)))),
+                    // A label: a profile's name, an integration's name or a process name.
+                    ("label", Json::Text(it.application_id.as_ref().map(|name| text::display(name)).unwrap_or("no writer observed".to_string()))),
+                    ("kind", Json::Text(it.application_type.as_ref().map(|kind| text::display(kind)).unwrap_or_default())),
+                    ("method", Json::Text(crate::participants::method_words(it.attribution_method).to_string())),
+                    ("confidence", Json::Text(confidence_word(it.attribution_confidence).to_string())),
+                    ("processes", json::list(processes)),
+                    ("first_seen", time_json(it.first_seen, offset)),
+                    ("last_seen", time_json(it.last_seen, offset)),
+                    ("sessions", json::list(it.session_id.iter().map(|id| Json::Text(format!("s{}", id))).collect())),
+                    ("revisions", whole(it.revisions.len() as u64)),
+                    ("notes", texts(&it.notes)),
+                ])
+            })
+            .collect();
+        Ok(json::map(vec![("integrations", json::list(integrations)), ("participants", json::list(participants))]))
     }
 }
 
