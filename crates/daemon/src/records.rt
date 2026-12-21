@@ -78,6 +78,8 @@ pub struct Checkpoint {
     pub gaps: u64,
     pub files: u64,
     pub uncovered: u64,
+    /// The Git branch that the workspace's `HEAD` named when it was made, if one was recorded.
+    pub branch: Option<Vec<u8>>,
 }
 
 pub const FILE_ABSENT: i64 = 1;
@@ -425,19 +427,21 @@ impl Store {
         uncovered: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<u64, i32> {
         let name = name.map(|it| it.to_vec());
+        let branch = self.branch_now();
         self.transaction(|store| {
             store
                 .db
                 .execute(
-                    "INSERT INTO checkpoints (kind, name, time_ns, watermark, scoped, complete, gaps)
+                    "INSERT INTO checkpoints (kind, name, time_ns, watermark, scoped, complete, gaps, branch)
                      VALUES (?1, ?2, ?3, coalesce((SELECT max(id) FROM revisions), 0), ?4, ?5,
-                             (SELECT count(*) FROM operations WHERE outcome = 2))",
+                             (SELECT count(*) FROM operations WHERE outcome = 2), ?6)",
                     &[
                         Value::Int(kind),
                         blob_or_null(&name),
                         Value::Int(now_ns()),
                         Value::Int(if files.is_some() { 1 } else { 0 }),
                         Value::Int(if complete && uncovered.is_empty() { 1 } else { 0 }),
+                        blob_or_null(&branch),
                     ],
                 )
                 .map_err(db_error)?;
@@ -492,10 +496,11 @@ impl Store {
             .query(
                 "SELECT id, kind, name, time_ns, watermark, scoped, complete, gaps,
                         (SELECT count(*) FROM checkpoint_files WHERE checkpoint = checkpoints.id AND state != 3),
-                        (SELECT count(*) FROM checkpoint_files WHERE checkpoint = checkpoints.id AND state = 3)
+                        (SELECT count(*) FROM checkpoint_files WHERE checkpoint = checkpoints.id AND state = 3),
+                        branch
                  FROM checkpoints ORDER BY id",
                 &[],
-                10,
+                11,
             )
             .map_err(db_error)?;
         Ok(rows
@@ -511,6 +516,7 @@ impl Store {
                 gaps: int_at(row, 7) as u64,
                 files: int_at(row, 8) as u64,
                 uncovered: int_at(row, 9) as u64,
+                branch: opt_blob(row, 10),
             })
             .collect())
     }

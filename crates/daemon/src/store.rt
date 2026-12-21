@@ -90,6 +90,7 @@ ALTER TABLE revisions ADD COLUMN start_ticks INTEGER;
 ALTER TABLE revisions ADD COLUMN session INTEGER;
 ALTER TABLE revisions ADD COLUMN restore INTEGER;
 ALTER TABLE revisions ADD COLUMN external INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE revisions ADD COLUMN branch BLOB;
 ALTER TABLE live_paths ADD COLUMN size INTEGER;
 ALTER TABLE live_paths ADD COLUMN mtime_ns INTEGER;
 CREATE INDEX revisions_by_session ON revisions(session, id);
@@ -135,7 +136,8 @@ CREATE TABLE checkpoints (
     watermark INTEGER NOT NULL,
     scoped INTEGER NOT NULL,
     complete INTEGER NOT NULL,
-    gaps INTEGER NOT NULL
+    gaps INTEGER NOT NULL,
+    branch BLOB
 );
 CREATE TABLE checkpoint_files (
     checkpoint INTEGER NOT NULL REFERENCES checkpoints(id) ON DELETE CASCADE,
@@ -427,6 +429,9 @@ pub struct Store {
     /// The format that the state directory has. A read-only open leaves an older one as it is, and
     /// then only what that format holds can be read.
     pub format: i64,
+    /// Reads the workspace's Git `HEAD`, so that each change and checkpoint records its branch. Only
+    /// a store opened for a workspace's backing directory has one.
+    pub head: Option<crate::branch::HeadReader>,
 }
 
 impl Store {
@@ -455,7 +460,7 @@ impl Store {
                         return Err("unsupported amber.db format".to_string());
                     }
                     if read_only {
-                        return Ok(Store { db, state_fd, temps: 0, format: found });
+                        return Ok(Store { db, state_fd, temps: 0, format: found, head: None });
                     }
                 }
                 empty
@@ -474,7 +479,7 @@ impl Store {
             return Err("amber.db isn't in WAL mode, which Amber needs".to_string());
         }
         db.exec("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;").map_err(|_| "can't set amber.db's pragmas".to_string())?;
-        let mut store = Store { db, state_fd, temps: 0, format: found };
+        let mut store = Store { db, state_fd, temps: 0, format: found, head: None };
         if new {
             store.transaction(|store| {
                 store.db.exec(SCHEMA).map_err(db_error)?;
@@ -639,6 +644,11 @@ impl Store {
         })?;
         self.format = 2;
         Ok(())
+    }
+
+    /// The branch that the workspace's `HEAD` names now, if this store reads one and it can be read.
+    pub fn branch_now(&mut self) -> Option<Vec<u8>> {
+        self.head.as_mut().and_then(|head| head.current())
     }
 
     /// Gives the participant that `key` names a number, if it has none yet. Numbers are never reused.
@@ -870,6 +880,8 @@ impl Store {
     /// operation, it makes one that is done at once, as for a capture at sync.
     pub fn finish(&mut self, operation: Option<i64>, kind: OperationKind, objects: &[Published], revisions: &[NewRevision]) -> Result<Vec<Revision>, i32> {
         let time_ns = now_ns();
+        // Read once for the operation, before its transaction: a failure means none is recorded.
+        let branch = if revisions.is_empty() { None } else { self.branch_now() };
         self.transaction(|store| {
             let operation = match operation {
                 Some(id) => id,
@@ -894,8 +906,8 @@ impl Store {
                     .db
                     .execute(
                         "INSERT INTO revisions (operation, kind, path, time_ns, source_path, object, comm, pid,
-                                                prior_state, prior, start_ticks, session, restore, external)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                                                prior_state, prior, start_ticks, session, restore, external, branch)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                         &[
                             Value::Int(operation),
                             Value::Int(revision.kind as i64),
@@ -911,6 +923,7 @@ impl Store {
                             revision.session.map(|it| Value::Int(it as i64)).unwrap_or(Value::Null),
                             revision.restore.map(|it| Value::Int(it as i64)).unwrap_or(Value::Null),
                             Value::Int(if revision.external { 1 } else { 0 }),
+                            branch.clone().map(Value::Blob).unwrap_or(Value::Null),
                         ],
                     )
                     .map_err(db_error)?;
@@ -1131,9 +1144,9 @@ impl Store {
     /// Every committed revision, as the review code reads it, in ID order. A format 1 state directory
     /// read without upgrading has no prior states, sessions or restorations to give.
     pub fn changes(&self) -> Result<Vec<Change>, i32> {
-        let extra = if self.format >= 2 { "prior_state, prior, session, restore, external, start_ticks" } else { "0, NULL, NULL, NULL, 0, NULL" };
+        let extra = if self.format >= 2 { "prior_state, prior, session, restore, external, start_ticks, branch" } else { "0, NULL, NULL, NULL, 0, NULL, NULL" };
         let sql = format!("SELECT id, operation, kind, path, time_ns, source_path, object, comm, pid, {} FROM revisions ORDER BY id", extra);
-        let rows = self.db.query(&sql, &[], 15).map_err(db_error)?;
+        let rows = self.db.query(&sql, &[], 16).map_err(db_error)?;
         let optional = |row: &Vec<Value>, at: usize| if is_null_at(row, at) { None } else { Some(int_at(row, at) as u64) };
         Ok(rows
             .iter()
@@ -1153,6 +1166,7 @@ impl Store {
                     restore: optional(row, 12),
                     external: int_at(row, 13) != 0,
                     start: optional(row, 14),
+                    branch: if is_null_at(row, 15) { None } else { blob_at(row, 15) },
                 }
             })
             .collect())

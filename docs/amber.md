@@ -175,16 +175,18 @@ Format 2 adds the records below. A writable open upgrades format 1 in one transa
 
 | Record | What it holds |
 |---|---|
-| Revision, extended | What the path held before (`prior`: absent, an object, or unknown), the writer's process start time, the registered session that covered the writer, the restoration that made it, and whether it was found outside the mount. A recorded `prior` is a GC reference. |
+| Revision, extended | What the path held before (`prior`: absent, an object, or unknown), the writer's process start time, the registered session that covered the writer, the restoration that made it, whether it was found outside the mount, and the Git branch (below). A recorded `prior` is a GC reference. |
 | Live path, extended | Size and modification time when last recorded, so the reconcile walk can skip unchanged files. |
 | Mount | Start, end, and whether it ended cleanly. A window is covered only by mounts. |
 | Adapter | An integration's label, token, declared capabilities, peer and whether it is connected. |
 | Session | A registered session (integration, process, start time) or a window that the user named. Name, optional task text, note, outcome, pin. |
-| Checkpoint | Kind, name, time, the newest revision then, whether it is scoped to some paths, whether it is complete. One row per file: present with an object, absent, or not held with the reason. Its objects are GC references. |
+| Checkpoint | Kind, name, time, the newest revision then, whether it is scoped to some paths, whether it is complete, the Git branch (below). One row per file: present with an object, absent, or not held with the reason. Its objects are GC references. |
 | Restoration | Kind, source, state (prepared, applied, interrupted, failed), its pre-restore checkpoint, and one step per file: the expected current state, the target state, and whether it was applied. |
 | Result | A test or benchmark outcome, with its session, integration and checkpoint if any. |
 | Proposal | A restoration that an integration or a tool proposed, and whether the user dismissed or applied it. |
 | Participant | A never-reused number and the key it is kept under: a session, a process instance (name, PID and start time), changes with no observed writer, or changes found outside the mount. The daemon numbers a participant when it records its first change or its session; everything else about it is derived (section 11). |
+
+**Branch.** A revision and a checkpoint hold, as bytes, what the backing directory's Git `HEAD` named when Amber recorded them: a branch's name under `refs/heads/`, another ref's whole name, or `detached:` and the first 12 hex digits of the commit. It is null when there is no Git directory, `HEAD` can't be read, or the row predates it (format 1 and its upgrade): not recorded, never guessed. It is a label, not an object reference: collection ignores it, and `amber forget` drops it with the revisions it removes. The daemon reads `HEAD` through the backing directory's descriptor, or the Git directory that a worktree's `.git` file names, and keeps what it read under the identity (device, inode, size, times) of `.git` and `HEAD`; Git replaces `HEAD` by a rename, so a switch made through the mount or straight in the backing directory is seen at the next recorded change. A read that fails records nothing and never fails or delays the write. Amber reads only `HEAD` and a `.git` file, never the index, objects or refs, and never writes in `.git`.
 
 `meta` also holds the backing tree's identity, whether every tracked file has been recorded (`baselined`), the newest revision when the current mount finished its first walk (`mount_base`), and whether integrations' text is stored (`task_text`).
 
@@ -293,6 +295,8 @@ Amber records history without any application's cooperation. Everything else in 
 
 **Automatic groups.** `amber status` and `amber activity` group a workspace's revisions for review: changes by one observed process name, or with no observed writer, that are at most 5 minutes apart, for at most 2 hours; changes within 30 seconds are one burst. The thresholds are presentation only. A group is named `g` and its first revision's ID. A file's first record, with no earlier state, is listed as first recorded and belongs to no group.
 
+**Branches.** An entry's summary says which branches its changes were recorded on (`on branch main`, `on detached HEAD 0123456789ab`), and `amber history` adds a branch column when a revision has one. It is the branch that `HEAD` named when Amber recorded the change, not when the change was written: `git checkout` and `git switch` write the working files before they move `HEAD`, so a checkout's own writes through the mount are recorded on the branch it left. A change found outside the mount carries the branch when Amber found it, and says so (`found while HEAD named …`, `… when found`). `--branch NAME` on `amber status` and `amber activity` lists only entries with a change or a checkpoint recorded on that branch; an entry is listed whole, with its own attribution, coverage and counts, and names every branch it spans.
+
 **Confidence.** Each group and session shows one of: *confirmed*, *observed, not confirmed*, *mixed: more than one writer*, *no writer observed*. `evidence::classify` allows *confirmed* only for a connected integration's verified registration, or for a workspace dedicated to one attempt (an experiment). A process name, an application label and closeness in time give *observed* at most. Combining changes never raises confidence. Amber has no table of trusted process names: the few it knows only title groups ("looks like a coding agent"), and the user's profiles label and group; neither is identity.
 
 **Participants.** A participant is who changed files, as far as the evidence goes, and is not a process. Each session is one: registered, over a window the user named, or an experiment's. Outside sessions, each process instance that wrote (name, PID and start time, so a reused PID is another instance) is one, all changes with no observed writer are one, and all changes found outside the mount are one. One participant may have many processes, and one process may serve several participants, as when a session in its tree ends and another begins. `amber participant list` and `show` give each one's application, application instance (the registered or writing process), session, execution context (a registered session's process tree, or an experiment's workspace), the processes observed, its revisions, when it was first and last seen, its attribution method (`registered integration`, `observed process name`, `dedicated workspace`, `time window named by the user` or `none`) and its confidence, from `evidence::attribute` per change and `evidence::group` over them.
@@ -392,8 +396,8 @@ amber workspace add DIR [--name NAME] [--mountpoint DIR] [--state DIR] [--automo
 amber workspace list | status [NAME] | open NAME | close NAME | remove NAME
 amber service install [NAME...] | remove [NAME...]
 
-amber status [NAME] [--limit N] [--days N] [--all]
-amber activity [--since WHEN] [--until WHEN] [--limit N]
+amber status [NAME] [--limit N] [--days N] [--all] [--branch NAME]
+amber activity [--since WHEN] [--until WHEN] [--limit N] [--branch NAME]
 amber history PATH [--limit N]
 amber check [--full]
 amber coverage

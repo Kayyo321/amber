@@ -207,7 +207,7 @@ check "tags a file that the window created" line '^created +notes\.txt'
 check "shows the session's note" has "note:        three tools"
 check "shows the session's kind" has "kind:        time window"
 check "shows the session's window in its zone" line '^window: +[0-9-]+ [0-9:]+ to [0-9-]+ [0-9:]+ \(UTC\)$'
-check "sums up the session" line '^[0-9]+ files changed . [0-9]+ revisions$'
+check "sums up the session" line '^[0-9]+ files changed . [0-9]+ revisions . on branch feature/status$'
 
 run session create --from "@$((began - 3600))" --name "since before the mount"
 check "reports partial coverage for a window that starts before the first mount" has "coverage:    partial"
@@ -286,7 +286,7 @@ run history src/a.txt
 check "keeps the revisions of a deleted session" has "process sed (observed)"
 
 # One file's history.
-check "lists a file's revisions" line '^v[0-9]+ +[0-9-]+ [0-9:]+ +captured +[0-9]+ B +process bash \(observed\)$'
+check "lists a file's revisions" line '^v[0-9]+ +[0-9-]+ [0-9:]+ +captured +[0-9]+ B +process bash \(observed\) +feature/status$'
 check "says where a rename came from" has "moved here from src/sed"
 check "puts the newest revision first" test "$(sed -n 3p <<<"$out" | grep -c 'process sed')" = 1
 check "names the path and the zone" has "History of src/a.txt, newest first. Times are in UTC."
@@ -436,7 +436,7 @@ PY
 registered=s$(python3 "$work/agent.py" "$state" "$mnt" acme-agent "undo my own work")
 check "registers a session over the control socket" test "$registered" != s
 check "records what the registered process wrote" wait_for "captured" history agent.txt
-check "labels a revision that the daemon tied to a session" line "session $registered, process python3 \\(observed\\)\$"
+check "labels a revision that the daemon tied to a session" line "session $registered, process python3 \\(observed\\) +feature/status\$"
 run session show "$registered"
 check "shows a registered session" has "kind:        registered by an integration"
 check "names its integration" has "who:         integration acme-agent"
@@ -550,7 +550,7 @@ check "status exits 3 when degraded" exits 3
 run activity
 check "lists the change outside the mount" line ' - +- +Changed outside the mount '
 run history src/b.txt
-check "labels the revision as from outside the mount" line '^v[0-9]+ .* captured +[0-9]+ B +outside the mount$'
+check "labels the revision as from outside the mount" line '^v[0-9]+ .* captured +[0-9]+ B +outside the mount +feature/status when found$'
 run session show "$first"
 check "counts the outside change against the session's coverage" has "coverage:    partial"
 check "and says so" has "changed outside the mount during it"

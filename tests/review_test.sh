@@ -159,6 +159,9 @@ start "$work/v1/backing" "$work/v1/mnt" "$v1"
 check "an upgraded state mounts" mountpoint -q "$work/v1/mnt"
 check "its old history has no recorded earlier states to invent" lacks "Restored exactly" "$amber" undo g1 --state "$v1"
 check "a revision with no recorded earlier state is missing history" says "isn't in history" "$amber" undo v1 --state "$v1"
+check "an upgraded index's history is shown" says "History of a.txt" "$amber" history a.txt --state "$v1"
+check "an upgraded index has no branches to show" lacks "BRANCH" "$amber" history a.txt --state "$v1"
+check "an upgraded index lists no branch" lacks "on branch" "$amber" activity --state "$v1"
 stop "$work/v1/mnt"
 
 echo "# undo"
@@ -622,6 +625,102 @@ check "the session is shown without its name or task" lacks "classified" "$amber
 check "the proposal is listed without its note" lacks "classified" "$amber" proposals --state "$r/state"
 stop "$r/mnt"
 check "nothing of the integration's text was stored" bash -c "! grep -aq classified '$r/state'/amber.db*"
+
+if command -v git > /dev/null; then
+    echo "# the Git branch of each change"
+    gb() { git -c user.name=Test -c user.email=test@example.invalid -c advice.detachedHead=false "$@"; }
+    br=$work/branches
+    mkdir -p "$br/backing"
+    gb -C "$br/backing" init -q -b main
+    printf 'one\n' > "$br/backing/f.txt"
+    gb -C "$br/backing" add -A
+    gb -C "$br/backing" commit -q -m one
+    start "$br/backing" "$br/mnt" "$br/state"
+    echo "on main" >> "$br/mnt/f.txt"
+    check "a change is recorded on its branch" bash -c "'$amber' history f.txt --state '$br/state' | grep '^v' | head -1 | grep -q ' main\$'"
+    check "history has a branch column" says "BRANCH" "$amber" history f.txt --state "$br/state"
+    gb -C "$br/mnt" checkout -q -b feature
+    echo "on feature" >> "$br/mnt/f.txt"
+    check "a switch through the mount is seen" bash -c "'$amber' history f.txt --state '$br/state' | grep '^v' | head -1 | grep -q ' feature\$'"
+    gb -C "$br/backing" checkout -q -b other
+    echo "on other" >> "$br/mnt/f.txt"
+    check "a switch in the backing directory is seen at the next change" bash -c "'$amber' history f.txt --state '$br/state' | grep '^v' | head -1 | grep -q ' other\$'"
+    check "the earlier changes keep their branches" bash -c "'$amber' history f.txt --state '$br/state' | grep -q ' feature\$' && '$amber' history f.txt --state '$br/state' | grep -q ' main\$'"
+    gb -C "$br/mnt" checkout -q --detach
+    commit=$(gb -C "$br/backing" rev-parse HEAD | cut -c1-12)
+    echo "detached" >> "$br/mnt/f.txt"
+    check "a detached HEAD is recorded with its commit" bash -c "'$amber' history f.txt --state '$br/state' | grep '^v' | head -1 | grep -q 'detached HEAD $commit\$'"
+    gb -C "$br/mnt" checkout -q -b $'caf\xe9'
+    echo "odd" >> "$br/mnt/f.txt"
+    check "a branch name that isn't UTF-8 is kept as its bytes" bash -c "'$amber' history f.txt --state '$br/state' | grep '^v' | head -1 | grep -qF 'caf\\xe9'"
+    check "--branch takes a name's bytes" says "on branch caf\\xe9" "$amber" activity --state "$br/state" --branch $'caf\xe9'
+    check "an entry says every branch it spans" says "on branch caf\\xe9, detached HEAD $commit, branch other, branch feature, branch main" "$amber" activity --state "$br/state"
+    check "a checkpoint records its branch" exits 0 "$amber" checkpoint create marked --state "$br/state"
+    check "the checkpoint shows its branch" says "caf\\xe9" "$amber" checkpoint show c1 --state "$br/state"
+    # A checkout writes the files before it moves HEAD, so its own writes are the branch it left's.
+    gb -C "$br/mnt" commit -q -am odd
+    gb -C "$br/mnt" checkout -q main
+    check "a checkout's own write is recorded on the branch it left" bash -c "'$amber' history f.txt --state '$br/state' | grep '^v' | head -1 | grep -qF 'caf\\xe9'"
+    echo "back on main" >> "$br/mnt/f.txt"
+    check "the next change is on the branch checked out" bash -c "'$amber' history f.txt --state '$br/state' | grep '^v' | head -1 | grep -q ' main\$'"
+    # Outside the mount: found on whatever HEAD names when Amber looks.
+    echo "outside" >> "$br/backing/f.txt"
+    gb -C "$br/backing" checkout -q -b found
+    "$amber" check --state "$br/state" > /dev/null 2>&1 || true
+    check "a change found outside the mount carries the branch when it was found" bash -c "'$amber' history f.txt --state '$br/state' | grep '^v' | head -1 | grep -q 'found when found\$'"
+    check "the found branch is worded as such" says "found while HEAD named branch found" "$amber" status --state "$br/state" --all --width 200
+    check "--branch on activity selects entries" lacks "Changed outside the mount" "$amber" activity --state "$br/state" --branch feature
+    check "--branch on activity keeps entries on that branch" says "on branch" "$amber" activity --state "$br/state" --branch feature
+    check "--branch on activity selects a found change by when it was found" says "Changed outside the mount" "$amber" activity --state "$br/state" --branch found
+    check "--branch on activity selects a checkpoint" says "marked" "$amber" activity --state "$br/state" --branch $'caf\xe9'
+    check "--branch on activity with no such branch lists nothing" says "No recorded activity on branch nowhere" "$amber" activity --state "$br/state" --branch nowhere
+    check "--branch on status selects entries" lacks "Changed outside the mount" "$amber" status --state "$br/state" --branch main --width 200
+    check "--branch on status keeps entries whole" says "branch other, branch feature" "$amber" status --state "$br/state" --branch feature --width 400
+    check "Amber wrote nothing in .git" test -z "$(find "$br/backing/.git" -name '*amber*')"
+    # A daemon killed with changes recorded: they keep their branches.
+    kill -9 "${daemons[$br/mnt]}"
+    wait "${daemons[$br/mnt]}" 2> /dev/null || true
+    unset "daemons[$br/mnt]"
+    fusermount3 -u -z "$br/mnt" 2> /dev/null || umount -l "$br/mnt" 2> /dev/null || true
+    before=$("$amber" history f.txt --state "$br/state" --limit 100 | grep -c ' main$\| feature$\| other$')
+    start "$br/backing" "$br/mnt" "$br/state"
+    check "a killed daemon's branches are intact after the next mount" test "$("$amber" history f.txt --state "$br/state" --limit 100 | grep -c ' main$\| feature$\| other$')" = "$before"
+    echo "after the crash" >> "$br/mnt/f.txt"
+    check "changes after the crash are recorded on the branch" bash -c "'$amber' history f.txt --state '$br/state' | grep '^v' | head -1 | grep -q ' found\$'"
+    # Forgetting a file's history leaves its one current revision, with its branch.
+    echo "g" > "$br/mnt/g.txt"
+    echo "g2" >> "$br/mnt/g.txt"
+    check "a branch-tagged history is forgotten" exits 0 "$amber" forget g.txt --state "$br/state" --yes
+    check "forgetting keeps one revision with its branch" test "$("$amber" history g.txt --state "$br/state" | grep -c ' found$')" = 1
+    check "forgetting drops the other revisions' rows" test "$(python3 -c "import sqlite3,sys; print(sqlite3.connect('file:' + sys.argv[1] + '/amber.db?mode=ro', uri=True).execute(\"select count(*) from revisions where path = cast('g.txt' as blob)\").fetchone()[0])" "$br/state")" = 1
+    check "collection keeps every object that history names" exits 0 "$amber" gc --state "$br/state" --grace 0
+    stop "$br/mnt"
+    check "collection with branches leaves the index sound" says "f.txt" "$amber" history f.txt --state "$br/state"
+
+    # No Git repository: nothing recorded, nothing shown.
+    ng=$work/nogit
+    mkdir -p "$ng/backing"
+    echo a > "$ng/backing/a.txt"
+    start "$ng/backing" "$ng/mnt" "$ng/state"
+    echo b >> "$ng/mnt/a.txt"
+    check "without Git, history has no branch column" lacks "BRANCH" "$amber" history a.txt --state "$ng/state"
+    check "without Git, activity names no branch" lacks "on branch" "$amber" activity --state "$ng/state"
+    check "without Git, --branch lists nothing" says "No recorded activity on branch main" "$amber" activity --state "$ng/state" --branch main
+    stop "$ng/mnt"
+
+    # A linked worktree as the workspace: its own HEAD, not the main work tree's.
+    wt=$work/worktree
+    mkdir -p "$wt/main"
+    gb -C "$wt/main" init -q -b main
+    echo w > "$wt/main/w.txt"
+    gb -C "$wt/main" add -A
+    gb -C "$wt/main" commit -q -m w
+    gb -C "$wt/main" worktree add -q -b side "$wt/linked"
+    start "$wt/linked" "$wt/mnt" "$wt/state"
+    echo more >> "$wt/mnt/w.txt"
+    check "a worktree's own HEAD is read" bash -c "'$amber' history w.txt --state '$wt/state' | grep '^v' | head -1 | grep -q ' side\$'"
+    stop "$wt/mnt"
+fi
 
 echo "# participants and application profiles"
 p=$work/participants

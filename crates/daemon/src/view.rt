@@ -113,6 +113,27 @@ pub fn coverage_words(coverage: Coverage) -> &'static str {
     }
 }
 
+/// One recorded branch in words: `branch main`, or `detached HEAD 0123456789ab`.
+pub fn branch_name_words(branch: &[u8]) -> String {
+    match branch.strip_prefix(b"detached:") {
+        Some(commit) => format!("detached HEAD {}", text::display(commit)),
+        None => format!("branch {}", text::display(branch)),
+    }
+}
+
+/// One recorded branch as a value in a list: its name, or `detached HEAD 0123456789ab`.
+pub fn branch_value(branch: &[u8]) -> String {
+    match branch.strip_prefix(b"detached:") {
+        Some(commit) => format!("detached HEAD {}", text::display(commit)),
+        None => text::display(branch),
+    }
+}
+
+/// Several recorded branches in words, as they are given.
+pub fn branch_list(branches: &[Vec<u8>]) -> String {
+    branches.iter().map(|it| branch_name_words(it)).collect::<Vec<String>>().join(", ")
+}
+
 /// How an automatic group of one process name is titled. The name is what procfs gave, so the
 /// title says what the name usually is, or what the user's profile for it says, and claims nothing
 /// about who wrote the changes.
@@ -515,26 +536,102 @@ impl View {
         (coverage::protection(mounted_at.is_some(), at_its_place, live.is_some(), suspended, pending, outside), notes)
     }
 
-    /// How many files a set of changes left different, and how many revisions it has.
+    /// How many files a set of changes left different, and how many revisions it has, and the
+    /// branches that they were recorded on where any were.
     pub fn summary(&self, members: &[usize]) -> String {
         let files = activity::files(&self.changes, members);
         let changed = files.iter().filter(|file| !file.is_unchanged()).count();
-        format!(
+        let mut out = format!(
             "{} {} changed · {} {}",
             changed,
             if changed == 1 { "file" } else { "files" },
             members.len(),
             if members.len() == 1 { "revision" } else { "revisions" }
-        )
+        );
+        if let Some(words) = self.branch_words(members) {
+            out.push_str(" · ");
+            out.push_str(&words);
+        }
+        out
+    }
+
+    /// The distinct branches that history has changes or checkpoints recorded on, most recent
+    /// first. A change found outside the mount counts under the branch when it was found.
+    pub fn branches(&self) -> Vec<Vec<u8>> {
+        let mut dated: Vec<(i64, u64, &Vec<u8>)> = Vec::new();
+        for change in &self.changes {
+            if let Some(branch) = &change.branch {
+                dated.push((change.time_ns, change.id, branch));
+            }
+        }
+        for checkpoint in &self.checkpoints {
+            if let Some(branch) = &checkpoint.branch {
+                dated.push((checkpoint.time_ns, 0, branch));
+            }
+        }
+        dated.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        for (_, _, branch) in dated {
+            if !out.contains(branch) {
+                out.push(branch.clone());
+            }
+        }
+        out
+    }
+
+    /// The distinct branches that the changes at these indexes were recorded on, most recent first.
+    pub fn branches_of(&self, members: &[usize]) -> Vec<Vec<u8>> {
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        for &index in members.iter().rev() {
+            if let Some(branch) = &self.changes[index].branch {
+                if !out.contains(branch) {
+                    out.push(branch.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// The distinct branches that a session's or a group's changes were recorded on, most recent
+    /// first. Empty where none was recorded.
+    pub fn subject_branches(&self, subject: &Subject, apart: bool, now_ns: i64) -> Result<Vec<Vec<u8>>, String> {
+        Ok(self.branches_of(&self.select(subject, apart, now_ns)?.members))
+    }
+
+    /// Where the changes at these indexes were recorded, in words: `on branch main`, and for
+    /// changes found outside the mount, the branch when they were found. `None` if none was.
+    pub fn branch_words(&self, members: &[usize]) -> Option<String> {
+        let made: Vec<usize> = members.iter().copied().filter(|&index| !self.changes[index].external).collect();
+        let found: Vec<usize> = members.iter().copied().filter(|&index| self.changes[index].external).collect();
+        let mut parts = Vec::new();
+        let made = self.branches_of(&made);
+        if !made.is_empty() {
+            parts.push(format!("on {}", branch_list(&made)));
+        }
+        let found = self.branches_of(&found);
+        if !found.is_empty() {
+            parts.push(format!("found while HEAD named {}", branch_list(&found)));
+        }
+        if parts.is_empty() { None } else { Some(parts.join("; ")) }
+    }
+
+    /// The timeline, each entry with the branches that its changes or its checkpoint were recorded
+    /// on, for a filter that selects entries by branch. Filtering never changes an entry.
+    pub fn timeline_branches(&self, apart: bool, since_ns: i64, now_ns: i64) -> Vec<(Entry, Vec<Vec<u8>>)> {
+        self.timeline_with(apart, since_ns, now_ns)
     }
 
     /// The workspace's timeline: sessions, automatic groups, changes found outside the mount,
     /// checkpoints, restorations, results and gaps. `since_ns` leaves out what is older.
     pub fn timeline(&self, apart: bool, since_ns: i64, now_ns: i64) -> Vec<Entry> {
+        self.timeline_with(apart, since_ns, now_ns).into_iter().map(|it| it.0).collect()
+    }
+
+    fn timeline_with(&self, apart: bool, since_ns: i64, now_ns: i64) -> Vec<(Entry, Vec<Vec<u8>>)> {
         let mut entries = Vec::new();
-        let mut add = |time_ns: i64, entry: Entry| {
+        let mut add = |time_ns: i64, entry: Entry, branches: Vec<Vec<u8>>| {
             if time_ns >= since_ns {
-                entries.push(entry);
+                entries.push((entry, branches));
             }
         };
         for session in &self.sessions {
@@ -557,6 +654,7 @@ impl View {
                         lines,
                         buttons: vec![Button::Review, Button::Compare, Button::Undo],
                     },
+                    self.branches_of(&selection.members),
                 );
             }
         }
@@ -582,14 +680,18 @@ impl View {
                     lines,
                     buttons: vec![Button::Review, Button::Compare, Button::Undo],
                 },
+                self.branches_of(&group.members),
             );
         }
         for found in self.outside() {
             let time = self.changes[found[found.len() - 1]].time_ns;
-            let lines = vec![
+            let mut lines = vec![
                 format!("{} {} found changed; who changed them, and when, isn't known", found.len(), if found.len() == 1 { "file" } else { "files" }),
                 "edit through the mountpoint so that changes are recorded as they happen".to_string(),
             ];
+            if let Some(words) = self.branch_words(&found) {
+                lines.push(format!("{}; the branch when they were changed isn't known", words));
+            }
             add(
                 time,
                 Entry {
@@ -601,10 +703,20 @@ impl View {
                     lines,
                     buttons: Vec::new(),
                 },
+                self.branches_of(&found),
             );
         }
         for found in self.first_records() {
             let time = self.changes[found[found.len() - 1]].time_ns;
+            let mut lines = vec![format!(
+                "{} {} recorded as Amber found {}; no change was seen",
+                found.len(),
+                if found.len() == 1 { "file" } else { "files" },
+                if found.len() == 1 { "it" } else { "them" }
+            )];
+            if let Some(words) = self.branch_words(&found) {
+                lines.push(words);
+            }
             add(
                 time,
                 Entry {
@@ -613,14 +725,10 @@ impl View {
                     reference: String::new(),
                     who: Vec::new(),
                     title: b"First recorded".to_vec(),
-                    lines: vec![format!(
-                        "{} {} recorded as Amber found {}; no change was seen",
-                        found.len(),
-                        if found.len() == 1 { "file" } else { "files" },
-                        if found.len() == 1 { "it" } else { "them" }
-                    )],
+                    lines,
                     buttons: Vec::new(),
                 },
+                self.branches_of(&found),
             );
         }
         for checkpoint in &self.checkpoints {
@@ -641,6 +749,9 @@ impl View {
             if !checkpoint.complete {
                 lines.push(format!("incomplete: {} files couldn't be held", checkpoint.uncovered));
             }
+            if let Some(branch) = &checkpoint.branch {
+                lines.push(format!("taken on {}", branch_list(&[branch.clone()])));
+            }
             add(
                 checkpoint.time_ns,
                 Entry {
@@ -652,6 +763,7 @@ impl View {
                     lines,
                     buttons: vec![Button::Compare, Button::Restore],
                 },
+                checkpoint.branch.iter().cloned().collect(),
             );
         }
         for result in &self.results {
@@ -681,6 +793,7 @@ impl View {
             add(
                 result.time_ns,
                 Entry { time_ns: result.time_ns, mark, reference: String::new(), who: self.adapter_name(result.adapter), title, lines, buttons: Vec::new() },
+                Vec::new(),
             );
         }
         for restore in &self.restores {
@@ -711,6 +824,10 @@ impl View {
                     lines,
                     buttons: vec![Button::Compare, Button::Restore],
                 },
+                {
+                    let made: Vec<usize> = (0..self.changes.len()).filter(|&index| self.changes[index].restore == Some(restore.id)).collect();
+                    self.branches_of(&made)
+                },
             );
         }
         for time in &self.gap_times {
@@ -725,6 +842,7 @@ impl View {
                     lines: vec!["a change here couldn't be recorded; `amber status --state DIR` names the files".to_string()],
                     buttons: Vec::new(),
                 },
+                Vec::new(),
             );
         }
         entries

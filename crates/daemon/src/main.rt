@@ -31,6 +31,7 @@ macro_rules! eprintln {
 
 mod api;
 mod backend;
+mod branch;
 mod capture;
 mod cli_participants;
 mod cli_restore;
@@ -459,6 +460,7 @@ pub fn open_site(backing: &[u8], mountpoint: Option<&[u8]>, state: Option<Vec<u8
         Ok(gaps) => eprintln!("amber: {} interrupted changes are recorded as history gaps", gaps),
         Err(errno) => return Err(format!("can't recover the state directory: {}", describe(errno))),
     }
+    store.head = Some(branch::HeadReader::new(root_fd, &backing));
     Ok(Site { backing, state, state_dir, root_fd, root, capture: capture::Capture::new(store, rules), lock_fd: lock })
 }
 
@@ -466,6 +468,9 @@ pub fn open_site(backing: &[u8], mountpoint: Option<&[u8]>, state: Option<Vec<u8
 fn serve_site(site: Site, mountpoint: &[u8], hide_history: bool, baseline: bool) -> u8 {
     // The state lock stays held for as long as the daemon runs.
     let Site { backing, state, state_dir, root_fd, root, mut capture, .. } = site;
+    if let Some(head) = capture.store.head.as_mut() {
+        head.mountpoint = Some(mountpoint.to_vec());
+    }
     // Nothing carries over from the daemon before: its integrations are gone, its registered
     // sessions ended when it did, and a restoration that it left unfinished stays as it is.
     let epoch = capture

@@ -90,6 +90,10 @@ pub struct Change {
     /// Whether the change was made outside the mount and found afterwards. Its time is when it was
     /// found, and it has no writer.
     pub external: bool,
+    /// The Git branch that the workspace's `HEAD` named when Amber recorded the change, or
+    /// `detached:` and the start of a commit. For a change found outside the mount, the branch when
+    /// it was found. `None` when none was recorded: no Git repository, or a revision from before.
+    pub branch: Option<Vec<u8>>,
 }
 
 /// What the path held right after the change.
@@ -569,6 +573,7 @@ mod tests {
             session: None,
             restore: None,
             external: false,
+            branch: None,
         }
     }
 

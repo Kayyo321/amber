@@ -23,8 +23,8 @@ use crate::sys;
 use crate::view::{self, Selection, Subject, View};
 
 /// This family's lines of `amber`'s usage.
-pub const USAGE: &str = "  amber status [NAME] [--limit N] [--days N] [--all]
-  amber activity [--since WHEN] [--until WHEN] [--limit N]
+pub const USAGE: &str = "  amber status [NAME] [--limit N] [--days N] [--all] [--branch NAME]
+  amber activity [--since WHEN] [--until WHEN] [--limit N] [--branch NAME]
   amber session list
   amber session show REF
   amber session create --from WHEN [--to WHEN] --name NAME [--process NAME] [--note TEXT]
@@ -322,8 +322,9 @@ fn newest_first(entries: &mut Vec<Entry>) {
 
 /// `amber status [NAME]`: the workspace's standing and its latest activity, in a box.
 fn status(args: &[Vec<u8>]) -> Outcome {
-    let args = parse(args, &[&b"--limit"[..], b"--days"], &[&b"--all"[..]])?;
-    expect(&args, 0, 1, "status [NAME] [--limit N] [--days N] [--all]")?;
+    let args = parse(args, &[&b"--limit"[..], b"--days", b"--branch"], &[&b"--all"[..]])?;
+    expect(&args, 0, 1, "status [NAME] [--limit N] [--days N] [--all] [--branch NAME]")?;
+    let branch = args.value(b"--branch").map(|it| it.to_vec());
     // `--all` lifts both bounds, and either flag puts its own back.
     let everything = args.has(b"--all");
     let limit = count(&args, b"--limit", if everything { usize::MAX } else { STATUS_LIMIT })?;
@@ -354,7 +355,7 @@ fn status(args: &[Vec<u8>]) -> Outcome {
         None => (Protection::Inactive, vec!["never mounted: there is no history yet".to_string()]),
     };
     let mut entries = match &view {
-        Some(view) => view.timeline(call.apart, i64::MIN, call.now_ns),
+        Some(view) => on_branch(view, call.apart, i64::MIN, call.now_ns, branch.as_deref()),
         None => Vec::new(),
     };
     newest_first(&mut entries);
@@ -380,6 +381,20 @@ fn status(args: &[Vec<u8>]) -> Outcome {
 
 // Activity.
 
+/// The timeline's entries, or with a branch only those with a change or a checkpoint recorded on
+/// it. Each entry is as the timeline gives it, whole.
+fn on_branch(view: &View, apart: bool, since_ns: i64, now_ns: i64, branch: Option<&[u8]>) -> Vec<Entry> {
+    match branch {
+        None => view.timeline(apart, since_ns, now_ns),
+        Some(branch) => view
+            .timeline_branches(apart, since_ns, now_ns)
+            .into_iter()
+            .filter(|(_, branches)| branches.iter().any(|it| it.as_slice() == branch))
+            .map(|(entry, _)| entry)
+            .collect(),
+    }
+}
+
 /// Who an entry is shown under, in words that claim no more than the record does. An automatic
 /// group and a session over a time window carry a process name, which is what procfs gave and
 /// nothing more. Anything else that has a name got it from an integration.
@@ -401,8 +416,9 @@ pub fn who_words(view: &View, entry: &Entry) -> String {
 
 /// `amber activity`: the status view's entries as a plain table, newest first.
 fn activity_list(args: &[Vec<u8>]) -> Outcome {
-    let args = parse(args, &[&b"--since"[..], b"--until", b"--limit"], &[])?;
-    expect(&args, 0, 0, "activity [--since WHEN] [--until WHEN] [--limit N]")?;
+    let args = parse(args, &[&b"--since"[..], b"--until", b"--limit", b"--branch"], &[])?;
+    expect(&args, 0, 0, "activity [--since WHEN] [--until WHEN] [--limit N] [--branch NAME]")?;
+    let branch = args.value(b"--branch").map(|it| it.to_vec());
     let call = open(args, None)?;
     let since = moment(&call, b"--since")?.unwrap_or(i64::MIN);
     let until = moment(&call, b"--until")?.unwrap_or(i64::MAX);
@@ -411,11 +427,14 @@ fn activity_list(args: &[Vec<u8>]) -> Outcome {
     }
     let limit = count(&call.args, b"--limit", ACTIVITY_LIMIT)?;
     let view = load(&call)?;
-    let mut entries = view.timeline(call.apart, since, call.now_ns);
+    let mut entries = on_branch(&view, call.apart, since, call.now_ns, branch.as_deref());
     entries.retain(|it| it.time_ns <= until);
     newest_first(&mut entries);
     if entries.is_empty() {
-        say("No recorded activity in that time.", &call.style);
+        match &branch {
+            Some(branch) => say(&format!("No recorded activity on {} in that time.", view::branch_name_words(branch)), &call.style),
+            None => say("No recorded activity in that time.", &call.style),
+        }
         return Ok(0);
     }
     let rows: Vec<Vec<String>> = entries
@@ -864,6 +883,9 @@ fn checkpoint_show(args: &[Vec<u8>]) -> Outcome {
     let holds = plural(checkpoint.files as usize, "file", "files");
     fact("holds", &if checkpoint.scoped { format!("{}: only what a restoration was about to replace", holds) } else { holds }, style);
     fact("held", &checkpoint_held(checkpoint), style);
+    if let Some(branch) = &checkpoint.branch {
+        fact("branch", &view::branch_value(branch), style);
+    }
     if checkpoint.gaps > 0 {
         fact("gaps", &format!("the history had {} then", plural(checkpoint.gaps as usize, "gap", "gaps")), style);
     }
@@ -1066,11 +1088,13 @@ fn history(args: &[Vec<u8>]) -> Outcome {
         }
     };
     let revisions: Vec<&Change> = view.changes.iter().rev().filter(|change| change.path == *path).collect();
+    // The branch column is there only when a shown revision has a branch recorded.
+    let branched = revisions.iter().take(limit).any(|change| change.branch.is_some());
     let rows: Vec<Vec<String>> = revisions
         .iter()
         .take(limit)
         .map(|change| {
-            vec![
+            let mut row = vec![
                 format!("v{}", change.id),
                 View::stamp(change.time_ns, call.offset),
                 what_words(change),
@@ -1079,11 +1103,21 @@ fn history(args: &[Vec<u8>]) -> Outcome {
                     None => "-".to_string(),
                 },
                 writer_words(&view, change),
-            ]
+            ];
+            if branched {
+                row.push(match (&change.branch, change.external) {
+                    (Some(branch), false) => view::branch_value(branch),
+                    // Found outside the mount: the branch when Amber found it, not when it changed.
+                    (Some(branch), true) => format!("{} when found", view::branch_value(branch)),
+                    (None, _) => "-".to_string(),
+                });
+            }
+            row
         })
         .collect();
     say(&format!("History of {}, newest first. Times are in {}.", text::display(path), when::zone(call.offset)), &call.style);
-    show(&render::table(&["REV", "TIME", "WHAT", "SIZE", "WRITER"], &rows, &call.style));
+    let columns: &[&str] = if branched { &["REV", "TIME", "WHAT", "SIZE", "WRITER", "BRANCH"] } else { &["REV", "TIME", "WHAT", "SIZE", "WRITER"] };
+    show(&render::table(columns, &rows, &call.style));
     if revisions.len() > limit {
         say(&format!("{} not shown; pass --limit.", plural(revisions.len() - limit, "older revision is", "older revisions are")), &call.style);
     }

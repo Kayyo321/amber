@@ -1,0 +1,167 @@
+//! The Git branch that a workspace's `HEAD` names, for recording with each change and checkpoint.
+//!
+//! Amber reads `HEAD` and, for a worktree or a submodule, the `.git` file that says where its Git
+//! directory is. It never reads Git's index, objects or refs, and never writes anything there. A
+//! read that fails for any reason means "not recorded": recording a change never waits on Git and
+//! never fails because of it.
+//!
+//! The reader keeps what it read, under the identity of the `.git` entry and of `HEAD` (device,
+//! inode, size, and change and modification times, from one `fstatat` each). Git replaces `HEAD`
+//! by renaming a new file over it, so a switch made by any program, through the mount or straight
+//! in the backing directory, gives `HEAD` a new identity, and the next recorded change reads it.
+//! A change costs two `fstatat` calls when nothing moved, and an open and a read when `HEAD` did.
+
+#![dialect(Rust)]
+
+use amber_review::git::{self, Head};
+
+use crate::sys;
+
+/// The most of `HEAD`, or of a `.git` file, that is read. Either is a line.
+const MAX_READ: usize = 4096;
+
+/// What identifies one version of a file: device, inode, mode, size, modification and change times.
+type Identity = (u64, u64, u32, u64, u64, u64, u64, u64);
+
+fn identity(stat: &sys::Stat) -> Identity {
+    (stat.dev, stat.ino, stat.mode, stat.size, stat.mtime, stat.mtime_nsec, stat.ctime, stat.ctime_nsec)
+}
+
+/// The branch that `head` names, as Amber records it: a branch's name as its bytes are, another
+/// ref's whole name, or `detached:` and the first 12 hex digits of the commit.
+pub fn recorded_name(head: &Head) -> Vec<u8> {
+    match head {
+        Head::Branch(name) => name.clone(),
+        Head::Ref(name) => name.clone(),
+        Head::Detached(start) => {
+            let mut out = b"detached:".to_vec();
+            out.extend_from_slice(start);
+            out
+        }
+    }
+}
+
+/// Reads a small regular file that `dir` holds as `name`, without following a symlink or leaving
+/// `dir`, and without waiting on a FIFO.
+fn read_small(dir: u32, name: &[u8]) -> Option<Vec<u8>> {
+    let fd = sys::open_beneath(dir, name, sys::O_RDONLY | sys::O_NONBLOCK | sys::O_NOFOLLOW, 0).ok()?;
+    let regular = sys::fstat(fd).map(|stat| stat.mode & sys::S_IFMT == sys::S_IFREG).unwrap_or(false);
+    let mut out = Vec::new();
+    if regular {
+        let mut buffer = [0u8; MAX_READ];
+        loop {
+            match sys::read(fd, &mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    out.extend_from_slice(&buffer[..count]);
+                    if out.len() > MAX_READ {
+                        break;
+                    }
+                }
+                Err(sys::EINTR) => continue,
+                Err(_) => {
+                    out.clear();
+                    break;
+                }
+            }
+        }
+    }
+    sys::close(fd);
+    if !regular || out.is_empty() || out.len() > MAX_READ { None } else { Some(out) }
+}
+
+/// Whether `path` is `prefix` or lies under it, by its bytes.
+fn under(path: &[u8], prefix: &[u8]) -> bool {
+    let prefix = if prefix.len() > 1 && prefix.ends_with(b"/") { &prefix[..prefix.len() - 1] } else { prefix };
+    path.starts_with(prefix) && (path.len() == prefix.len() || path[prefix.len()] == b'/' || prefix == b"/")
+}
+
+/// Reads a workspace's `HEAD` for the daemon, through the backing directory's descriptor.
+pub struct HeadReader {
+    root_fd: u32,
+    backing: Vec<u8>,
+    /// The mountpoint while the workspace is mounted. A Git directory under it is never read, since
+    /// the daemon would wait on itself.
+    pub mountpoint: Option<Vec<u8>>,
+    /// The `.git` entry's identity when the Git directory was found, and that directory, opened.
+    dot: Option<(Identity, Option<u32>)>,
+    /// `HEAD`'s identity when it was read, and what it named.
+    head: Option<(Identity, Option<Vec<u8>>)>,
+}
+
+impl HeadReader {
+    /// A reader for the backing directory open as `root_fd` at `backing`. It reads nothing yet.
+    pub fn new(root_fd: u32, backing: &[u8]) -> HeadReader {
+        HeadReader { root_fd, backing: backing.to_vec(), mountpoint: None, dot: None, head: None }
+    }
+
+    fn forget_dir(&mut self) {
+        if let Some((_, Some(fd))) = self.dot.take() {
+            sys::close(fd);
+        }
+        self.head = None;
+    }
+
+    /// The Git directory that the `.git` entry with this status names, opened.
+    fn open_dir(&self, stat: &sys::Stat) -> Option<u32> {
+        let kind = stat.mode & sys::S_IFMT;
+        if kind == sys::S_IFDIR {
+            return sys::open_beneath(self.root_fd, b".git", sys::O_PATH | sys::O_DIRECTORY, 0).ok();
+        }
+        if kind != sys::S_IFREG {
+            return None;
+        }
+        // A worktree's or a submodule's `.git` file names its own Git directory, whose `HEAD` is the
+        // one checked out here.
+        let path = git::resolve(&self.backing, &git::parse_gitfile(&read_small(self.root_fd, b".git")?)?);
+        if let Some(mountpoint) = &self.mountpoint {
+            if under(&path, mountpoint) {
+                return None;
+            }
+        }
+        sys::open_absolute(&path, sys::O_PATH | sys::O_DIRECTORY, 0).ok()
+    }
+
+    /// What `HEAD` names now, or `None` when there is no Git directory or it can't be read.
+    pub fn current(&mut self) -> Option<Vec<u8>> {
+        let dot = match sys::stat_at(self.root_fd, b".git") {
+            Ok(stat) => stat,
+            Err(_) => {
+                self.forget_dir();
+                return None;
+            }
+        };
+        // A directory's own times change whenever Git writes in it, so only what it is counts.
+        let mut seen = identity(&dot);
+        if dot.mode & sys::S_IFMT == sys::S_IFDIR {
+            seen = (dot.dev, dot.ino, dot.mode, 0, 0, 0, 0, 0);
+        }
+        if self.dot.as_ref().map(|it| it.0) != Some(seen) {
+            self.forget_dir();
+            let dir = self.open_dir(&dot);
+            self.dot = Some((seen, dir));
+        }
+        let dir = self.dot.as_ref().and_then(|it| it.1)?;
+        let stat = match sys::stat_at(dir, b"HEAD") {
+            Ok(stat) => stat,
+            Err(_) => {
+                self.head = None;
+                return None;
+            }
+        };
+        let seen = identity(&stat);
+        if let Some((known, name)) = &self.head {
+            if *known == seen {
+                return name.clone();
+            }
+        }
+        let name = read_small(dir, b"HEAD").and_then(|content| git::parse_head(&content)).map(|head| recorded_name(&head));
+        self.head = Some((seen, name.clone()));
+        name
+    }
+}
+
+/// How a branch is shown: its bytes as text, with what isn't printable escaped.
+pub fn shown(name: &[u8]) -> String {
+    amber_review::text::display(name)
+}
