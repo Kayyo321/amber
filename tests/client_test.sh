@@ -145,7 +145,7 @@ WORKSPACE = {'name': TEXT, 'backing': TEXT, 'mountpoint': TEXT, 'state': TEXT, '
              'application': (TEXT, None), 'experiment_of': (TEXT, None), 'mounted': BOOL, 'protection': TEXT, 'notes': [TEXT],
              'git': ({'branch': (TEXT, None), 'commit': (TEXT, None)}, None)}
 ENTRY = {'ref': (TEXT, None), 'kind': TEXT, 'time': TIME, 'who': TEXT, 'title': TEXT, 'summary': TEXT, 'confidence': (TEXT, None),
-         'coverage': (TEXT, None), 'in_progress': BOOL, 'lines': [TEXT], 'actions': [TEXT]}
+         'coverage': (TEXT, None), 'in_progress': BOOL, 'branches': [TEXT], 'lines': [TEXT], 'actions': [TEXT]}
 PROPOSAL = {'id': INT, 'ref': TEXT, 'note': (TEXT, None), 'by': TEXT}
 FILE = {'path': TEXT, 'change': TEXT, 'added': INT, 'removed': INT, 'revisions': INT, 'outside': BOOL, 'writers': [TEXT],
         'confidence': (TEXT, None), 'renamed_from': (TEXT, None)}
@@ -158,7 +158,7 @@ SIDE = {'state': TEXT, 'text': (TEXT, None), 'binary': BOOL, 'bytes': INT}
 HUNK = {'before_start': INT, 'after_start': INT, 'lines': [{'kind': TEXT, 'text': TEXT}]}
 DIFF = {'path': TEXT, 'before': SIDE, 'after': SIDE, 'hunks': [HUNK]}
 REVISION = {'ref': TEXT, 'path': TEXT, 'time': TIME, 'what': TEXT, 'bytes': (INT, None), 'writer': TEXT, 'session': (TEXT, None), 'outside': BOOL,
-            'held': BOOL, 'renamed_from': (TEXT, None)}
+            'held': BOOL, 'renamed_from': (TEXT, None), 'branch': (TEXT, None)}
 PLANNED = {'path': TEXT, 'decision': TEXT, 'note': TEXT, 'added': INT, 'removed': INT, 'conflicts': INT, 'choices': [TEXT], 'default': TEXT}
 # The restore of a revision also lists the changes it can take one by one.
 PLANNED_PARTS = dict(PLANNED, hunks=[{'before_start': INT, 'after_start': INT, 'lines': [{'kind': TEXT, 'text': TEXT}]}])
@@ -171,7 +171,7 @@ EXPERIMENT = {'name': TEXT, 'dir': TEXT, 'mountpoint': TEXT, 'mounted': BOOL, 'p
               'changed': (INT, None), 'results': [RESULT]}
 DETAIL = {'path': TEXT, 'decision': TEXT, 'note': TEXT, 'before': SIDE, 'after': SIDE, 'current': SIDE, 'proposed': (SIDE, None), 'marked': (TEXT, None),
           'conflicts': INT}
-OVERVIEW = {'workspace': WORKSPACE, 'applications': [{'label': TEXT, 'connected': (BOOL, None), 'last_seen': TIME}],
+OVERVIEW = {'workspace': WORKSPACE, 'branches': [TEXT], 'applications': [{'label': TEXT, 'connected': (BOOL, None), 'last_seen': TIME}],
             'recent': {'since': TIME, 'modified': INT, 'created': INT, 'deleted': INT}, 'storage': {'logical': INT, 'physical': INT}, 'exclusions': [TEXT]}
 PLACE = {'place': TEXT, 'sight': TEXT, 'notes': [TEXT]}
 INTEGRATION = {'id': INT, 'name': TEXT, 'capabilities': [TEXT], 'connected': BOOL, 'verified': BOOL}
@@ -741,7 +741,7 @@ got = listed({'to': '@%d' % later})
 check('to leaves out what is newer', s1_entry and s1_entry[0] in got and all(it['time']['unix'] <= later for it in got), got)
 got = listed({'session': 's1', 'path': 'dir'})
 check('every field of a filter has to match', got == [], got)
-for wrong in [{'branch': 'main'}, {'change': 'moved'}, {'participant': 'x'}, {'from': 'whenever'}, []]:
+for wrong in [{'colour': 'red'}, {'change': 'moved'}, {'participant': 'x'}, {'from': 'whenever'}, []]:
     bad = c.call('status', {'workspace': 'main', 'filter': wrong})
     check('a filter that isn\'t one is a usage error: %r' % (wrong,), code(bad) == 'usage', bad)
 
@@ -1054,12 +1054,51 @@ check('apply while unmounted is unmounted', code(un) == 'unmounted', un)
 check('apply while unmounted changed nothing', all(read(ws + '/' + name) == data for name, data in before.items()))
 
 # A daemon that was killed.
+# The branch that HEAD named when a change was recorded.
+gws, gmnt = WORK + '/branched', WORK + '/branched-mnt'
+os.makedirs(gws)
+subprocess.run(['git', 'init', '-q', '-b', 'main', gws], check=True)
+write(gws + '/seed.txt', b'seed\n')
+c.ok('workspaces.add', {'dir': gws, 'name': 'branched', 'mountpoint': gmnt})
+open_workspace('branched', gmnt)
+until(lambda: c.ok('status', {'workspace': 'branched'})['workspace']['protection'] == 'protected')
+write(gmnt + '/on-main.txt', b'written on main\n')
+until(lambda: c.ok('history', {'workspace': 'branched', 'path': 'on-main.txt'})['revisions'])
+# Git moves HEAD in the backing directory, past the mount; the next recorded change sees it.
+subprocess.run(['git', '-C', gws, 'symbolic-ref', 'HEAD', 'refs/heads/feature/x'], check=True)
+write(gmnt + '/on-feature.txt', b'written on the feature branch\n')
+until(lambda: c.ok('history', {'workspace': 'branched', 'path': 'on-feature.txt'})['revisions'])
+rev = lambda name: c.ok('history', {'workspace': 'branched', 'path': name})['revisions'][0]
+check('a revision carries the branch it was recorded on', (rev('on-main.txt')['branch'], rev('on-feature.txt')['branch']) == ('main', 'feature/x'),
+      (rev('on-main.txt'), rev('on-feature.txt')))
+check('a file recorded before any change has the branch of its first record or none', rev('seed.txt')['branch'] in ('main', None), rev('seed.txt'))
+bov = c.ok('overview', {'workspace': 'branched'})
+shaped('overview with branches has its shape', bov, OVERVIEW)
+check('overview lists the branches that history has, most recent first', bov['branches'][:2] == ['feature/x', 'main'], bov['branches'])
+every = c.ok('status', {'workspace': 'branched'})['entries']
+shaped('entries with branches have their shape', every, [ENTRY])
+check('an entry lists the branches of its changes', any('feature/x' in it['branches'] for it in every) and any('main' in it['branches'] for it in every), every)
+for name in ('main', 'feature/x'):
+    listed = c.ok('status', {'workspace': 'branched', 'filter': {'branch': name}})['entries']
+    check('the branch filter keeps entries recorded on %s' % name, listed and all(name in it['branches'] for it in listed), listed)
+    check('the branch filter changes no entry', all(it in every for it in listed), listed)
+check('the branch filter lists nothing for a branch that history lacks', c.ok('status', {'workspace': 'branched', 'filter': {'branch': 'nowhere'}})['entries'] == [])
+c.ok('workspaces.unmount', {'name': 'branched'})
+c.ok('workspaces.remove', {'name': 'branched'})
+check('Amber wrote nothing into .git', sorted(n for n in os.listdir(gws + '/.git') if 'amber' in n.lower()) == [])
+
 ows, omnt = WORK + '/other', WORK + '/other-mnt'
 os.makedirs(ows)
 write(ows + '/x.txt', b'x\n')
 c.ok('workspaces.add', {'dir': ows, 'name': 'other', 'mountpoint': omnt})
 odaemon = open_workspace('other', omnt)
 check('the other workspace is protected', until(lambda: c.ok('status', {'workspace': 'other'})['workspace']['protection'] == 'protected'))
+write(omnt + '/y.txt', b'y\n')
+until(lambda: c.ok('history', {'workspace': 'other', 'path': 'y.txt'})['revisions'])
+plain = c.ok('status', {'workspace': 'other'})['entries']
+check('a workspace with no Git repository records no branch',
+      plain and c.ok('overview', {'workspace': 'other'})['branches'] == [] and all(it['branches'] == [] for it in plain)
+      and c.ok('history', {'workspace': 'other', 'path': 'y.txt'})['revisions'][0]['branch'] is None, plain)
 odaemon.send_signal(signal.SIGKILL)
 odaemon.wait()
 st = c.ok('status', {'workspace': 'other'})

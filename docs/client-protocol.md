@@ -60,7 +60,7 @@ Mounting is not a method: Amber can't start a process. The client starts `amber 
 
 `ENTRY` is `{"ref": REF|null, "kind": "session"|"group"|"checkpoint"|"restoration"|"external"|"first-record"|"result"|"gap", "time": TIME, "who": TEXT, "title": TEXT, "summary": TEXT, "confidence": CONFIDENCE|null, "coverage": COVERAGE|null, "in_progress": bool, "branches": [BRANCH], "lines": [TEXT], "actions": [ACTION]}`, newest first.
 
-- `BRANCH` is the Git branch that the workspace's `HEAD` named when Amber recorded a change or took a checkpoint, or `detached:` and the start of the commit when `HEAD` named none. `branches` lists each one that an entry's changes were recorded on, and is empty where none was recorded: no Git repository, or history from before Amber recorded it. For a change found outside the mount it is the branch when Amber found it. A checkout's own writes are recorded on the branch it left.
+- `BRANCH` is the Git branch that the workspace's `HEAD` named when Amber recorded a change or took a checkpoint, or `detached:` and the start of the commit when `HEAD` named none. It is escaped like a path. `branches` lists each one that an entry's changes were recorded on, and is empty where none was recorded: no Git repository, or history from before Amber recorded it. For a change found outside the mount it is the branch when Amber found it. A checkout's own writes are recorded on the branch it left.
 
 - `who` is a label ("You", a process name, an integration's name), never an identity.
 - `CONFIDENCE` is `"confirmed"`, `"observed"`, `"mixed"` or `"unattributed"`. `COVERAGE` is `"complete"`, `"partial"` or `"none"`.

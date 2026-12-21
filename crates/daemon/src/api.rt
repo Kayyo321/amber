@@ -1340,6 +1340,8 @@ struct Filter {
     confidence: Option<String>,
     coverage: Option<String>,
     result: Option<bool>,
+    /// A branch name, as the index holds it.
+    branch: Option<Vec<u8>>,
     from: Option<i64>,
     to: Option<i64>,
 }
@@ -1355,6 +1357,7 @@ impl Filter {
             confidence: None,
             coverage: None,
             result: None,
+            branch: None,
             from: None,
             to: None,
         };
@@ -1365,7 +1368,7 @@ impl Filter {
         };
         if let Json::Map(members) = given.map {
             for (key, _) in members {
-                let known = ["participant", "application", "session", "path", "change", "confidence", "coverage", "result", "from", "to"];
+                let known = ["participant", "application", "session", "path", "change", "confidence", "coverage", "result", "branch", "from", "to"];
                 if !known.contains(&key.as_str()) {
                     return Err(bad(format!("a filter has no field {}", shown(key))));
                 }
@@ -1396,6 +1399,8 @@ impl Filter {
         filter.confidence = pick("confidence", &["confirmed", "observed", "mixed", "unattributed"])?;
         filter.coverage = pick("coverage", &["complete", "partial", "none"])?;
         filter.result = pick("result", &["passed", "failed"])?.map(|it| it == "passed");
+        // A branch's name is escaped like a path.
+        filter.branch = given.path("branch")?;
         for (key, slot) in [("from", &mut filter.from), ("to", &mut filter.to)] {
             if let Some(word) = given.word(key)? {
                 *slot = match when::parse(word.as_bytes(), now, offset) {
@@ -1659,7 +1664,7 @@ impl ApiServer {
 
     // The timeline and review.
 
-    fn entry_json(&self, index: &View, entry: &Entry, facts: &Facts) -> Json {
+    fn entry_json(&self, index: &View, entry: &Entry, facts: &Facts, branches: &[Vec<u8>]) -> Json {
         let subject = view::parse_subject(entry.reference.as_bytes());
         let kind = match (&subject, entry.mark) {
             (Some(Subject::Session(_)), _) => "session",
@@ -1705,6 +1710,8 @@ impl ApiServer {
             ("confidence", confidence),
             ("coverage", coverage),
             ("in_progress", Json::Bool(in_progress)),
+            // Where Amber recorded the entry's changes, not where anyone says they belong.
+            ("branches", json::list(branches.iter().map(|it| Json::Text(path_text(it))).collect())),
             ("lines", texts(&entry.lines)),
             ("actions", json::list(actions.iter().map(|it| json::text(it)).collect())),
         ])
@@ -1724,17 +1731,21 @@ impl ApiServer {
         let workspace = workspace_json(&entry);
         let (entries, proposals) = match View::load(&target) {
             Ok(index) => {
-                let mut entries = index.timeline(apart, since, now);
-                entries.sort_by(|x, y| y.time_ns.cmp(&x.time_ns));
+                let mut entries = index.timeline_branches(apart, since, now);
+                entries.sort_by(|x, y| y.0.time_ns.cmp(&x.0.time_ns));
                 let chosen = filter.participants(&index, &target, apart, now)?;
                 let mut kept: Vec<Json> = Vec::new();
-                for entry in &entries {
+                for (entry, branches) in &entries {
                     if kept.len() >= limit {
                         break;
                     }
+                    // The filter only selects: an entry on two branches is listed whole.
+                    if filter.branch.as_ref().map(|wanted| !branches.contains(wanted)).unwrap_or(false) {
+                        continue;
+                    }
                     let facts = facts_of(&index, entry, apart, now);
                     if filter.keeps(&index, entry, &facts, chosen.as_ref()) {
-                        kept.push(self.entry_json(&index, entry, &facts));
+                        kept.push(self.entry_json(&index, entry, &facts, branches));
                     }
                 }
                 let entries = kept;
@@ -2050,6 +2061,8 @@ impl ApiServer {
             ("outside", Json::Bool(change.external)),
             ("held", Json::Bool(held)),
             ("renamed_from", maybe_text(change.source.as_ref().map(|it| path_text(it)))),
+            // For a change found outside the mount, the branch when it was found.
+            ("branch", maybe_text(change.branch.as_ref().map(|it| path_text(it)))),
         ])
     }
 
@@ -2568,11 +2581,16 @@ impl ApiServer {
         let live = client::live(&target);
         let mut applications: Vec<Json> = Vec::new();
         let mut recent = [0i64; 3];
+        let mut branches: Vec<Json> = Vec::new();
         let (mut logical, mut physical) = (0u64, 0u64);
         let mut root: Option<Vec<u8>> = live.as_ref().map(|it| it.mountpoint.clone()).or(Some(entry.backing.clone()));
         match View::load(&target) {
             Ok(index) => {
                 root = cli_restore::root_of(&target, live.as_ref(), &index).ok().or(root);
+                branches = index.branches().iter().map(|it| Json::Text(path_text(it))).collect();
+                // The index keeps an integration as connected until the next mount, so only a
+                // daemon that answers makes it so.
+                let serving = live.is_some();
                 let mut seen = crate::participants::participants(&index, &entry.name, apart, now);
                 seen.retain(|it| it.last_seen >= since);
                 seen.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
@@ -2581,14 +2599,14 @@ impl ApiServer {
                     let label = participant.application_id.as_ref().map(|it| text::display(it)).unwrap_or("no writer observed".to_string());
                     let registered = crate::participants::method_words(participant.attribution_method) == "registered integration";
                     let connected = match participant.session_id.and_then(|id| index.session(id)).and_then(|it| it.adapter) {
-                        Some(adapter) if registered => Json::Bool(index.adapters.iter().any(|it| it.id == adapter && it.connected)),
+                        Some(adapter) if registered => Json::Bool(serving && index.adapters.iter().any(|it| it.id == adapter && it.connected)),
                         _ if registered => Json::Bool(false),
                         _ => Json::Null,
                     };
                     labels.push(label.clone());
                     applications.push(json::map(vec![("label", Json::Text(label)), ("connected", connected), ("last_seen", time_json(participant.last_seen, self.offset))]));
                 }
-                for adapter in index.adapters.iter().filter(|it| it.connected) {
+                for adapter in index.adapters.iter().filter(|it| it.connected && serving) {
                     let label = text::display(&adapter.name);
                     if !labels.contains(&label) {
                         labels.push(label.clone());
@@ -2651,6 +2669,7 @@ impl ApiServer {
         }
         Ok(json::map(vec![
             ("workspace", workspace),
+            ("branches", json::list(branches)),
             ("applications", json::list(applications)),
             ("recent", json::map(vec![
                 ("since", time_json(since, self.offset)),
@@ -2870,6 +2889,7 @@ impl ApiServer {
 
     fn integrations_list(&mut self, params: &Params) -> Answer {
         let (target, _) = workspace_of(params)?;
+        let serving = client::live(&target).is_some();
         let index = load(&target)?;
         let integrations: Vec<Json> = index
             .adapters
@@ -2881,7 +2901,8 @@ impl ApiServer {
                     ("id", whole(it.id)),
                     ("name", Json::Text(text::display(&it.name))),
                     ("capabilities", json::list(capabilities)),
-                    ("connected", Json::Bool(it.connected)),
+                    // The index keeps it as connected until the next mount: only a daemon that answers makes it so.
+                    ("connected", Json::Bool(it.connected && serving)),
                     ("verified", Json::Bool(it.verified)),
                 ])
             })
