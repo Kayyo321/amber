@@ -21,6 +21,7 @@ pub ruleset default_tactic = (auto, with_elements, elements, lengths, append-nil
 
 pub sys-poll_two-poll-requires-clause-buffer_1_form {𝓁} : sys-poll_two-poll-requires-clause-buffer_1_form-goal {𝓁}
 sys-poll_two-poll-requires-clause-buffer_1_form known = next_entry (next_entry no_entries)
+
 pub sys-wait_writable-poll-requires-clause-buffer_1_form {𝓁} : sys-wait_writable-poll-requires-clause-buffer_1_form-goal {𝓁}
 sys-wait_writable-poll-requires-clause-buffer_1_form known = next_entry no_entries
 

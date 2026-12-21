@@ -2,7 +2,7 @@
 # Offline checks. Run as a normal user so the unreadable directory fails with EACCES.
 set -eu
 python3 - "$1" <<'PY'
-import json, os, re, sqlite3, subprocess, sys, tempfile
+import json, os, re, sqlite3, subprocess, sys, tempfile, time
 from pathlib import Path
 
 binary = Path(sys.argv[1]).resolve(strict=True)
@@ -38,6 +38,30 @@ with tempfile.TemporaryDirectory(prefix="amber-regression-") as tmp:
 
     def token():
         return re.search(r"--yes (\w+)", amber("forget", "a"))[1]
+
+    # Hold the same read lock a status query takes during the first mount.
+    repo = home / "starting"
+    repo.mkdir()
+    db = workspace("starting")
+    db.parent.mkdir(mode=0o700)
+    reader = sqlite3.connect(db)
+    reader.execute("BEGIN")
+    reader.execute("SELECT 1 FROM sqlite_schema").fetchall()
+    writer = subprocess.Popen([binary,"checkpoint","create"], cwd=repo, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        for _ in range(100):
+            if (db.parent / "lock").exists():
+                break
+            time.sleep(.01)
+        time.sleep(.1)
+        assert writer.poll() is None, writer.communicate()
+    finally:
+        reader.close()
+    output = writer.communicate(timeout=10)
+    assert writer.returncode == 0 and b"checkpoint:" in output[0], output
+    assert query("PRAGMA journal_mode") == [("wal",)]
+    print("ok first startup tolerates a concurrent status reader")
 
     repo = home / "first"
     repo.mkdir()

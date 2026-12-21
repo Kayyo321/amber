@@ -174,6 +174,8 @@ Store names as BLOB, not as UTF-8 text: Linux names are byte strings except for 
 
 ### Format 2
 
+On startup Amber waits up to one second for readers to release the index while enabling WAL. Normal filesystem operations retain fail-fast locking.
+
 Format 2 adds the records below. A writable open upgrades format 1 in one transaction and says so; format 1 readers refuse format 2.
 
 | Record | What it holds |
@@ -481,7 +483,7 @@ Virtual trees `by-time/`, `by-file/`, `deleted/`, `by-proc/`. Virtual inode tags
 **M4 — Retention, GC, proved core.**  
 Tiered retention, mark-and-sweep planner, grace window, `amber status` / `amber gc`. `--proved` build of the verified core on x86-64 Linux.
 
-**Review and guarded restoration (the GUI-first amendment).**  
+**Review and guarded restoration (the GUI-first amendment).**
 Format 2, protocol 2, the planner crate with its proofs, workspace registration and the login service, reconcile, sessions, checkpoints, the status timeline, undo, restore, experiments, integrations and the MCP server, privacy and coverage commands. Against the amendment's own milestones: its M1, M2 and M4 to M7 are implemented as commands, and M9's results, last-passing checkpoints and experiment comparison are too. Its M3 is the graphical client in `gui/`, over `amber client`; its acceptance scenario runs through that client against real mounts (`gui/tests/acceptance.rs`). Its M8 is covered as sections 11 and 12 say: single revisions are undone by guarded inverse merges, and edits that share a process aren't separated and need review. [Application compatibility](compatibility.md) holds the observed matrix; graphical AI editors, remote hosts and network filesystems are untested there.
 
 ### Release gates

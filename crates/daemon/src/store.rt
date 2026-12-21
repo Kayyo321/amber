@@ -473,12 +473,16 @@ impl Store {
         }
         let db = Db::open(&path, true).map_err(|error| format!("can't open amber.db (SQLite error {})", error.0))?;
 
+        // The GUI can inspect the new, empty index while this connection changes
+        // its journal mode. Let a short-lived reader finish before taking EXCLUSIVE.
+        // Restore fail-fast locking before serving filesystem operations.
+        db.exec("PRAGMA busy_timeout=1000").map_err(|_| "can't set the WAL startup timeout")?;
         let mode = db.query("PRAGMA journal_mode=WAL", &[], 1).map_err(|_| "can't set WAL mode".to_string())?;
         let is_wal = mode.first().and_then(|row| blob_at(row, 0)).map(|it| it.eq_ignore_ascii_case(b"wal")).unwrap_or(false);
         if !is_wal {
             return Err("amber.db isn't in WAL mode, which Amber needs".to_string());
         }
-        db.exec("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;").map_err(|_| "can't set amber.db's pragmas".to_string())?;
+        db.exec("PRAGMA busy_timeout=0; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;").map_err(|_| "can't set amber.db's pragmas".to_string())?;
         let mut store = Store { db, state_fd, temps: 0, format: found, head: None };
         if new {
             store.transaction(|store| {
