@@ -1,0 +1,24 @@
+[package]
+name = "amber-gui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+description = "Graphical client for Amber, speaking the client protocol of `amber client`"
+publish = false
+
+[[bin]]
+name = "amber-gui"
+path = "src/main.rs"
+
+[lib]
+name = "amber_gui"
+path = "src/lib.rs"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "x11", "wayland"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+egui_kittest = "0.38.1"
