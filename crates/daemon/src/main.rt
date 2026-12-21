@@ -19,6 +19,7 @@ mod control;
 mod experiment;
 mod fs;
 mod history;
+mod adapter;
 mod mcp;
 mod mounting;
 mod ops;

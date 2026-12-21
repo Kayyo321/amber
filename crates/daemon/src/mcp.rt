@@ -1,12 +1,1238 @@
 //! Integrations: adapter registration, lifecycle notifications and the MCP server.
+//!
+//! `amber mcp` is a Model Context Protocol server on standard input and output: JSON-RPC 2.0, one
+//! message on each line. Its read tools show what the workspace's index holds, mounted or not. Its
+//! controlled tools go to the mounted workspace's daemon as a registered integration: they start
+//! and end a session, report a result, ask for a checkpoint and propose a restoration.
+//!
+//! No tool applies a restoration, deletes or edits history, or changes a setting. A proposal is
+//! recorded for the user, who reviews and applies it at Amber's own interface.
+//!
+//! Whatever a tool's text takes from the index or from a file goes through `text::display`, and
+//! `json::write` keeps each message on one line. The integration's token stays in this process.
 
 #![dialect(Rust)]
 
+use amber_plan::coverage::Protection;
+use amber_review::activity::{self, Change, State, What};
+use amber_review::protocol::{self, Command};
+use amber_review::{diff, text, when};
+use amber_term::json::{self, Json};
+use amber_term::render::Entry;
+
+use crate::adapter;
+use crate::client::{self, Args, Target};
+use crate::ops;
+use crate::records;
+use crate::sys;
+use crate::view::{self, Subject, View};
+
 /// This family's lines of `amber`'s usage.
-pub const USAGE: &str = "";
+pub const USAGE: &str = "  amber adapter register NAME [--capabilities LIST]
+  amber adapter list
+  amber adapter disconnect --token T
+  amber notify task-started --token T --name NAME [--task TEXT] [--pid PID]
+  amber notify task-completed --token T --session REF
+  amber notify task-failed --token T --session REF
+  amber notify test-result --token T (--pass | --fail) [--name TEXT] [--summary TEXT] [--session REF]
+  amber notify benchmark-result --token T --name TEXT --value TEXT [--summary TEXT] [--session REF]
+  amber notify checkpoint --token T [NAME]
+  amber notify propose-restore --token T REF [--note TEXT]
+  amber mcp [--workspace NAME | --state DIR]";
 
 /// Runs `command` if it is one of this family's, and returns its exit status.
 pub fn run(command: &[u8], args: &[Vec<u8>]) -> Option<u8> {
-    let _ = (command, args);
-    None
+    match command {
+        b"mcp" => Some(serve(args)),
+        _ => adapter::run(command, args),
+    }
+}
+
+/// The longest line that is read. A longer one is a parse error.
+const MAX_LINE: usize = json::MAX_BYTES;
+
+/// The protocol revisions that this server speaks, and the one it offers a client that asks for
+/// another.
+const VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
+const LATEST: &str = "2025-06-18";
+
+const PARSE_ERROR: i64 = -32700;
+const INVALID_REQUEST: i64 = -32600;
+const METHOD_NOT_FOUND: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
+const NOT_INITIALIZED: i64 = -32002;
+
+/// How many timeline entries or revisions a tool lists if it isn't told, and at most.
+const DEFAULT_LIMIT: i64 = 20;
+const MAX_LIMIT: i64 = 500;
+
+/// The most files that a session's facts list.
+const MAX_FILES: usize = 500;
+
+/// The most text of a difference or a preview in one result.
+const MAX_RESULT: usize = 256 << 10;
+
+const INSTRUCTIONS: &str = "Amber records every change made through this workspace's mount. The read tools \
+(amber_status, amber_activity, amber_session, amber_diff, amber_file_history, amber_restore_preview) change nothing and work whether or not \
+the workspace is mounted. Call amber_task_started when you begin a task and amber_task_finished when it ends, so that Amber can tie your \
+changes to a session. Nothing here can apply a restoration: amber_restore_propose records a proposal, which only the user can review and \
+apply, at Amber's own interface.";
+
+/// What a tool takes for one argument.
+enum Kind {
+    /// A string of at most this many bytes.
+    Text(usize),
+    /// A whole number from 1 to this.
+    Count(i64),
+    Flag,
+    /// One of these strings.
+    Choice(Vec<&'static str>),
+}
+
+struct Param {
+    name: &'static str,
+    kind: Kind,
+    required: bool,
+    about: &'static str,
+}
+
+struct Tool {
+    name: &'static str,
+    about: &'static str,
+    params: Vec<Param>,
+}
+
+fn param(name: &'static str, kind: Kind, required: bool, about: &'static str) -> Param {
+    Param { name, kind, required, about }
+}
+
+/// Every tool. None applies a restoration, deletes or edits what history holds, or changes a
+/// setting: an integration reads, reports and proposes.
+fn tools() -> Vec<Tool> {
+    let reference = "A session such as s4 or an automatic group such as g120, as amber_activity lists them.";
+    vec![
+        Tool {
+            name: "amber_status",
+            about: "Read-only. Whether Amber is recording changes in this workspace now (protected, degraded or not protected, with the \
+                    reasons), and the newest entries of its timeline. An entry's reference, such as s4, g120 or c7, is what the other tools \
+                    take. Works whether or not the workspace is mounted.",
+            params: Vec::new(),
+        },
+        Tool {
+            name: "amber_activity",
+            about: "Read-only. The workspace's timeline, newest first: sessions, automatic groups of changes by observed process name, \
+                    checkpoints, restorations, reported results, changes found outside the mount and history gaps. A process name is a \
+                    label that Amber observed, never proof of who made a change.",
+            params: vec![
+                param(
+                    "since",
+                    Kind::Text(64),
+                    false,
+                    "Leave out what is older: -15m, -2h or -1d for that long ago, HH:MM for today, YYYY-MM-DD, YYYY-MM-DDTHH:MM, or @SECONDS of Unix time.",
+                ),
+                param("limit", Kind::Count(MAX_LIMIT), false, "The most entries to list. 20 if left out, at most 500."),
+            ],
+        },
+        Tool {
+            name: "amber_session",
+            about: "Read-only. What Amber knows about one session or automatic group: how confident its attribution is, its coverage and \
+                    why that may be partial, a summary, and what each file held before and after (created, deleted or modified).",
+            params: vec![param("ref", Kind::Text(32), true, reference)],
+        },
+        Tool {
+            name: "amber_diff",
+            about: "Read-only. The unified diff of one file across a session or group: from what the file held before its first change \
+                    there to what it held after its last. Says so plainly when a side is unknown, binary, too large or no longer in history.",
+            params: vec![
+                param("ref", Kind::Text(32), true, reference),
+                param("path", Kind::Text(4096), true, "The file, relative to the workspace's root, as amber_session lists it."),
+            ],
+        },
+        Tool {
+            name: "amber_file_history",
+            about: "Read-only. The recorded revisions of one path, newest first, each with what Amber can honestly say of its writer: \
+                    `process NAME (observed)`, `session sN`, `restoration rN`, `outside the mount` or `unknown`.",
+            params: vec![
+                param("path", Kind::Text(4096), true, "The file, relative to the workspace's root."),
+                param("limit", Kind::Count(MAX_LIMIT), false, "The most revisions to list. 20 if left out, at most 500."),
+            ],
+        },
+        Tool {
+            name: "amber_restore_preview",
+            about: "Read-only. What undoing a session or group, or restoring a checkpoint, would change, as the user sees it before \
+                    applying. It changes nothing, and no tool of this server applies it.",
+            params: vec![param("ref", Kind::Text(32), true, "A session such as s4, a group such as g120 or a checkpoint such as c7.")],
+        },
+        Tool {
+            name: "amber_task_started",
+            about: "Tells Amber that a task starts now, and returns the new session's reference. It registers the session with the PID of \
+                    the application that launched this MCP server: from this moment until the session ends, Amber's daemon ties every \
+                    change made through the mount by that process and its descendants to the session, and only such a session's \
+                    attribution is called confirmed. Changes made by processes outside that process tree, for example in a container or \
+                    over SSH, are not tied to it, and neither are changes made before this call. One session is open per server: starting \
+                    another ends the previous one as completed. Needs the workspace mounted.",
+            params: vec![
+                param("name", Kind::Text(adapter::MAX_NAME), true, "A short name for the task, at most 200 bytes."),
+                param("task", Kind::Text(adapter::MAX_TEXT), false, "What the task is, at most 4096 bytes."),
+            ],
+        },
+        Tool {
+            name: "amber_task_finished",
+            about: "Ends the session that amber_task_started began: as completed, or as failed. Needs the workspace mounted.",
+            params: vec![param("failed", Kind::Flag, false, "true if the task failed. Completed if left out.")],
+        },
+        Tool {
+            name: "amber_checkpoint_request",
+            about: "Asks Amber to record a checkpoint of the workspace's tracked files as they are now, which the user can compare with \
+                    or restore later. The result says whether the checkpoint holds every file. Needs the workspace mounted.",
+            params: vec![param("name", Kind::Text(adapter::MAX_NAME), false, "A name for the checkpoint, at most 200 bytes.")],
+        },
+        Tool {
+            name: "amber_report_result",
+            about: "Reports the result of a test run or of a benchmark. Amber shows it on the timeline as this integration's report, tied \
+                    to the open session if there is one. Needs the workspace mounted.",
+            params: vec![
+                param("kind", Kind::Choice(vec!["tests", "benchmark"]), true, "What ran."),
+                param("passed", Kind::Flag, false, "Whether it passed. Leave out if it says neither."),
+                param("name", Kind::Text(adapter::MAX_NAME), false, "Which tests or which benchmark, at most 200 bytes."),
+                param("value", Kind::Text(adapter::MAX_NAME), false, "A benchmark's figure with its unit, such as 12.4 ms, at most 200 bytes."),
+                param("summary", Kind::Text(adapter::MAX_TEXT), false, "One or two lines of what happened, at most 4096 bytes."),
+            ],
+        },
+        Tool {
+            name: "amber_restore_propose",
+            about: "Proposes that the user undo a session or group, or restore a checkpoint. It changes no file: it records a proposal, \
+                    which only the user can review and apply, at Amber's own interface. Needs the workspace mounted.",
+            params: vec![
+                param("ref", Kind::Text(32), true, "A session such as s4, a group such as g120 or a checkpoint such as c7."),
+                param("note", Kind::Text(adapter::MAX_TEXT), false, "Why, for the user to read, at most 4096 bytes."),
+            ],
+        },
+    ]
+}
+
+/// A tool's arguments as a JSON Schema.
+fn schema(tool: &Tool) -> Json {
+    let mut properties: Vec<(String, Json)> = Vec::new();
+    let mut required: Vec<Json> = Vec::new();
+    for param in &tool.params {
+        let mut members = Vec::new();
+        match &param.kind {
+            Kind::Text(_) => members.push(("type", json::text("string"))),
+            Kind::Count(most) => {
+                members.push(("type", json::text("integer")));
+                members.push(("minimum", json::int(1)));
+                members.push(("maximum", json::int(*most)));
+            }
+            Kind::Flag => members.push(("type", json::text("boolean"))),
+            Kind::Choice(choices) => {
+                members.push(("type", json::text("string")));
+                members.push(("enum", json::list(choices.iter().map(|it| json::text(it)).collect())));
+            }
+        }
+        members.push(("description", json::text(param.about)));
+        properties.push((param.name.to_string(), json::map(members)));
+        if param.required {
+            required.push(json::text(param.name));
+        }
+    }
+    json::map(vec![
+        ("type", json::text("object")),
+        ("properties", Json::Map(properties)),
+        ("required", json::list(required)),
+        ("additionalProperties", Json::Bool(false)),
+    ])
+}
+
+/// The tools that only read. Every other one adds a record with the daemon, and none changes or
+/// removes a file or anything that history holds.
+const READ_ONLY: [&str; 6] = ["amber_status", "amber_activity", "amber_session", "amber_diff", "amber_file_history", "amber_restore_preview"];
+
+fn tool_list() -> Json {
+    let mut out = Vec::new();
+    for tool in tools() {
+        let mut hints = vec![("readOnlyHint", Json::Bool(READ_ONLY.contains(&tool.name)))];
+        if !READ_ONLY.contains(&tool.name) {
+            hints.push(("destructiveHint", Json::Bool(false)));
+        }
+        hints.push(("openWorldHint", Json::Bool(false)));
+        out.push(json::map(vec![
+            ("name", json::text(tool.name)),
+            ("description", json::text(tool.about)),
+            ("inputSchema", schema(&tool)),
+            ("annotations", json::map(hints)),
+        ]));
+    }
+    json::map(vec![("tools", json::list(out))])
+}
+
+/// A string from another program, cut to at most `most` bytes for a message.
+fn shown(word: &str, most: usize) -> String {
+    let mut end = word.len().min(most);
+    while !word.is_char_boundary(end) {
+        end -= 1;
+    }
+    text::display(word[..end].as_bytes())
+}
+
+/// Why `arguments` aren't what `tool` takes, if they aren't: a name that it doesn't have, a value
+/// of another type or out of range, or a required one left out.
+fn check_arguments(tool: &Tool, arguments: &[(String, Json)]) -> Result<(), String> {
+    for (key, value) in arguments {
+        let param = match tool.params.iter().find(|it| it.name == key.as_str()) {
+            Some(param) => param,
+            None => return Err(format!("{} takes no argument named {}", tool.name, shown(key, 64))),
+        };
+        match (&param.kind, value) {
+            (Kind::Text(most), Json::Text(word)) => {
+                if word.len() > *most {
+                    return Err(format!("{} is {} bytes, and at most {} are taken", param.name, word.len(), most));
+                }
+                if param.required && word.is_empty() {
+                    return Err(format!("{} is empty", param.name));
+                }
+            }
+            (Kind::Text(_), _) => return Err(format!("{} has to be a string", param.name)),
+            (Kind::Count(most), Json::Int(number)) => {
+                if *number < 1 || *number > *most {
+                    return Err(format!("{} has to be from 1 to {}", param.name, most));
+                }
+            }
+            (Kind::Count(_), _) => return Err(format!("{} has to be a whole number", param.name)),
+            (Kind::Flag, Json::Bool(_)) => {}
+            (Kind::Flag, _) => return Err(format!("{} has to be true or false", param.name)),
+            (Kind::Choice(choices), Json::Text(word)) => {
+                if !choices.iter().any(|it| *it == word.as_str()) {
+                    return Err(format!("{} has to be one of: {}", param.name, choices.join(", ")));
+                }
+            }
+            (Kind::Choice(choices), _) => return Err(format!("{} has to be one of: {}", param.name, choices.join(", "))),
+        }
+    }
+    for param in &tool.params {
+        if param.required && !arguments.iter().any(|(key, _)| key.as_str() == param.name) {
+            return Err(format!("{} needs the argument {}", tool.name, param.name));
+        }
+    }
+    Ok(())
+}
+
+/// The checked arguments of one call.
+struct Given<'a> {
+    arguments: &'a Json,
+}
+
+impl<'a> Given<'a> {
+    fn word(&self, name: &str) -> Option<&'a str> {
+        self.arguments.get(name).and_then(|it| it.as_str())
+    }
+
+    /// A string's bytes, or none if it was left out.
+    fn bytes(&self, name: &str) -> Vec<u8> {
+        self.word(name).unwrap_or("").as_bytes().to_vec()
+    }
+
+    fn count(&self, name: &str) -> Option<i64> {
+        self.arguments.get(name).and_then(|it| it.as_int())
+    }
+
+    fn flag(&self, name: &str) -> Option<bool> {
+        self.arguments.get(name).and_then(|it| it.as_bool())
+    }
+}
+
+fn response(id: Json, result: Json) -> Json {
+    json::map(vec![("jsonrpc", json::text("2.0")), ("id", id), ("result", result)])
+}
+
+fn failure(id: Json, code: i64, message: &str) -> Json {
+    json::map(vec![
+        ("jsonrpc", json::text("2.0")),
+        ("id", id),
+        ("error", json::map(vec![("code", json::int(code)), ("message", json::text(message))])),
+    ])
+}
+
+/// A tool's result. One that failed is still a result, so that the model reads why.
+fn tool_result(text: &str, is_error: bool) -> Json {
+    json::map(vec![
+        ("content", json::list(vec![json::map(vec![("type", json::text("text")), ("text", json::text(text))])])),
+        ("isError", Json::Bool(is_error)),
+    ])
+}
+
+/// Text that another part of Amber made, with anything that isn't printable escaped. Lines stay
+/// lines and a tab stays a tab.
+fn clean(text: &str) -> String {
+    let lines: Vec<String> = text.split('\n').map(|line| text::display_line(line.as_bytes())).collect();
+    lines.join("\n")
+}
+
+/// `text` cut at the end of a line to at most `most` bytes, with a line that says so.
+fn capped(mut text: String, most: usize, what: &str) -> String {
+    if text.len() <= most {
+        return text;
+    }
+    let whole = text.len();
+    let mut end = most;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    if let Some(at) = text[..end].rfind('\n') {
+        end = at + 1;
+    }
+    text.truncate(end);
+    text.push_str(&format!("... {} cut here: {} of its {} bytes are shown\n", what, end, whole));
+    text
+}
+
+/// What the daemon said when it refused, without the `amber:` that starts its lines.
+fn refusal(lines: &[Vec<u8>]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for line in lines {
+        let line = match line.strip_prefix(b"amber: ") {
+            Some(rest) => rest,
+            None => line.as_slice(),
+        };
+        out.push(text::display_line(line));
+    }
+    if out.is_empty() { "the daemon refused the request".to_string() } else { out.join("\n") }
+}
+
+/// Whether the daemon no longer serves a token: it doesn't know it, or its integration was
+/// disconnected, as every one is when the workspace is mounted again. This server declares every
+/// capability that its tools use, so the second refusal means the disconnection.
+fn is_stale(lines: &[Vec<u8>]) -> bool {
+    let has = |line: &[u8], part: &[u8]| line.windows(part.len()).any(|it| it == part);
+    lines.iter().any(|line| has(line, b"no integration is registered with that token") || has(line, b"is disconnected, or didn't declare"))
+}
+
+fn state_word(state: State) -> String {
+    match state {
+        State::Unknown => "unknown".to_string(),
+        State::Absent => "absent".to_string(),
+        State::Present(digest) => String::from_utf8_lossy(&text::hex(&digest[..6])).to_string(),
+    }
+}
+
+/// What a session or a group did to a file, from its two ends.
+fn change_word(before: State, after: State) -> &'static str {
+    match (before, after) {
+        (State::Absent, State::Present(_)) => "created",
+        (State::Present(_), State::Absent) => "deleted",
+        (State::Present(was), State::Present(is)) if was == is => "unchanged",
+        (State::Present(_), State::Present(_)) => "modified",
+        (State::Absent, State::Absent) => "unchanged",
+        (State::Unknown, State::Absent) => "deleted",
+        (State::Unknown, State::Present(_)) => "changed",
+        (_, State::Unknown) => "changed",
+    }
+}
+
+/// What Amber can say of who wrote a revision. A process name is what procfs gave: an observation.
+fn writer(index: &View, change: &Change) -> String {
+    if let Some(id) = change.restore {
+        return format!("restoration r{}", id);
+    }
+    if change.external {
+        return "outside the mount".to_string();
+    }
+    let session = match change.session {
+        Some(id) if index.session(id).is_some() => Some(id),
+        _ => None,
+    };
+    match (session, &change.comm) {
+        (Some(id), Some(comm)) => format!("session s{}, process {} (observed)", id, text::display(comm)),
+        (Some(id), None) => format!("session s{}", id),
+        (None, Some(comm)) => format!("process {} (observed)", text::display(comm)),
+        (None, None) => "unknown".to_string(),
+    }
+}
+
+fn what_word(change: &Change) -> String {
+    match change.what {
+        What::Captured => "saved".to_string(),
+        What::Preimaged => "its contents before a change".to_string(),
+        What::Deleted => "deleted".to_string(),
+        What::Departed => "renamed away".to_string(),
+        What::Arrived => match &change.source {
+            Some(source) => format!("renamed here from {}", text::display(source)),
+            None => "renamed here".to_string(),
+        },
+        What::Overwritten => "its contents before a rename replaced them".to_string(),
+        What::Truncated => "truncated".to_string(),
+    }
+}
+
+fn entry_text(out: &mut String, entry: &Entry, offset: i64) {
+    let reference = if entry.reference.is_empty() { "-".to_string() } else { clean(&entry.reference) };
+    let who = if entry.who.is_empty() { "-".to_string() } else { text::display(&entry.who) };
+    out.push_str(&format!("{}  {}  {}  {}\n", reference, View::stamp(entry.time_ns, offset), who, text::display(&entry.title)));
+    for line in &entry.lines {
+        out.push_str(&format!("    {}\n", clean(line)));
+    }
+}
+
+/// The newest `limit` entries, newest first, and how many older ones are left out.
+fn newest(mut entries: Vec<Entry>, limit: usize) -> (Vec<Entry>, usize) {
+    entries.sort_by(|x, y| y.time_ns.cmp(&x.time_ns));
+    let more = entries.len().saturating_sub(limit);
+    entries.truncate(limit);
+    (entries, more)
+}
+
+const ENTRY_COLUMNS: &str = "reference  time  who (a label)  title, then its details";
+
+/// Why a controlled tool didn't do what it was asked.
+enum Trouble {
+    /// The daemon no longer serves this server's token.
+    Stale,
+    Refused(String),
+}
+
+struct Server {
+    args: Args,
+    /// The UTC offset that times are read and shown in.
+    offset: i64,
+    /// The workspace, once it has been found.
+    target: Option<Target>,
+    initialized: bool,
+    /// The name that the client gave for itself: a label for the integration.
+    client: Vec<u8>,
+    /// The process that started this one, which is the application that speaks to it.
+    launcher: u32,
+    /// The token of this server's registration with the daemon. It never leaves this process
+    /// but to the daemon.
+    token: Option<Vec<u8>>,
+    /// The mount that the registration was made with.
+    epoch: Option<u64>,
+    /// The session that `amber_task_started` began and nothing has ended.
+    session: Option<u64>,
+    /// A session that was open when the registration was lost. The daemon closed it.
+    lost: Option<u64>,
+}
+
+impl Server {
+    fn target(&mut self) -> Result<Target, String> {
+        if let Some(target) = &self.target {
+            return Ok(target.clone());
+        }
+        let target = client::resolve(&self.args, None)?;
+        self.target = Some(target.clone());
+        Ok(target)
+    }
+
+    fn apart(target: &Target) -> bool {
+        target.entry.as_ref().map(|it| it.parent.is_some()).unwrap_or(false)
+    }
+
+    fn zone(&self) -> String {
+        format!("times are in {}", when::zone(self.offset))
+    }
+
+    /// Answers one line. Nothing for a blank line, a notification, or a response to a request that
+    /// this server never sent.
+    fn line(&mut self, line: &[u8]) -> Option<Json> {
+        let blank = |byte: &u8| matches!(*byte, b' ' | b'\t' | b'\r');
+        if line.iter().all(blank) {
+            return None;
+        }
+        let message = match json::parse(line) {
+            Some(message) => message,
+            None => return Some(failure(Json::Null, PARSE_ERROR, "parse error: the line isn't one JSON value")),
+        };
+        if message.as_map().is_none() {
+            return Some(failure(Json::Null, INVALID_REQUEST, "invalid request: a message is one JSON object"));
+        }
+        let id = match message.get("id") {
+            None => None,
+            Some(Json::Text(_)) | Some(Json::Int(_)) | Some(Json::Number(_)) => message.get("id").cloned(),
+            Some(_) => return Some(failure(Json::Null, INVALID_REQUEST, "invalid request: id has to be a string or a number")),
+        };
+        let reply_to = id.clone().unwrap_or(Json::Null);
+        if message.get("jsonrpc").and_then(|it| it.as_str()) != Some("2.0") {
+            return Some(failure(reply_to, INVALID_REQUEST, "invalid request: jsonrpc has to be \"2.0\""));
+        }
+        let method = match message.get("method") {
+            Some(Json::Text(method)) => method.clone(),
+            Some(_) => return Some(failure(reply_to, INVALID_REQUEST, "invalid request: method has to be a string")),
+            // A response. This server sends no request, so it awaits none.
+            None if message.get("result").is_some() || message.get("error").is_some() => return None,
+            None => return Some(failure(reply_to, INVALID_REQUEST, "invalid request: no method")),
+        };
+        // A notification gets no answer, whatever it is.
+        let id = id?;
+        Some(self.request(id, &method, message.get("params")))
+    }
+
+    fn request(&mut self, id: Json, method: &str, params: Option<&Json>) -> Json {
+        match method {
+            "ping" => response(id, json::map(Vec::new())),
+            "initialize" => self.initialize(id, params),
+            _ if !self.initialized => failure(id, NOT_INITIALIZED, "the server isn't initialized: send initialize first"),
+            "tools/list" => response(id, tool_list()),
+            "tools/call" => self.call(id, params),
+            _ => failure(id, METHOD_NOT_FOUND, &format!("method not found: {}", shown(method, 64))),
+        }
+    }
+
+    fn initialize(&mut self, id: Json, params: Option<&Json>) -> Json {
+        let params = match params {
+            Some(params) if params.as_map().is_some() => Some(params),
+            Some(_) => return failure(id, INVALID_PARAMS, "invalid params: initialize takes an object"),
+            None => None,
+        };
+        let asked = params.and_then(|it| it.get("protocolVersion"));
+        let version = match asked {
+            Some(Json::Text(version)) => match VERSIONS.iter().find(|it| **it == version.as_str()) {
+                Some(known) => *known,
+                None => LATEST,
+            },
+            Some(_) => return failure(id, INVALID_PARAMS, "invalid params: protocolVersion has to be a string"),
+            None => LATEST,
+        };
+        // The client's name labels the integration. The daemon takes at most 100 bytes of it.
+        // Once this server has registered, it keeps the name that it registered with.
+        if self.token.is_none() {
+            let name = params.and_then(|it| it.get("clientInfo")).and_then(|it| it.get("name")).and_then(|it| it.as_str()).unwrap_or("");
+            let mut end = name.len().min(adapter::MAX_ADAPTER_NAME);
+            while !name.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.client = if end == 0 { b"mcp-client".to_vec() } else { name[..end].as_bytes().to_vec() };
+        }
+        self.initialized = true;
+        response(
+            id,
+            json::map(vec![
+                ("protocolVersion", json::text(version)),
+                ("capabilities", json::map(vec![("tools", json::map(Vec::new()))])),
+                ("serverInfo", json::map(vec![("name", json::text("amber")), ("version", json::text("1"))])),
+                ("instructions", json::text(INSTRUCTIONS)),
+            ]),
+        )
+    }
+
+    fn call(&mut self, id: Json, params: Option<&Json>) -> Json {
+        let params = match params {
+            Some(params) if params.as_map().is_some() => params,
+            _ => return failure(id, INVALID_PARAMS, "invalid params: tools/call takes an object with a name"),
+        };
+        let name = match params.get("name") {
+            Some(Json::Text(name)) => name.as_str(),
+            _ => return failure(id, INVALID_PARAMS, "invalid params: tools/call needs the tool's name as a string"),
+        };
+        let all = tools();
+        let tool = match all.iter().find(|it| it.name == name) {
+            Some(tool) => tool,
+            None => return failure(id, INVALID_PARAMS, &format!("invalid params: no tool is named {}", shown(name, 64))),
+        };
+        let none = json::map(Vec::new());
+        let arguments = match params.get("arguments") {
+            Some(arguments) => arguments,
+            None => &none,
+        };
+        let checked = match arguments.as_map() {
+            Some(members) => check_arguments(tool, members),
+            None => Err(format!("{} takes its arguments as an object", tool.name)),
+        };
+        let outcome = match checked {
+            Ok(()) => self.tool(tool.name, &Given { arguments }),
+            Err(message) => Err(message),
+        };
+        match outcome {
+            Ok(text) => response(id, tool_result(&text, false)),
+            Err(message) => response(id, tool_result(&message, true)),
+        }
+    }
+
+    fn tool(&mut self, name: &str, given: &Given) -> Result<String, String> {
+        let target = self.target()?;
+        match name {
+            "amber_status" => self.status(&target),
+            "amber_activity" => self.activity(&target, given),
+            "amber_session" => self.session_facts(&target, given),
+            "amber_diff" => self.difference(&target, given),
+            "amber_file_history" => self.file_history(&target, given),
+            "amber_restore_preview" => {
+                let subject = subject_of(given)?;
+                match crate::cli_restore::preview_text(&target, &subject) {
+                    Ok(text) => Ok(capped(clean(&text), MAX_RESULT, "the preview is")),
+                    Err(message) => Err(clean(&message)),
+                }
+            }
+            _ => self.controlled(&target, name, given),
+        }
+    }
+
+    fn status(&mut self, target: &Target) -> Result<String, String> {
+        let index = View::load(target)?;
+        let live = client::live(target);
+        let (protection, notes) = index.protection(target, live.as_ref());
+        let mut out = String::new();
+        match &target.name {
+            Some(name) => out.push_str(&format!("workspace: {}\n", text::display(name))),
+            None => out.push_str(&format!("workspace: the state directory {}\n", text::display(&target.state))),
+        }
+        out.push_str(match protection {
+            Protection::Protected => "status: protected: changes through the mount are being recorded\n",
+            Protection::Degraded => "status: degraded: a daemon answers, but something limits what history holds\n",
+            Protection::Inactive => "status: not protected: changes are not being recorded\n",
+        });
+        for note in &notes {
+            out.push_str(&format!("  reason: {}\n", clean(note)));
+        }
+        match &live {
+            Some(live) => out.push_str(&format!("mounted at: {}\n", text::display(&live.mountpoint))),
+            None => out.push_str("mounted at: nowhere\n"),
+        }
+        let (entries, more) = newest(index.timeline(Server::apart(target), i64::MIN, client::now_ns()), 10);
+        if entries.is_empty() {
+            out.push_str("timeline: nothing is recorded yet\n");
+        } else {
+            out.push_str(&format!("timeline, newest first ({}; {}):\n", ENTRY_COLUMNS, self.zone()));
+            for entry in &entries {
+                entry_text(&mut out, entry, self.offset);
+            }
+            if more > 0 {
+                out.push_str(&format!("{} older entries aren't shown; amber_activity lists them\n", more));
+            }
+        }
+        Ok(out)
+    }
+
+    fn activity(&mut self, target: &Target, given: &Given) -> Result<String, String> {
+        let now = client::now_ns();
+        let since = match given.word("since") {
+            Some(word) => match when::parse(word.as_bytes(), now, self.offset) {
+                Some(time) => time,
+                None => return Err("since isn't a time: use -15m, -2h, -1d, HH:MM, YYYY-MM-DD, YYYY-MM-DDTHH:MM or @SECONDS".to_string()),
+            },
+            None => i64::MIN,
+        };
+        let limit = given.count("limit").unwrap_or(DEFAULT_LIMIT) as usize;
+        let index = View::load(target)?;
+        let (entries, more) = newest(index.timeline(Server::apart(target), since, now), limit);
+        if entries.is_empty() {
+            return Ok(if given.word("since").is_some() { "nothing is recorded since then\n".to_string() } else { "nothing is recorded yet\n".to_string() });
+        }
+        let mut out = format!("{} entries, newest first ({}; {}):\n", entries.len(), ENTRY_COLUMNS, self.zone());
+        for entry in &entries {
+            entry_text(&mut out, entry, self.offset);
+        }
+        if more > 0 {
+            out.push_str(&format!("{} older entries aren't shown; raise limit to see them\n", more));
+        }
+        Ok(out)
+    }
+
+    fn session_facts(&mut self, target: &Target, given: &Given) -> Result<String, String> {
+        let subject = subject_of(given)?;
+        let index = View::load(target)?;
+        let selection = index.select(&subject, Server::apart(target), client::now_ns())?;
+        let name = view::subject_name(&subject);
+        let mut out = format!("{}: {}\n", name, text::display(&selection.title));
+        if let Subject::Session(id) = subject {
+            if let Some(session) = index.session(id) {
+                out.push_str(match session.kind {
+                    records::SESSION_REGISTERED => "kind: a session that an integration registered; its changes are those that the daemon tied to it\n",
+                    _ => "kind: a session over a time window; it claims nothing about who made the changes in it\n",
+                });
+                if let Some(task) = &session.task {
+                    out.push_str(&format!("task: {}\n", text::display(task)));
+                }
+                if let (records::SESSION_REGISTERED, Some(pid)) = (session.kind, session.pid) {
+                    out.push_str(&format!("tied: the changes of process {} and of what it started, as its integration registered it\n", pid));
+                }
+                out.push_str(&match (session.to_ns, session.outcome) {
+                    (None, _) => "state: in progress\n".to_string(),
+                    (Some(_), Some(records::OUTCOME_FAILED)) => "state: ended, reported as failed\n".to_string(),
+                    (Some(_), Some(_)) => "state: ended, reported as completed\n".to_string(),
+                    (Some(_), None) if session.kind == records::SESSION_REGISTERED => {
+                        "state: ended without an outcome (abandoned): its integration went away before saying that it ended\n".to_string()
+                    }
+                    (Some(_), None) => "state: ended\n".to_string(),
+                });
+            }
+        }
+        if !selection.who.is_empty() {
+            out.push_str(&format!("who: {} (a label, not an identity)\n", text::display(&selection.who)));
+        }
+        out.push_str(&format!(
+            "from: {}  to: {} ({})\n",
+            View::stamp(selection.from_ns, self.offset),
+            View::stamp(selection.to_ns, self.offset),
+            self.zone()
+        ));
+        out.push_str(&format!("attribution: {}\n", view::confidence_words(selection.confidence)));
+        out.push_str(&format!("coverage: {}\n", view::coverage_words(selection.coverage)));
+        for note in &selection.notes {
+            out.push_str(&format!("  why: {}\n", clean(note)));
+        }
+        out.push_str(&format!("summary: {}\n", clean(&index.summary(&selection.members))));
+        if let Subject::Session(id) = subject {
+            for result in index.results.iter().filter(|it| it.session == Some(id)) {
+                let kind = if result.kind == records::RESULT_TESTS { "tests" } else { "benchmark" };
+                let passed = match result.passed {
+                    Some(true) => " passed",
+                    Some(false) => " failed",
+                    None => "",
+                };
+                let mut line = format!("reported result: {}{}", kind, passed);
+                for part in [&result.name, &result.value, &result.summary] {
+                    if let Some(part) = part {
+                        line.push_str(&format!(" | {}", text::display(part)));
+                    }
+                }
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+        let files = activity::files(&index.changes, &selection.members);
+        if files.is_empty() {
+            out.push_str("files: none\n");
+            return Ok(out);
+        }
+        out.push_str("files (what it did, the path, then what the file held before and after as the start of a digest):\n");
+        for file in files.iter().take(MAX_FILES) {
+            let mut line = format!(
+                "  {}  {}  (before {}, after {}; {} {})",
+                change_word(file.before, file.after),
+                text::display(&file.path),
+                state_word(file.before),
+                state_word(file.after),
+                file.revisions,
+                if file.revisions == 1 { "revision" } else { "revisions" }
+            );
+            if let Some(source) = &file.moved_from {
+                line.push_str(&format!(" renamed from {}", text::display(source)));
+            }
+            if file.interleaved {
+                line.push_str(" [others changed it in between]");
+            }
+            if file.later > 0 {
+                line.push_str(&format!(" [changed {} times since]", file.later));
+            }
+            out.push_str(&line);
+            out.push('\n');
+        }
+        if files.len() > MAX_FILES {
+            out.push_str(&format!("  and {} more files\n", files.len() - MAX_FILES));
+        }
+        Ok(out)
+    }
+
+    fn difference(&mut self, target: &Target, given: &Given) -> Result<String, String> {
+        let subject = subject_of(given)?;
+        let path = given.word("path").unwrap_or("");
+        let index = View::load(target)?;
+        let selection = index.select(&subject, Server::apart(target), client::now_ns())?;
+        let name = view::subject_name(&subject);
+        let files = activity::files(&index.changes, &selection.members);
+        // A path that isn't UTF-8 can be named as it is shown.
+        let file = match files.iter().find(|it| it.path == path.as_bytes()).or_else(|| files.iter().find(|it| text::display(&it.path) == path)) {
+            Some(file) => file,
+            None => return Err(format!("{} changed no file at {}; amber_session lists its files", name, shown(path, 256))),
+        };
+        let shown_path = text::display(&file.path);
+        let mut out =
+            format!("{} {}: {} (attribution {})\n", name, shown_path, change_word(file.before, file.after), view::confidence_words(selection.confidence));
+        if file.interleaved {
+            out.push_str("note: others changed this file between this one's first and last change to it, so the two ends span their changes too\n");
+        }
+        if file.before == State::Unknown || file.after == State::Unknown {
+            let side = if file.before == State::Unknown { "before" } else { "after" };
+            out.push_str(&format!("no diff: what the file held {} isn't known to history\n", side));
+            return Ok(out);
+        }
+        if file.before == file.after {
+            out.push_str("no diff: it left the file as it found it\n");
+            return Ok(out);
+        }
+        let (before, after) = match (index.bytes(file.before), index.bytes(file.after)) {
+            (Some(before), Some(after)) => (before, after),
+            (before, _) => {
+                let side = if before.is_none() { "before" } else { "after" };
+                out.push_str(&format!("no diff: what the file held {} is no longer in history\n", side));
+                return Ok(out);
+            }
+        };
+        if !diff::is_text(&before) || !diff::is_text(&after) {
+            out.push_str(&format!(
+                "no diff: a side is binary, or larger than {} MiB (before: {} bytes, after: {} bytes)\n",
+                diff::MAX_TEXT >> 20,
+                before.len(),
+                after.len()
+            ));
+            return Ok(out);
+        }
+        out.push_str(&match file.before {
+            State::Absent => "--- /dev/null\n".to_string(),
+            _ => format!("--- a/{}\n", shown_path),
+        });
+        out.push_str(&match file.after {
+            State::Absent => "+++ /dev/null\n".to_string(),
+            _ => format!("+++ b/{}\n", shown_path),
+        });
+        let a = diff::lines(&before);
+        let b = diff::lines(&after);
+        let hunks = diff::hunks(&a, &b);
+        // Escaped for whatever shows it, so it is a diff to read and not a patch to apply.
+        out.push_str(&String::from_utf8_lossy(&diff::unified(&a, &b, &hunks, 3, true)));
+        Ok(capped(out, MAX_RESULT, "the diff is"))
+    }
+
+    fn file_history(&mut self, target: &Target, given: &Given) -> Result<String, String> {
+        let path = given.word("path").unwrap_or("");
+        let limit = given.count("limit").unwrap_or(DEFAULT_LIMIT) as usize;
+        let index = View::load(target)?;
+        let mut found: Vec<&Change> = index.changes.iter().filter(|it| it.path == path.as_bytes()).collect();
+        if found.is_empty() {
+            found = index.changes.iter().filter(|it| text::display(&it.path) == path).collect();
+        }
+        if found.is_empty() {
+            return Ok(format!("history holds no revision of {}\n", shown(path, 256)));
+        }
+        let total = found.len();
+        found.reverse();
+        found.truncate(limit);
+        let mut out = format!(
+            "{} of {} revisions of {}, newest first (revision  time  what it records  writer; {}):\n",
+            found.len(),
+            total,
+            text::display(&found[0].path),
+            self.zone()
+        );
+        for change in &found {
+            out.push_str(&format!("v{}  {}  {}  {}\n", change.id, View::stamp(change.time_ns, self.offset), what_word(change), writer(&index, change)));
+        }
+        Ok(out)
+    }
+
+    /// Forgets the registration that the daemon no longer serves, and the session that went
+    /// with it: the daemon closed it without an outcome.
+    fn forget(&mut self) {
+        self.token = None;
+        self.epoch = None;
+        if let Some(id) = self.session.take() {
+            self.lost = Some(id);
+        }
+    }
+
+    /// Makes sure that the workspace is mounted and that its daemon knows this server, which
+    /// registers on first use and again after the workspace was mounted anew.
+    fn attach(&mut self, target: &Target) -> Result<(), String> {
+        let live = match client::live(target) {
+            Some(live) => live,
+            None => return Err(adapter::NOT_MOUNTED.to_string()),
+        };
+        if self.token.is_some() && self.epoch != live.epoch {
+            self.forget();
+        }
+        if self.token.is_some() {
+            return Ok(());
+        }
+        let command = Command::new(b"adapter-register", &[self.client.as_slice(), adapter::DEFAULT_CAPABILITIES]);
+        let (lines, code) = adapter::request(target, &command)?;
+        if code != 0 {
+            return Err(refusal(&lines));
+        }
+        // The reply carries the token, so none of it goes any further.
+        match protocol::value_of(&lines, b"token") {
+            Some(token) if !token.is_empty() => {
+                self.token = Some(token.to_vec());
+                self.epoch = live.epoch;
+                Ok(())
+            }
+            _ => Err("the daemon registered this server without a token".to_string()),
+        }
+    }
+
+    /// Sends a request with this server's token as the word at `at`.
+    fn ask(&mut self, target: &Target, verb: &[u8], words: &[&[u8]], at: usize) -> Result<Vec<Vec<u8>>, Trouble> {
+        let token = match &self.token {
+            Some(token) => token.clone(),
+            None => return Err(Trouble::Stale),
+        };
+        let mut all: Vec<&[u8]> = words.to_vec();
+        all.insert(at, token.as_slice());
+        let (lines, code) = adapter::request(target, &Command::new(verb, &all)).map_err(Trouble::Refused)?;
+        if code == 0 {
+            return Ok(lines);
+        }
+        if code == ops::UNMOUNTED {
+            return Err(Trouble::Refused(adapter::NOT_MOUNTED.to_string()));
+        }
+        if is_stale(&lines) {
+            return Err(Trouble::Stale);
+        }
+        Err(Trouble::Refused(refusal(&lines)))
+    }
+
+    /// The tools that go to the daemon. One whose token the daemon no longer serves registers
+    /// again and runs once more, without the session that the old registration had.
+    fn controlled(&mut self, target: &Target, name: &str, given: &Given) -> Result<String, String> {
+        let mut again = false;
+        loop {
+            self.attach(target)?;
+            let outcome = match name {
+                "amber_task_started" => self.task_started(target, given),
+                "amber_task_finished" => self.task_finished(target, given),
+                "amber_checkpoint_request" => self.checkpoint(target, given),
+                "amber_report_result" => self.report(target, given),
+                "amber_restore_propose" => self.propose(target, given),
+                _ => Err(Trouble::Refused("no such tool".to_string())),
+            };
+            match outcome {
+                Ok(text) => return Ok(text),
+                Err(Trouble::Refused(message)) => return Err(message),
+                Err(Trouble::Stale) if again => return Err("the daemon doesn't serve this server's registration, even after registering again".to_string()),
+                Err(Trouble::Stale) => {
+                    self.forget();
+                    again = true;
+                }
+            }
+        }
+    }
+
+    fn task_started(&mut self, target: &Target, given: &Given) -> Result<String, Trouble> {
+        // The process tree to tie is the launching application's. If that is gone, this process
+        // has another parent now, whose tree is someone else's.
+        let launcher = self.launcher;
+        if launcher <= 1 || sys::parent_pid() != launcher {
+            return Err(Trouble::Refused("the application that launched this server is gone, so there is no process tree to tie changes to".to_string()));
+        }
+        let mut out = String::new();
+        if let Some(previous) = self.session {
+            match self.ask(target, b"session-end", &[previous.to_string().as_bytes(), b"completed"], 2) {
+                Ok(_) => out.push_str(&format!("ended the previous session s{} as completed\n", previous)),
+                Err(Trouble::Stale) => return Err(Trouble::Stale),
+                Err(Trouble::Refused(why)) => out.push_str(&format!("the previous session s{} wasn't ended here: {}\n", previous, why)),
+            }
+            self.session = None;
+        }
+        let name = given.bytes("name");
+        let task = given.bytes("task");
+        let lines = self.ask(target, b"session-register", &[name.as_slice(), task.as_slice(), launcher.to_string().as_bytes()], 0)?;
+        let id = match protocol::value_of(&lines, b"session").and_then(text::number) {
+            Some(id) => id,
+            None => return Err(Trouble::Refused("the daemon didn't say which session it began".to_string())),
+        };
+        self.session = Some(id);
+        self.lost = None;
+        out.push_str(&format!("session: s{}\n", id));
+        out.push_str(&format!(
+            "From now until this session ends, Amber ties every change made through the mount by {}, the application that launched this \
+             server, and by the processes that it starts, to s{}. Changes by processes outside that tree, for example in a container or over \
+             SSH, are not tied to it. Call amber_task_finished when the task ends.\n",
+            adapter::process_label(launcher),
+            id
+        ));
+        Ok(out)
+    }
+
+    fn task_finished(&mut self, target: &Target, given: &Given) -> Result<String, Trouble> {
+        let id = match (self.session, self.lost) {
+            (Some(id), _) => id,
+            (None, Some(lost)) => {
+                return Err(Trouble::Refused(format!(
+                    "session s{} is no longer open: the workspace was mounted anew, or this server's registration ended, and the daemon \
+                     closed the session without an outcome. Nothing was recorded now.",
+                    lost
+                )))
+            }
+            (None, None) => return Err(Trouble::Refused("no session is open; amber_task_started begins one".to_string())),
+        };
+        let outcome: &[u8] = if given.flag("failed") == Some(true) { b"failed" } else { b"completed" };
+        match self.ask(target, b"session-end", &[id.to_string().as_bytes(), outcome], 2) {
+            Ok(_) => {
+                self.session = None;
+                Ok(format!("session s{} ended as {}\n", id, String::from_utf8_lossy(outcome)))
+            }
+            Err(Trouble::Refused(why)) => {
+                // Someone else ended or removed it. It isn't this server's open session any more.
+                if why.contains("already ended") || why.contains("no such session") {
+                    self.session = None;
+                }
+                Err(Trouble::Refused(why))
+            }
+            Err(Trouble::Stale) => Err(Trouble::Stale),
+        }
+    }
+
+    fn checkpoint(&mut self, target: &Target, given: &Given) -> Result<String, Trouble> {
+        let name = given.bytes("name");
+        let lines = self.ask(target, b"checkpoint", &[b"requested", name.as_slice()], 2)?;
+        let mut out = String::new();
+        for line in &lines {
+            match protocol::value_of(std::slice::from_ref(line), b"checkpoint") {
+                Some(id) => out.push_str(&format!("checkpoint: c{}\n", text::display(id))),
+                None => out.push_str(&format!("{}\n", text::display_line(line))),
+            }
+        }
+        Ok(out)
+    }
+
+    fn report(&mut self, target: &Target, given: &Given) -> Result<String, Trouble> {
+        let kind = given.bytes("kind");
+        let passed: &[u8] = match given.flag("passed") {
+            Some(true) => b"pass",
+            Some(false) => b"fail",
+            None => b"",
+        };
+        let (name, value, summary) = (given.bytes("name"), given.bytes("value"), given.bytes("summary"));
+        let session = self.session.map(|id| id.to_string()).unwrap_or_default();
+        let words: [&[u8]; 7] = [kind.as_slice(), passed, name.as_slice(), value.as_slice(), summary.as_slice(), session.as_bytes(), b""];
+        let lines = match self.ask(target, b"result", &words, 7) {
+            Ok(lines) => lines,
+            Err(Trouble::Refused(why)) => {
+                if why.contains("no such session") {
+                    self.session = None;
+                }
+                return Err(Trouble::Refused(why));
+            }
+            Err(Trouble::Stale) => return Err(Trouble::Stale),
+        };
+        let number = text::display(protocol::value_of(&lines, b"result").unwrap_or(b"?"));
+        Ok(match (self.session, self.lost) {
+            (Some(id), _) => format!("result {} recorded, tied to session s{}\n", number, id),
+            (None, Some(lost)) => format!(
+                "result {} recorded, tied to no session: s{} was closed when the workspace was mounted anew or this server's registration ended\n",
+                number, lost
+            ),
+            (None, None) => format!("result {} recorded, tied to no session: none is open\n", number),
+        })
+    }
+
+    fn propose(&mut self, target: &Target, given: &Given) -> Result<String, Trouble> {
+        let subject = adapter::proposal_target(target, given.bytes("ref").as_slice()).map_err(Trouble::Refused)?;
+        let name = view::subject_name(&subject);
+        let note = given.bytes("note");
+        let lines = self.ask(target, b"proposal", &[name.as_bytes(), note.as_slice()], 2)?;
+        let mut out = adapter::proposal_lines(protocol::value_of(&lines, b"proposal").unwrap_or(b"?"), &subject).join("\n");
+        out.push('\n');
+        Ok(out)
+    }
+
+    /// The client went away. This server's integration leaves, and the daemon closes a session
+    /// that is still open without an outcome: nobody said how it ended.
+    fn close(&mut self) {
+        if let (Some(token), Some(target)) = (self.token.take(), self.target.clone()) {
+            let _ = adapter::request(&target, &Command::new(b"adapter-disconnect", &[token.as_slice()]));
+        }
+        self.session = None;
+    }
+}
+
+/// The session, group or checkpoint that a call names with `ref`.
+fn subject_of(given: &Given) -> Result<Subject, String> {
+    let word = given.word("ref").unwrap_or("");
+    view::parse_subject(word.as_bytes()).ok_or(format!("{} isn't a reference such as s4, g120 or c7", shown(word, 32)))
+}
+
+/// Writes one message as one line, whole. `false` if the client no longer reads.
+fn send(message: &Json) -> bool {
+    let mut line = json::write(message).into_bytes();
+    line.push(b'\n');
+    adapter::write_all(1, &line)
+}
+
+fn serve(args: &[Vec<u8>]) -> u8 {
+    let args = match Args::parse(args, &[], &[b"--help"]) {
+        Ok(args) if args.positional.is_empty() => args,
+        Ok(_) => {
+            eprintln!("amber: mcp takes only --workspace NAME or --state DIR\nusage:\n{}", USAGE);
+            return 2;
+        }
+        Err(message) => {
+            eprintln!("amber: {}\nusage:\n{}", message, USAGE);
+            return 2;
+        }
+    };
+    if args.has(b"--help") {
+        adapter::say(&format!("usage:\n{}\n\nmcp is a Model Context Protocol server on standard input and output, for an application to launch.", USAGE));
+        return 0;
+    }
+    let offset = match args.offset() {
+        Ok(offset) => offset,
+        Err(message) => return crate::fail(&message),
+    };
+    let mut server = Server {
+        args,
+        offset,
+        target: None,
+        initialized: false,
+        client: b"mcp-client".to_vec(),
+        launcher: sys::parent_pid(),
+        token: None,
+        epoch: None,
+        session: None,
+        lost: None,
+    };
+    // A workspace that can't be found yet may be registered later, so each call looks again.
+    if let Err(message) = server.target() {
+        eprintln!("amber: mcp: {}", message);
+    }
+    // The bytes of a line that hasn't ended yet. A line past the limit is answered once and then
+    // skipped to its end.
+    let mut pending: Vec<u8> = Vec::new();
+    let mut skipping = false;
+    let mut chunk = vec![0u8; 64 << 10];
+    let mut code = 0;
+    'reading: loop {
+        let count = match sys::read(0, &mut chunk) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(sys::EINTR) => continue,
+            Err(sys::EAGAIN) => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            }
+            Err(_) => {
+                code = 1;
+                break;
+            }
+        };
+        let mut rest = &chunk[..count];
+        while let Some(at) = rest.iter().position(|byte| *byte == b'\n') {
+            let head = &rest[..at];
+            rest = &rest[at + 1..];
+            if skipping {
+                skipping = false;
+                continue;
+            }
+            let mut line = std::mem::replace(&mut pending, Vec::new());
+            line.extend_from_slice(head);
+            let answer = if line.len() > MAX_LINE {
+                Some(failure(Json::Null, PARSE_ERROR, "parse error: the line is longer than 4 MiB"))
+            } else {
+                server.line(&line)
+            };
+            if let Some(answer) = answer {
+                if !send(&answer) {
+                    code = 1;
+                    break 'reading;
+                }
+            }
+        }
+        if !skipping {
+            pending.extend_from_slice(rest);
+            if pending.len() > MAX_LINE {
+                pending = Vec::new();
+                skipping = true;
+                if !send(&failure(Json::Null, PARSE_ERROR, "parse error: the line is longer than 4 MiB")) {
+                    code = 1;
+                    break;
+                }
+            }
+        }
+    }
+    // A last line that the client didn't end is still a message.
+    if code == 0 && !skipping && !pending.is_empty() {
+        if let Some(answer) = server.line(&pending) {
+            send(&answer);
+        }
+    }
+    server.close();
+    code
 }

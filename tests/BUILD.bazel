@@ -32,5 +32,6 @@ load("@rules_shell//shell:sh_test.bzl", "sh_test")
         ("workspace_test", []),
         ("status_test", []),
         ("review_test", ["fixtures/state-v1.tar"]),
+        ("mcp_test", []),
     ]
 ]
