@@ -25,10 +25,25 @@ bazel build //:amber                  # the command, with every crate's proofs
 bazel test //crates/...               # each crate's #[test] functions
 bazel test //tests:mount_test         # a real kernel mount (Linux, root, /dev/fuse)
 bazel test //tests:release_gates      # the release gates it doesn't cover, including a killed daemon
-bazel test //tests:workspace_test //tests:status_test //tests:review_test //tests:mcp_test
-                                      # workspaces, the status view, restoration and integrations, on
-                                      # real mounts; they need python3, and fusermount3 when not root
+bazel test //tests:workspace_test //tests:status_test //tests:review_test //tests:mcp_test //tests:client_test
+                                      # workspaces, the status view, restoration, integrations and the
+                                      # client protocol, on real mounts; they need python3, and
+                                      # fusermount3 when not root
 ```
+
+## The graphical client
+
+`gui/` is a Rust crate that Bazel doesn't build. It needs a stable Rust toolchain with Cargo, and fetches its dependencies from crates.io at the versions in `gui/Cargo.lock`.
+
+```sh
+cd gui
+cargo build --release --locked        # target/release/amber-gui
+cargo test --locked                   # protocol, launcher and interface tests, against a scripted server
+AMBER_BIN=/path/to/amber cargo test --locked --test acceptance
+                                      # the acceptance scenario through the interface, on real mounts
+```
+
+The interface tests need no display. The acceptance test needs FUSE, `fusermount3` and Git.
 
 ## Proofs
 

@@ -32,6 +32,24 @@ jobs:
       - name: Check the test scripts' syntax
         run: for script in tests/*.sh; do bash -n "$script" || exit 1; done
 
+  gui:
+    name: Graphical client builds, lints and passes its tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: gui
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use the stable Rust toolchain with clippy
+        run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - name: Build
+        run: cargo build --release --locked
+      - name: Lint with every warning as an error
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Run the protocol, launcher and interface tests
+        run: cargo test --locked
+
   build:
     name: Build, prove and test
     if: github.event_name == 'workflow_dispatch'
@@ -73,3 +91,7 @@ jobs:
         run: bazel test //tests:mount_test //tests:release_gates --run_under=sudo
       - name: Run the workspace, status, restoration and integration tests
         run: bazel test //tests:workspace_test //tests:status_test //tests:review_test //tests:mcp_test //tests:client_test
+      - name: Run the acceptance scenario through the graphical client
+        run: |
+          command -v cargo
+          cd gui && AMBER_BIN="$GITHUB_WORKSPACE/bazel-bin/crates/daemon/amber" cargo test --locked --test acceptance

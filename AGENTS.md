@@ -17,7 +17,7 @@ By the owner's decision, the graphical client is written in Rust, built with Car
 
 - It talks only to `amber client` ([`docs/client-protocol.md`](docs/client-protocol.md)). It never opens the state directory, the index or the control socket, and never writes a workspace's files.
 - It renders what the protocol gives it. Protection, attribution, coverage and what a restoration may do are decided in Rattle; do not recompute them in the client.
-- It may start processes that Rattle can't: the `amber` binary, `systemctl --user`, `git worktree`, and the application that opens a folder.
+- It may start processes that Rattle can't: the `amber` binary, `systemctl --user`, `git worktree add` when the user asks for a worktree, `git status` and `git show` to read Git's state, and the application that opens a folder. It never changes the Git index, commits, branches or remotes.
 - Nothing under `crates/` may depend on `gui/`, and the Bazel build does not build it.
 
 Iterate with `rattle build --unproved` or Bazel `proved = False` only for local speed. Before claiming a verified-core change, run the pinned proved target, name the checked contracts, and separately test the Linux/FFI behaviors those contracts assume.

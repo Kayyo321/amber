@@ -1,6 +1,6 @@
 # GUI toolkit feasibility
 
-The GUI amendment requires a Rattle feasibility evaluation before a toolkit is chosen. This is that evaluation. It lays out the options and what was checked. The choice belongs to the project owner; see [Decision needed](#decision-needed).
+The GUI amendment requires a Rattle feasibility evaluation before a toolkit is chosen. This is that evaluation. It lays out the options and what was checked. The choice belonged to the project owner; see [Decision](#decision-needed).
 
 ## What was evaluated
 
@@ -148,15 +148,11 @@ Accessibility and effort entries are judgments from the sources above, not measu
 4. **Don't pursue D.** It is blocked today, and unblocked it is the most work for the least accessible result.
 5. **Keep A1 as the interface that always works,** including over SSH and without a display.
 
-## Decision needed
+## Decision
 
-Before any GUI code is written, the owner decides:
+The owner chose E, in this repository: the graphical client is written in Rust with egui, built with Cargo, and lives in [`gui/`](../gui/README.md). [`AGENTS.md`](../AGENTS.md) records the exception and its limits.
 
-1. Does "native graphical interface" admit a browser-rendered interface served locally (B)? Does it admit a terminal interface (A)?
-2. For B: do HTML and CSS written by Rattle code count as a new language in the repository? Is JavaScript excluded?
-3. For B: is a loopback TCP listener guarded by a URL secret acceptable under the single-user model, given that the `control` socket is `0600`?
-4. If a toolkit window is required: a non-Rattle client in a separate repository (E), or an unproved Rattle binary over a C binding (C1)? Which toolkit and language? Either needs a change to `AGENTS.md`.
-5. Must the interface binary carry a verdict, or is `proved = False` acceptable for a process that is only a protocol client?
-6. Which new axioms are allowed, in which binary, and who audits them: the termios pair (A2), a descriptor-passing shim (D), a canvas shim (C2)?
-7. Which changes to ask of Rattle: `TCSETS`, control data on `sendmsg`/`recvmsg`, starting a process. The last two would also shrink the mount shim.
-8. How the client protocol keeps a busy client from stalling the mount (bounded requests on `control`, or a separate reader), and confirmation that clients receive computed diffs, merges and plans instead of computing them.
+- The client is outside the trusted computing base. It is a client of `amber client` ([client protocol 1](client-protocol.md)) and nothing else: it renders what Rattle decided and sends the user's choices.
+- The protocol server is a process of its own that reads the index and sends the daemon the same bounded requests as the commands, so a slow client never holds the mount.
+- Bazel doesn't build `gui/`, and nothing under `crates/` depends on it. The commands remain the interface that always works, including without a display.
+- Rattle still can't start a process, so the client starts the mount, the login service, a Git worktree and the application that opens a folder.

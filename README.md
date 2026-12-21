@@ -6,7 +6,7 @@ Amber is a design for a Linux versioning filesystem built with [Rattle](https://
 
 - [v1 specification](docs/amber.md)
 - [Building and running](docs/building.md)
-- [GUI feasibility](docs/gui.md)
+- [Graphical client](gui/README.md), its [protocol](docs/client-protocol.md) and the [feasibility study](docs/gui.md)
 - [Agent contribution guide](AGENTS.md)
 
 Licensed under the [Apache License 2.0](LICENSE).

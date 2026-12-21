@@ -12,7 +12,7 @@ Amber mounts a separate view of an existing backing directory. The backing files
 - Regular single-link files and directories; basic reads, writes, truncates, directory operations, and regular-file renames. Symlink traversal, hard links, special files, writable shared mappings, writeback caching, directory renames, rename exchange and cross-mount operations are not supported in v1. Return an explicit error for unsupported operations rather than claiming transparent POSIX passthrough.
 - No versioning of metadata-only changes. A change made past the mount, in the backing directory or while nothing is mounted, isn't captured as it happens: a reconcile walk finds it afterwards and records the file's new content as an external change, without its writer or the states in between (section 10). An advisory lock coordinates Amber instances, not ordinary writers. Refuse configurations that Amber can detect violate these assumptions.
 - No distributed sync, encryption at rest, multi-user isolation policy, or macOS/Windows support in v1. Restoring is guarded and per file (section 12); it is not a snapshot rollback.
-- No graphical interface in v1. [GUI feasibility](gui.md) holds the evaluation and the decisions that a GUI still needs. Every operation is a command, and a client can reach the daemon over the versioned control protocol (section 3).
+- The graphical client in `gui/` is outside the trusted computing base: it renders what `amber client` gives it ([client protocol 1](client-protocol.md)) and decides nothing. [GUI feasibility](gui.md) holds the evaluation and the decision. Every operation is also a command.
 
 ### Backing-directory safety invariant
 
