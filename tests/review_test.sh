@@ -1,0 +1,561 @@
+#!/bin/bash
+# Review, undo, restore and experiments on real kernel mounts: the format upgrade, guarded
+# restorations and what stops them, restorations that die half-way, changes made outside the mount,
+# checkpoints and retention, experiments, registered sessions, and the acceptance scenario of
+# docs/amber.md as far as a command line can drive it.
+#
+# Needs Linux, /dev/fuse, python3 and either CAP_SYS_ADMIN or fusermount3:
+#   bazel test //tests:review_test --test_tag_filters=   or   tests/review_test.sh PATH/TO/amber
+set -euo pipefail
+
+amber=$(realpath "$1")
+fixtures=$(dirname "$(realpath "$0")")/fixtures
+work=$(mktemp -d)
+export HOME=$work/home XDG_STATE_HOME=$work/home/state XDG_DATA_HOME=$work/home/data
+unset AMBER_UTC_OFFSET XDG_CONFIG_HOME
+mkdir -p "$HOME"
+
+failures=0
+check() {
+    local name=$1
+    shift
+    if "$@"; then
+        echo "ok   $name"
+    else
+        echo "FAIL $name"
+        failures=$((failures + 1))
+    fi
+}
+# says TEXT COMMAND...: the command's output has TEXT, whatever its exit status.
+says() {
+    local text=$1 output
+    shift
+    output=$("$@" 2>&1) || true
+    [[ $output == *"$text"* ]]
+}
+lacks() {
+    local text=$1 output
+    shift
+    output=$("$@" 2>&1) || true
+    [[ $output != *"$text"* ]]
+}
+# exits N COMMAND...: the command's exit status is N.
+exits() {
+    local want=$1 got=0
+    shift
+    "$@" > /dev/null 2>&1 || got=$?
+    [[ $got == "$want" ]]
+}
+holds() {
+    [[ $(cat "$1" 2>/dev/null) == "$2" ]]
+}
+token() {
+    grep -o 'apply [0-9a-f]\{16\}' | cut -d' ' -f2 | tail -1
+}
+
+declare -A daemons=()
+start() {
+    local backing=$1 mnt=$2 state=$3
+    shift 3
+    mkdir -p "$mnt"
+    "$amber" mount --backing "$backing" --mountpoint "$mnt" --state "$state" --foreground "$@" 2>> "$work/daemon.log" &
+    daemons[$mnt]=$!
+    for _ in $(seq 100); do
+        mountpoint -q "$mnt" && break
+        sleep 0.1
+    done
+}
+stop() {
+    local mnt=$1
+    "$amber" unmount --mountpoint "$mnt" > /dev/null 2>&1 || fusermount3 -u -z "$mnt" 2> /dev/null || umount -l "$mnt" 2> /dev/null || true
+    if [[ -n ${daemons[$mnt]:-} ]]; then
+        wait "${daemons[$mnt]}" 2> /dev/null || true
+        unset "daemons[$mnt]"
+    fi
+}
+cleanup() {
+    for mnt in "${!daemons[@]}" "$HOME"/Amber/*; do
+        [[ -d $mnt ]] && mountpoint -q "$mnt" && stop "$mnt"
+    done
+    rm -rf "$work"
+}
+trap cleanup EXIT
+
+# The control protocol, for what no command does on purpose: a restoration that is begun and
+# then abandoned, and a client that stalls.
+cat > "$work/raw.py" << 'PY'
+import os, socket, sqlite3, sys, time
+
+state, mode = sys.argv[1], sys.argv[2]
+
+def ask(header, lines=()):
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(state + "/control")
+    s.sendall(("amber2 %d %s\n" % (len(lines), header)).encode() + b"".join(l.encode() + b"\n" for l in lines))
+    out = b""
+    while True:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        out += chunk
+    return out.decode()
+
+def digest(path):
+    """What the index says the file holds now."""
+    db = sqlite3.connect("file:%s/amber.db?mode=ro" % state, uri=True)
+    row = db.execute("select kind, lower(hex(object)) from revisions where cast(path as text) = ? order by id desc limit 1", (path,)).fetchone()
+    return row[1]
+
+if mode == "ask":
+    print(ask(sys.argv[3], sys.argv[4:]), end="")
+elif mode == "stall":
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(state + "/control")
+    s.sendall(b"amber2 5 check\n")
+    time.sleep(float(sys.argv[3]))
+elif mode == "begin":
+    # begin MNT WHAT PATH=CONTENT...: begins a restoration that would give each file CONTENT.
+    # WHAT says how far it gets before this process leaves without ending it.
+    import hashlib
+    mnt, what = sys.argv[3], sys.argv[4]
+    wanted = [arg.split("=", 1) for arg in sys.argv[5:]]
+    steps = []
+    for path, target in wanted:
+        steps.append("%s %s %s" % (path, digest(path), target))
+    out = ask("restore-begin undo test", steps)
+    print(out, end="")
+    if "restore: " not in out:
+        sys.exit(1)
+    rid = int(out.split("restore: ")[1].split()[0])
+    def staged(index, path):
+        head = os.path.dirname(path)
+        return os.path.join(mnt, head, ".amber-restore-%d-%d.tmp" % (rid, index))
+    if what == "stage":
+        open(staged(0, wanted[0][0]), "w").write("staged\n")
+    elif what == "wait":
+        time.sleep(float(os.environ.get("HOLD", "3")))
+        print(ask("restore-end %d" % rid), end="")
+PY
+raw() {
+    python3 "$work/raw.py" "$@"
+}
+
+echo "# format upgrade"
+mkdir -p "$work/v1" "$work/v1/backing"
+tar -xf "$fixtures/state-v1.tar" -C "$work/v1"
+v1=$work/v1/state
+check "reads a format 1 state without changing it" says "revisions: 10" "$amber" status --state "$v1"
+check "the new views say that a format 1 state needs upgrading" exits 1 "$amber" restores --state "$v1"
+check "gc upgrades it" says "upgraded the state directory from format 1 to format 2" "$amber" gc --state "$v1" --grace 0
+check "the upgrade keeps every revision" says "revisions: 10" "$amber" status --state "$v1"
+check "an upgraded state has no restorations" says "Nothing has been restored" "$amber" restores --state "$v1"
+start "$work/v1/backing" "$work/v1/mnt" "$v1"
+check "an upgraded state mounts" mountpoint -q "$work/v1/mnt"
+check "its old history has no recorded earlier states to invent" lacks "Restored exactly" "$amber" undo g1 --state "$v1"
+stop "$work/v1/mnt"
+
+echo "# undo"
+u=$work/undo
+mkdir -p "$u/backing/src"
+printf 'line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n' > "$u/backing/src/a.txt"
+echo keep > "$u/backing/b.txt"
+echo gone > "$u/backing/c.txt"
+start "$u/backing" "$u/mnt" "$u/state"
+check "it mounts" mountpoint -q "$u/mnt"
+mountpoint -q "$u/mnt" || exit 1
+# One program stands in for a tool that changes several files; its name is all that Amber sees.
+python3 - "$u/mnt" << 'PY'
+import os, sys
+m = sys.argv[1]
+text = open(m + "/src/a.txt").read().replace("line2", "line2 by tool")
+open(m + "/src/a.txt", "w").write(text)
+open(m + "/new.txt", "w").write("made by tool\n")
+os.unlink(m + "/c.txt")
+open(m + "/b.txt", "w").write("tool rewrote\n")
+PY
+# Later edits by another program: one that merges, one that overlaps.
+sed -i 's/line7/line7 by hand/' "$u/mnt/src/a.txt"
+sed -i 's/tool rewrote/hand rewrote/' "$u/mnt/b.txt"
+check "review names the observed program as a label" says "python3" "$amber" review g1 --state "$u/state"
+check "an observed program name is never confirmed attribution" says "observed, not confirmed" "$amber" review g1 --state "$u/state"
+"$amber" undo g1 --state "$u/state" > "$u/preview" 2>&1 || true
+t=$(token < "$u/preview")
+check "the preview offers no exact restore on a program name alone" lacks "Restored exactly" cat "$u/preview"
+check "the preview asks for a choice" says "Need your choice" cat "$u/preview"
+check "the preview offers a merge for a file changed since" says "merge" grep "src/a.txt" "$u/preview"
+check "the preview marks an overlapping later change as a conflict" says "overlap" grep "b.txt" "$u/preview"
+check "the preview changes nothing" holds "$u/backing/b.txt" "hand rewrote"
+check "the preview leaves the deleted file deleted" test ! -e "$u/backing/c.txt"
+check "a token for another preview is refused" exits 5 "$amber" undo g1 --state "$u/state" --apply 0000000000000000 --all
+check "a refused token changes nothing" test ! -e "$u/backing/c.txt"
+check "applying without a selection changes nothing" says "Nothing was selected" "$amber" undo g1 --state "$u/state" --apply "$t"
+check "nothing was restored without a selection" test -e "$u/backing/new.txt"
+check "a path outside the plan is refused" exits 1 "$amber" undo g1 --state "$u/state" --apply "$t" --select nope.txt
+check "undo applies the selected files" exits 0 "$amber" undo g1 --state "$u/state" --apply "$t" --all
+check "undo recreates the deleted file" holds "$u/backing/c.txt" gone
+check "undo removes the created file" test ! -e "$u/backing/new.txt"
+check "undo takes the tool's line out" lacks "by tool" cat "$u/backing/src/a.txt"
+check "undo keeps the later manual edit" says "line7 by hand" cat "$u/backing/src/a.txt"
+check "undo leaves the conflicting file alone" holds "$u/backing/b.txt" "hand rewrote"
+check "the used token is stale" exits 5 "$amber" undo g1 --state "$u/state" --apply "$t" --all
+"$amber" undo g1 --state "$u/state" > "$u/preview" 2>&1 || true
+t=$(token < "$u/preview")
+check "what was undone shows as done" says "Already as they were: 3 files" cat "$u/preview"
+check "the earlier version is taken only by name" exits 0 "$amber" undo g1 --state "$u/state" --apply "$t" --earlier b.txt
+check "the named file has its earlier version" holds "$u/backing/b.txt" keep
+check "restorations are listed" says "r2" "$amber" restores --state "$u/state"
+check "a restoration's revisions name it" says "restoration r1" "$amber" history c.txt --state "$u/state"
+"$amber" undo r1 --state "$u/state" > "$u/preview" 2>&1 || true
+t=$(token < "$u/preview")
+check "Amber's own restoration can be undone exactly" says "Restored exactly" cat "$u/preview"
+check "redo applies without a selection" exits 0 "$amber" undo r1 --state "$u/state" --apply "$t"
+check "redo deletes the file again" test ! -e "$u/backing/c.txt"
+check "redo brings the created file back" holds "$u/backing/new.txt" "made by tool"
+check "redo keeps the manual edit" says "line7 by hand" cat "$u/backing/src/a.txt"
+check "redo brings the tool's line back" says "line2 by tool" cat "$u/backing/src/a.txt"
+check "undo refuses a checkpoint" exits 2 "$amber" undo c1 --state "$u/state"
+check "restore refuses a session" exits 2 "$amber" restore g1 --state "$u/state"
+check "an unknown reference fails" exits 1 "$amber" undo g999 --state "$u/state"
+
+echo "# a symlink in a file's path"
+mkdir -p "$u/outside"
+echo secret > "$u/outside/a.txt"
+mv "$u/backing/src" "$u/backing/src.real"
+ln -s "$u/outside" "$u/backing/src"
+"$amber" undo g1 --state "$u/state" > "$u/preview" 2>&1 || true
+t=$(token < "$u/preview")
+check "a file behind a symlinked directory can't be restored" says "symlink" grep "src/a.txt" "$u/preview"
+check "the preview reads nothing through the symlink" lacks "secret" cat "$u/preview"
+"$amber" undo g1 --state "$u/state" --apply "$t" --all --earlier src/a.txt > /dev/null 2>&1 || true
+check "nothing is written through the symlink" holds "$u/outside/a.txt" secret
+check "nothing is staged through the symlink" test "$(ls -A "$u/outside")" = a.txt
+rm "$u/backing/src"
+mv "$u/backing/src.real" "$u/backing/src"
+
+echo "# guards"
+g=$work/guard
+mkdir -p "$g/backing"
+echo one > "$g/backing/one.txt"
+echo two > "$g/backing/two.txt"
+start "$g/backing" "$g/mnt" "$g/state"
+echo "one changed" > "$g/mnt/one.txt"
+echo "two changed" > "$g/mnt/two.txt"
+check "a step that expects another state stops the whole plan" says "end 5" raw "$g/state" ask "restore-begin undo test" "one.txt absent $(printf '%064d' 0)"
+check "a refused plan arms nothing" lacks "restoring: 1" "$amber" status --state "$g/state"
+check "a step on .amber is refused" says "refused" raw "$g/state" ask "restore-begin undo test" ".amber/x absent $(printf '%064d' 1)"
+check "a step on an ignored name is refused" says "refused" raw "$g/state" ask "restore-begin undo test" "x.tmp absent $(printf '%064d' 1)"
+check "a step outside the workspace is refused" says "refused" raw "$g/state" ask "restore-begin undo test" "../x absent $(printf '%064d' 1)"
+# A restoration that is in progress, held open by its command.
+HOLD=3 raw "$g/state" begin "$g/mnt" wait "one.txt=absent" "two.txt=absent" > "$g/held" 2>&1 &
+holder=$!
+sleep 1
+check "a second restoration waits for the first" says "is in progress" raw "$g/state" ask "restore-begin undo other" "one.txt $(printf '%064d' 2) absent"
+echo "two changed again" > "$g/mnt/two.txt"
+check "a guarded file that changed is not removed" bash -c "! rm '$g/mnt/two.txt' 2>/dev/null"
+check "the changed file keeps its later content" holds "$g/backing/two.txt" "two changed again"
+check "a guarded file that didn't change is removed" rm "$g/mnt/one.txt"
+wait "$holder" || true
+check "the restoration reports the applied step" says "step: 0 applied" cat "$g/held"
+check "the restoration reports the refused step" says "step: 1 refused" cat "$g/held"
+check "a partly refused restoration isn't a success" says "end 5" cat "$g/held"
+
+echo "# restorations that die"
+echo one > "$g/mnt/one.txt"
+raw "$g/state" begin "$g/mnt" stage "one.txt=$(printf '%064d' 3)" > /dev/null 2>&1 || true
+check "a killed command can leave a staged file" bash -c "ls -A '$g/backing' | grep -q amber-restore"
+HOLD=1 raw "$g/state" begin "$g/mnt" wait "two.txt=absent" > /dev/null 2>&1 &
+holder=$!
+sleep 0.5
+check "the next restoration removes what the last one staged" bash -c "! ls -A '$g/backing' | grep -q amber-restore"
+wait "$holder" || true
+check "the abandoned restoration is recorded as interrupted" says "interrupted" "$amber" restores --state "$g/state"
+# The daemon dies between two steps.
+echo three > "$g/mnt/three.txt"
+echo four > "$g/mnt/four.txt"
+HOLD=30 raw "$g/state" begin "$g/mnt" wait "three.txt=absent" "four.txt=$(printf '%064d' 4)" > "$g/held2" 2>&1 &
+holder=$!
+sleep 1
+rm "$g/mnt/three.txt"
+# The second step got as far as staging its bytes.
+echo staged > "$g/mnt/.amber-restore-$(sed -n 's/^restore: //p' "$g/held2")-1.tmp"
+check "the second step's bytes are staged in the backing directory" bash -c "ls -A '$g/backing' | grep -q amber-restore"
+kill -9 "${daemons[$g/mnt]}"
+wait "${daemons[$g/mnt]}" 2> /dev/null || true
+kill "$holder" 2> /dev/null || true
+wait "$holder" 2> /dev/null || true
+stop "$g/mnt"
+check "after a killed daemon the backing directory is an ordinary tree" bash -c "! ls -A '$g/backing' | grep -q amber-restore"
+check "the unfinished step's file is intact" holds "$g/backing/four.txt" four
+start "$g/backing" "$g/mnt" "$g/state"
+check "it mounts again after a killed daemon" mountpoint -q "$g/mnt"
+last=$("$amber" restores --state "$g/state" 2> /dev/null | grep -o '^r[0-9]*' | head -1)
+check "the restoration is interrupted, with its applied step" bash -c "'$amber' restores --state '$g/state' | grep '^$last ' | grep -q '1 of 2.*interrupted'"
+check "undoing it covers exactly what it applied" says "three.txt" "$amber" undo "$last" --state "$g/state"
+check "undoing it leaves out what it never changed" lacks "four.txt" "$amber" undo "$last" --state "$g/state"
+t=$("$amber" undo "$last" --state "$g/state" | token)
+check "the applied step is taken back" exits 0 "$amber" undo "$last" --state "$g/state" --apply "$t"
+check "the file is back" holds "$g/backing/three.txt" three
+
+echo "# a stalled client"
+raw "$g/state" stall 6 &
+staller=$!
+sleep 0.3
+check "a client that stalls doesn't hold the filesystem" timeout 4 ls "$g/mnt"
+wait "$staller" 2> /dev/null || true
+stop "$g/mnt"
+
+echo "# changes outside the mount"
+o=$work/outside
+mkdir -p "$o/backing"
+echo first > "$o/backing/f.txt"
+echo steady > "$o/backing/s.txt"
+start "$o/backing" "$o/mnt" "$o/state"
+python3 -c "open('$o/mnt/f.txt', 'w').write('by tool\n'); open('$o/mnt/s.txt', 'w').write('by tool too\n')"
+check "a clean mount is protected" exits 0 "$amber" status --state "$o/state" --ascii
+echo "edited behind the mount" > "$o/backing/f.txt"
+check "check finds the change made in the backing directory" exits 3 "$amber" check --state "$o/state"
+check "check names the file" says "f.txt" "$amber" history f.txt --state "$o/state"
+check "the change has no writer" says "outside the mount" "$amber" history f.txt --state "$o/state"
+check "the status isn't protected after a change outside the mount" exits 3 "$amber" status --state "$o/state" --ascii
+check "the status never says protected then" lacks "protected" bash -c "'$amber' status --state '$o/state' --ascii | grep -i 'working directory'"
+"$amber" undo g1 --state "$o/state" > "$o/preview" 2>&1 || true
+check "a file that changed outside the mount is never restored unasked" lacks "Restored exactly" cat "$o/preview"
+check "it says why" says "outside the mount" cat "$o/preview"
+stop "$o/mnt"
+check "undo previews without a mount" exits 0 "$amber" undo g1 --state "$o/state"
+t=$("$amber" undo g1 --state "$o/state" | token)
+check "undo doesn't apply without a mount" exits 6 "$amber" undo g1 --state "$o/state" --apply "$t" --all
+check "nothing changed without a mount" holds "$o/backing/s.txt" "by tool too"
+echo "edited while unmounted" > "$o/backing/s.txt"
+start "$o/backing" "$o/mnt" "$o/state"
+check "a change made while unmounted is found at the next mount" says "outside the mount" "$amber" history s.txt --state "$o/state"
+stop "$o/mnt"
+
+echo "# checkpoints and retention"
+c=$work/checkpoint
+mkdir -p "$c/backing/dir"
+echo v1 > "$c/backing/a.txt"
+echo v1 > "$c/backing/dir/b.txt"
+start "$c/backing" "$c/mnt" "$c/state"
+check "a checkpoint is made" says "checkpoint: 1" "$amber" checkpoint create first --state "$c/state"
+check "a checkpoint of a quiet tree is complete" says "complete: yes" "$amber" checkpoint create second --state "$c/state"
+for n in 2 3 4 5; do
+    echo "v$n" > "$c/mnt/a.txt"
+done
+echo v2 > "$c/mnt/dir/b.txt"
+echo extra > "$c/mnt/extra.txt"
+mkdir -p "$c/mnt/deep/er"
+echo deep > "$c/mnt/deep/er/f.txt"
+rm "$c/mnt/dir/b.txt"
+from=$(date -u +%s)
+sleep 1.1
+echo pinned > "$c/mnt/pinned.txt"
+echo "pinned again" > "$c/mnt/pinned.txt"
+check "a session over a window is made" says "session" "$amber" session create --from "@$from" --name kept --state "$c/state"
+check "a session is pinned" exits 0 "$amber" session pin s1 --state "$c/state"
+check "retention runs" exits 0 "$amber" gc --state "$c/state" --max-bytes 1 --grace 0
+check "retention keeps what a pinned session needs" lacks "isn't in history" "$amber" diff s1 --state "$c/state"
+check "retention keeps what a checkpoint holds" lacks "Can't be restored" "$amber" restore c1 --state "$c/state"
+"$amber" restore c1 --state "$c/state" > "$c/preview" 2>&1 || true
+t=$(token < "$c/preview")
+check "a checkpoint's restore never applies unasked" says "Nothing was selected" "$amber" restore c1 --state "$c/state" --apply "$t"
+check "a checkpoint's restore lists files made since" says "extra.txt" cat "$c/preview"
+check "a checkpoint is restored, less what is kept" exits 0 "$amber" restore c1 --state "$c/state" --apply "$t" --all --keep extra.txt --keep pinned.txt
+check "a changed file is back" holds "$c/backing/a.txt" v1
+check "a deleted file is back" holds "$c/backing/dir/b.txt" v1
+check "a kept file stays" holds "$c/backing/extra.txt" extra
+check "a file made since is removed" test ! -e "$c/backing/deep/er/f.txt"
+check "the checkpoint now matches, but for what was kept" lacks "a.txt" "$amber" diff c1 --state "$c/state"
+echo scratch > "$c/mnt/a.txt"
+echo "scratch dir" > "$c/mnt/dir/b.txt"
+t=$("$amber" restore c1 dir --state "$c/state" | token)
+check "a checkpoint is restored for one directory" exits 0 "$amber" restore c1 dir --state "$c/state" --apply "$t" --all
+check "the directory's file is back" holds "$c/backing/dir/b.txt" v1
+check "a file outside the directory is untouched" holds "$c/backing/a.txt" scratch
+v=$("$amber" history a.txt --state "$c/state" | grep -o 'v[0-9]*' | sed -n 2p)
+t=$("$amber" restore "$v" --state "$c/state" | token)
+check "one file is restored to a revision" exits 0 "$amber" restore "$v" --state "$c/state" --apply "$t" --all
+check "a revision's restore changed the file" bash -c "! grep -q scratch '$c/backing/a.txt'"
+check "deleting a checkpoint is refused for a missing one" exits 1 "$amber" checkpoint delete c99 --state "$c/state"
+stop "$c/mnt"
+check "after unmount the tree is ordinary" test "$(ls -A "$c/backing" | grep -c amber)" = 0
+
+echo "# experiments"
+p=$work/proj
+mkdir -p "$p/src"
+printf 'a1\na2\na3\na4\na5\na6\na7\na8\n' > "$p/src/a.txt"
+echo b > "$p/b.txt"
+echo c > "$p/c.txt"
+printf '#!/bin/sh\necho hi\n' > "$p/run.sh"
+chmod 755 "$p/run.sh"
+check "a workspace is registered" exits 0 "$amber" workspace add "$p" --name main
+"$amber" workspace open main 2>> "$work/daemon.log" &
+daemons[$HOME/Amber/main]=$!
+for _ in $(seq 100); do mountpoint -q "$HOME/Amber/main" && break; sleep 0.1; done
+main=$HOME/Amber/main
+check "an experiment inside its workspace is refused" exits 1 "$amber" experiment new inside --workspace main --dir "$p/sub"
+check "a refused experiment leaves no directory" test ! -e "$p/sub"
+check "a refused experiment isn't registered" lacks "inside" "$amber" experiment list
+check "an experiment is made" exits 0 "$amber" experiment new fast --workspace main
+exp=$XDG_DATA_HOME/amber/experiments/fast
+check "the experiment has the tracked files" holds "$exp/b.txt" b
+check "the experiment keeps a file's mode" test -x "$exp/run.sh"
+check "an experiment of an experiment is refused" exits 1 "$amber" experiment new nested --workspace fast
+check "a taken name is refused" exits 1 "$amber" experiment new fast --workspace main
+"$amber" workspace open fast 2>> "$work/daemon.log" &
+daemons[$HOME/Amber/fast]=$!
+for _ in $(seq 100); do mountpoint -q "$HOME/Amber/fast" && break; sleep 0.1; done
+fast=$HOME/Amber/fast
+sed -i 's/^a2$/a2 fast/' "$fast/src/a.txt"
+printf '#!/bin/sh\necho new\n' > "$fast/tool.sh"
+chmod 755 "$fast/tool.sh"
+rm "$fast/c.txt"
+echo "b from experiment" > "$fast/b.txt"
+sed -i 's/^a7$/a7 main/' "$main/src/a.txt"
+echo "b from main" > "$main/b.txt"
+check "the experiment's changes are its own by its workspace" says "confirmed, by its own workspace" "$amber" experiment review fast
+check "the review lists a created file" says "tool.sh" "$amber" experiment review fast
+check "the diff shows the change" says "+a2 fast" "$amber" experiment diff fast src/a.txt
+check "a review leaves no checkpoint behind" test "$("$amber" checkpoint list --workspace fast | grep -c '^c')" = 1
+"$amber" experiment import fast > "$work/import" 2>&1 || true
+t=$(token < "$work/import")
+check "import brings unchanged files over" says "Brought over as they are" cat "$work/import"
+check "import offers a merge where both changed" says "merge" grep "src/a.txt" "$work/import"
+check "import marks an overlap as a conflict" says "overlap" grep "b.txt" "$work/import"
+check "the import preview changes nothing" test -e "$p/c.txt"
+check "import applies" exits 0 "$amber" experiment import fast --apply "$t" --select src/a.txt
+check "import merges both sides" bash -c "grep -q 'a2 fast' '$p/src/a.txt' && grep -q 'a7 main' '$p/src/a.txt'"
+check "import leaves the workspace's own edit" holds "$p/b.txt" "b from main"
+check "import brings a new file with its mode" test -x "$p/tool.sh"
+check "import removes what the experiment deleted" test ! -e "$p/c.txt"
+check "the import is a restoration that can be undone" says "import" "$amber" restores --workspace main
+check "the experiment keeps a checkpoint of what was imported" says "imported into main" "$amber" checkpoint list --workspace fast
+check "the experiment's version is taken only by name" bash -c "t=\$('$amber' experiment import fast | grep -o 'apply [0-9a-f]*' | cut -d' ' -f2); '$amber' experiment import fast --apply \$t --theirs b.txt"
+check "the named file has the experiment's version" holds "$p/b.txt" "b from experiment"
+check "a second experiment is made" exits 0 "$amber" experiment new slow --workspace main
+echo "b slow" > "$XDG_DATA_HOME/amber/experiments/slow/b.txt"
+check "experiments are compared" says "different results" "$amber" experiment compare
+check "the comparison invents no test results" says "none reported" "$amber" experiment compare
+check "a workspace can't be discarded as an experiment" exits 1 "$amber" experiment discard main
+check "a mounted experiment isn't discarded" exits 1 "$amber" experiment discard fast
+stop "$fast"
+check "an experiment is discarded" exits 0 "$amber" experiment discard fast
+check "discarding deletes nothing" test -e "$exp/tool.sh"
+stop "$main"
+check "the workspace's files are ordinary files after unmount" holds "$p/b.txt" "b from experiment"
+
+echo "# registered sessions"
+r=$work/registered
+mkdir -p "$r/backing"
+echo base > "$r/backing/x.txt"
+echo base > "$r/backing/y.txt"
+start "$r/backing" "$r/mnt" "$r/state"
+tok=$("$amber" adapter register test-agent --state "$r/state" | sed -n 's/^token: //p')
+check "an integration registers" test -n "$tok"
+# The agent: a shell that registers itself, edits two files, and tries to apply its own undo.
+cat > "$r/agent.sh" << AGENT
+"$amber" notify task-started --token "$tok" --name job --state "$r/state" --pid \$\$ > "$r/started"
+echo "by agent" > "$r/mnt/x.txt"
+python3 -c "open('$r/mnt/y.txt', 'w').write('by agent child\n')"
+t=\$("$amber" undo s1 --state "$r/state" | grep -o 'apply [0-9a-f]*' | cut -d' ' -f2)
+"$amber" undo s1 --state "$r/state" --apply "\$t" > "$r/self" 2>&1
+echo "exit \$?" >> "$r/self"
+"$amber" notify task-completed --token "$tok" --session s1 --state "$r/state"
+AGENT
+bash "$r/agent.sh" || true
+check "the session is registered" says "s1" cat "$r/started"
+check "an agent can't apply a restoration itself" says "can't apply a restoration" cat "$r/self"
+check "the agent's attempt changed nothing" holds "$r/backing/x.txt" "by agent"
+echo unrelated > "$r/mnt/z.txt"
+check "a registered session's attribution is confirmed" says "confirmed" "$amber" review s1 --state "$r/state"
+check "the session holds its process's change" says "x.txt" "$amber" review s1 --state "$r/state"
+check "the session holds its child's change" says "y.txt" "$amber" review s1 --state "$r/state"
+check "the session leaves out an unrelated change" lacks "z.txt" "$amber" review s1 --state "$r/state"
+"$amber" undo s1 --state "$r/state" > "$r/preview" 2>&1 || true
+t=$(token < "$r/preview")
+check "a confirmed session is restored exactly" says "Restored exactly" cat "$r/preview"
+check "the user applies it with no selection" exits 0 "$amber" undo s1 --state "$r/state" --apply "$t"
+check "one-click undo restored the first file" holds "$r/backing/x.txt" base
+check "one-click undo restored the second file" holds "$r/backing/y.txt" base
+check "one-click undo left the unrelated file" holds "$r/backing/z.txt" unrelated
+stop "$r/mnt"
+
+if command -v git > /dev/null; then
+    echo "# the acceptance scenario, by command line"
+    a=$work/repo
+    mkdir -p "$a"
+    git -C "$a" init -q -b trunk
+    git -C "$a" config user.email test@example.invalid
+    git -C "$a" config user.name Test
+    printf 'fn one() {}\nfn two() {}\nfn three() {}\nfn four() {}\nfn five() {}\nfn six() {}\n' > "$a/lib.rt"
+    echo notes > "$a/notes.md"
+    git -C "$a" add -A
+    git -C "$a" commit -q -m first
+    check "the repository is registered" exits 0 "$amber" workspace add "$a" --name repo --git-exclude
+    "$amber" workspace open repo 2>> "$work/daemon.log" &
+    daemons[$HOME/Amber/repo]=$!
+    for _ in $(seq 100); do mountpoint -q "$HOME/Amber/repo" && break; sleep 0.1; done
+    m=$HOME/Amber/repo
+    # Uncommitted work, some of it staged.
+    echo "uncommitted note" >> "$m/notes.md"
+    echo "staged file" > "$m/staged.md"
+    git -C "$m" add staged.md
+    index_before=$(git -C "$a" ls-files -s)
+    head_before=$(git -C "$a" rev-parse HEAD)
+    # The tool, as a registered session; then manual edits.
+    tok=$("$amber" adapter register tool --workspace repo | sed -n 's/^token: //p')
+    cat > "$work/tool.sh" << TOOL
+"$amber" notify task-started --token "$tok" --name feature --workspace repo --pid \$\$ > /dev/null
+sed -i 's/fn two() {}/fn two() { feature(); }/' "$m/lib.rt"
+echo "feature" > "$m/feature.rt"
+echo "tool note" >> "$m/notes.md"
+"$amber" notify test-result --token "$tok" --pass --name unit --session s1 --workspace repo > /dev/null
+"$amber" notify task-completed --token "$tok" --session s1 --workspace repo > /dev/null
+TOOL
+    bash "$work/tool.sh"
+    sed -i 's/fn five() {}/fn five() { by_hand(); }/' "$m/lib.rt"
+    echo "manual note" >> "$m/notes.md"
+    check "the timeline shows the tool's session" says "feature" "$amber" status repo --ascii
+    check "the timeline shows the Git branch" says "trunk" "$amber" status repo --ascii
+    check "file revisions can be inspected" says "session s1" "$amber" history lib.rt --workspace repo
+    check "the session's attribution is confirmed" says "confirmed" "$amber" review s1 --workspace repo
+    "$amber" undo s1 --workspace repo > "$work/accept" 2>&1 || true
+    t=$(token < "$work/accept")
+    check "the undo preview merges around the manual edit" says "merge" grep "lib.rt" "$work/accept"
+    check "the undo preview shows the conflict with manual work" says "overlap" grep "notes.md" "$work/accept"
+    check "the reviewed restoration applies" exits 0 "$amber" undo s1 --workspace repo --apply "$t" --select lib.rt
+    check "the tool's change is reversed" lacks "feature()" cat "$a/lib.rt"
+    check "the tool's file is gone" test ! -e "$a/feature.rt"
+    check "the manual edit made afterwards survives" says "by_hand()" cat "$a/lib.rt"
+    check "the original uncommitted work survives" says "uncommitted note" cat "$a/notes.md"
+    check "the conflicting file is left for the user" says "manual note" cat "$a/notes.md"
+    check "Amber leaves the Git index alone" test "$(git -C "$a" ls-files -s)" = "$index_before"
+    check "Amber leaves HEAD alone" test "$(git -C "$a" rev-parse HEAD)" = "$head_before"
+    check "Amber leaves the branch alone" test "$(git -C "$a" symbolic-ref --short HEAD)" = trunk
+    check "Git sees no .amber" lacks ".amber" git -C "$m" status --porcelain
+    r1=$("$amber" restores --workspace repo | grep -o '^r[0-9]*' | head -1)
+    t=$("$amber" undo "$r1" --workspace repo | token)
+    check "the restoration is redone" exits 0 "$amber" undo "$r1" --workspace repo --apply "$t"
+    check "redo brings the tool's change back" says "feature()" cat "$a/lib.rt"
+    v=$("$amber" history lib.rt --workspace repo | grep -o 'v[0-9]*' | sed -n 3p)
+    t=$("$amber" restore "$v" --workspace repo | token)
+    check "an intermediate version is recovered" exits 0 "$amber" restore "$v" --workspace repo --apply "$t" --all
+    check "an experiment is made from the repository" exits 0 "$amber" experiment new attempt --workspace repo
+    echo "experiment" >> "$XDG_DATA_HOME/amber/experiments/attempt/feature.rt"
+    echo "independent" >> "$m/notes.md"
+    check "the experiment is compared" says "feature.rt" "$amber" experiment review attempt
+    t=$("$amber" experiment import attempt | token)
+    check "the experiment's change is imported" exits 0 "$amber" experiment import attempt --apply "$t"
+    check "the import arrived" says "experiment" cat "$a/feature.rt"
+    check "the import kept the independent edit" says "independent" cat "$a/notes.md"
+    stop "$m"
+    check "after unmount the files are ordinary files" says "independent" cat "$a/notes.md"
+    check "after unmount the repository has no Amber state" test "$(find "$a" -name '*amber*' -not -path '*/.git/*' | wc -l)" = 0
+    check "Git still works on the directory" git -C "$a" status --porcelain
+fi
+
+if [[ $failures != 0 ]]; then
+    echo "$failures failed"
+    exit 1
+fi
+echo "all passed"
