@@ -230,6 +230,7 @@ fn acceptance_scenario_through_the_interface() {
     // 1. Open Amber.
     let app = App::with_binary(Some(amber.clone()), None);
     let mut h: H = Harness::builder()
+        .with_context_setup(amber_gui::ui::setup_style)
         .with_size([1280.0, 1400.0])
         .with_max_steps(200)
         .build_ui_state(|ui, app: &mut App| amber_gui::ui::frame(ui, app), app);
@@ -477,6 +478,7 @@ printf 'agent\n' > '{mp}/new.txt'
     // Timeline filters (7.3): the server selects, by branch and session.
     click(&mut h, "Activity");
     wait(&mut h, "the timeline", |h| has(h, "Review s1"));
+    click(&mut h, "Filters");
     let filtered = |h: &mut H, what: &str| -> Vec<amber_gui::protocol::Entry> {
         click(h, "Apply filters");
         wait(h, what, |h| h.state().st.busy == 0 && h.state().st.status.is_some());

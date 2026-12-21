@@ -181,6 +181,7 @@ pub struct Review {
     pub recovery: Option<Result<Preview, String>>,
     pub recovery_request: Option<PreviewRequest>,
     pub revisions: Option<Result<Vec<Revision>, String>>,
+    pub checkpoints: Vec<Checkpoint>,
     /// The checkpoint chosen to compare with.
     pub checkpoint: Option<String>,
     /// For an experiment's review: the workspace it imports into.
@@ -265,8 +266,14 @@ impl PreviewState {
             .count()
     }
 
+    /// A checkbox edits a draft. Only a new server preview can change the token's scope.
+    pub fn hunks_changed(&self) -> bool {
+        !self.hunk_pick.iter().eq(self.request.hunks.iter().flatten())
+    }
+
     /// The `apply` request for the current choices.
     pub fn apply_request(&self) -> Option<ApplyRequest> {
+        if self.hunks_changed() || self.changing() == 0 { return None; }
         let p = self.preview.as_ref()?;
         let mut a = ApplyRequest {
             preview: self.request.clone(),
@@ -431,6 +438,7 @@ pub struct CoverageView {
 /// other field is sent as `filter` and the server selects.
 #[derive(Clone, Debug, Default)]
 pub struct TimelineFilter {
+    pub open: bool,
     pub text: String,
     pub participant: Option<String>,
     pub application: String,
@@ -461,7 +469,7 @@ impl TimelineFilter {
             participant: self.participant.clone(),
             application: o(&self.application),
             session: o(&self.session),
-            path: o(&self.path),
+            path: (!self.path.is_empty()).then(|| self.path.clone()),
             change: self.change.clone(),
             confidence: self.confidence.clone(),
             coverage: self.coverage.clone(),
@@ -651,7 +659,8 @@ impl App {
     }
 
     fn err(&mut self, what: &str, e: impl std::fmt::Display) {
-        self.st.errors.push(format!("{what}: {e}"));
+        let message = format!("{what}: {e}");
+        if !self.st.errors.contains(&message) { self.st.errors.push(message); }
     }
 
     /// Reads what arrived and refreshes what is on screen when it is due.
@@ -676,7 +685,18 @@ impl App {
                         self.err("The server answered a request that wasn't sent", id);
                     }
                 }
-                Event::Unmatched(e) => self.err("The server reported an error", e),
+                Event::Unmatched(e) => {
+                    // Protocol 1 answers lines in order. A parse error (including an
+                    // oversized request) has a null id and still consumes one request.
+                    if let Some(id) = self.pending.keys().copied().min()
+                        && let Some(call) = self.pending.remove(&id)
+                    {
+                        self.st.busy = self.st.busy.saturating_sub(1);
+                        self.on_reply(id, call, Err(e));
+                    } else {
+                        self.err("The server reported an error", e);
+                    }
+                }
                 Event::Exited { status } => {
                     let tail = self.st.server_stderr.trim().to_string();
                     self.st.conn = Conn::Down {
@@ -686,6 +706,11 @@ impl App {
                             format!("amber client {status}. Its last output:\n{tail}")
                         },
                     };
+                    self.clear_workspace_views();
+                    self.st.new_experiment = None;
+                    self.st.add_workspace = None;
+                    self.st.export = None;
+                    self.st.workspaces = None;
                     self.pending.clear();
                     self.st.busy = 0;
                     self.client = None;
@@ -764,7 +789,7 @@ impl App {
         } else {
             None
         };
-        Call::Status { workspace: ws, days: None, limit: Some(self.st.status_limit), filter }
+        Call::Status { workspace: ws, days: None, limit: Some(if self.st.screen == Screen::Overview { 3 } else { self.st.status_limit }), filter }
     }
 
     /// Refreshes the workspace list and the timeline without disturbing
@@ -774,10 +799,13 @@ impl App {
             return;
         }
         self.send(Call::WorkspacesList);
-        if self.st.screen == Screen::Activity
+        if matches!(self.st.screen, Screen::Activity | Screen::Overview)
             && self.st.review.is_none()
             && let Some(ws) = self.st.current.clone()
         {
+            if self.st.screen == Screen::Overview {
+                self.send(Call::Overview { workspace: ws.clone() });
+            }
             let c = self.status_call(ws);
             self.send(c);
         }
@@ -793,6 +821,7 @@ impl App {
         match self.st.screen {
             Screen::Workspaces | Screen::Settings => {}
             Screen::Overview => {
+                self.send(self.status_call(ws.clone()));
                 self.send(Call::Overview { workspace: ws });
             }
             Screen::Activity => {
@@ -840,6 +869,9 @@ impl App {
         let st = &mut self.st;
         st.status = None;
         st.status_error = None;
+        st.applied = None;
+        st.confirm = None;
+        st.preview = None;
         st.review = None;
         st.history = HistoryView { limit: st.history.limit, follow: st.history.follow, ..Default::default() };
         st.overview = OverviewView::default();
@@ -873,6 +905,8 @@ impl App {
             }
             Msg::CancelConfirm => self.st.confirm = None,
             Msg::SelectWorkspace(name) => {
+                self.st.review = None;
+                self.st.applied = None;
                 if self.st.current.as_deref() != Some(&name) {
                     self.st.current = Some(name);
                     self.clear_workspace_views();
@@ -883,6 +917,11 @@ impl App {
                 self.load_screen();
             }
             Msg::Go(screen) => {
+                if self.st.screen != screen {
+                    self.st.status = None;
+                    self.st.status_error = None;
+                }
+                self.st.applied = None;
                 self.st.screen = screen;
                 self.st.review = None;
                 self.load_screen();
@@ -890,7 +929,9 @@ impl App {
             Msg::Refresh => {
                 if let Some(r) = &self.st.review {
                     let call = Call::Subject { workspace: r.workspace.clone(), reference: r.reference.clone() };
+                    let recovery = r.recovery_request.clone();
                     self.send(call);
+                    if let Some(request) = recovery { self.send(Call::Preview(request)); }
                 }
                 self.load_screen();
             }
@@ -991,7 +1032,11 @@ impl App {
             Msg::PreviewHunks(hunks) => {
                 let Some(p) = &self.st.preview else { return };
                 let mut req = p.request.clone();
-                req.hunks = Some(hunks.clone());
+                let Some(preview) = &p.preview else { return };
+                req.hunks = (!hunks.is_empty()).then(|| hunks.clone());
+                req.base_token = req.hunks.as_ref().map(|_| {
+                    p.request.base_token.clone().unwrap_or_else(|| preview.token.clone())
+                });
                 self.handle(Msg::OpenPreview(req));
                 // The new plan lists every hunk again, numbered as before:
                 // the ones it takes stay ticked.
@@ -1001,7 +1046,8 @@ impl App {
             }
             Msg::OpenDetail(path) => {
                 let Some(p) = &self.st.preview else { return };
-                let call = Call::PreviewFile { request: p.request.clone(), path: path.clone() };
+                let Some(preview) = &p.preview else { return };
+                let call = Call::PreviewFile { request: p.request.clone(), path: path.clone(), token: preview.token.clone() };
                 let id = self.send(call);
                 if let Some(p) = &mut self.st.preview {
                     p.detail = Some(DetailView { path, request: id, ..Default::default() });
@@ -1018,7 +1064,7 @@ impl App {
             }
             Msg::ClearFilter => {
                 let text = std::mem::take(&mut self.st.filter.text);
-                self.st.filter = TimelineFilter { text, ..Default::default() };
+                self.st.filter = TimelineFilter { open: true, text, ..Default::default() };
                 self.load_screen();
             }
             Msg::OpenExport { workspace, reference, format, suggested } => {
@@ -1088,7 +1134,9 @@ impl App {
                 self.st.review = None;
                 self.st.notices.push(format!("Kept experiment {name} as it is; nothing changed."));
             }
-            Msg::ClosePreview => self.st.preview = None,
+            Msg::ClosePreview => {
+                if !self.st.preview.as_ref().is_some_and(|p| p.applying) { self.st.preview = None; }
+            }
             Msg::Apply => {
                 let Some(p) = &mut self.st.preview else { return };
                 if p.applying {
@@ -1109,6 +1157,10 @@ impl App {
             }
             Msg::CloseResult => self.st.applied = None,
             Msg::OpenHistory { path } => {
+                if let Some(review) = &self.st.review && self.st.current.as_ref() != Some(&review.workspace) {
+                    self.st.current = Some(review.workspace.clone());
+                    self.clear_workspace_views();
+                }
                 self.st.screen = Screen::FileHistory;
                 self.st.review = None;
                 let h = &mut self.st.history;
@@ -1206,6 +1258,20 @@ impl App {
 
     fn on_reply(&mut self, id: u64, call: Call, result: Result<Value, ProtoError>) {
         let what = call.method();
+        // Workspaces can change while requests are in flight. Never populate the new
+        // workspace's controls (especially Forget) from the old workspace's data.
+        match &call {
+            Call::RestoresList { workspace }
+            | Call::History { workspace, .. }
+            | Call::ExperimentsList { workspace }
+            | Call::ExperimentsCompare { workspace, .. }
+            | Call::Coverage { workspace }
+            | Call::Privacy { workspace }
+            | Call::IntegrationsList { workspace }
+            | Call::ForgetPreview { workspace, .. }
+                if self.st.current.as_ref() != Some(workspace) => return,
+            _ => {}
+        }
         match call {
             Call::Hello => {
                 if self.hello_id != Some(id) {
@@ -1233,7 +1299,8 @@ impl App {
             }
             Call::WorkspacesList => match result.and_then(decode::<WorkspaceList>) {
                 Ok(l) => {
-                    if self.st.current.is_none()
+                    let selecting = self.st.current.is_none();
+                    if selecting
                         && let Some(first) = l.workspaces.iter().find(|w| w.experiment_of.is_none())
                     {
                         self.st.current = Some(first.name.clone());
@@ -1247,8 +1314,14 @@ impl App {
                     // A mount that is up no longer needs its launch shown
                     // unless it failed.
                     self.st.workspaces = Some(l.workspaces);
+                    if selecting && self.st.current.is_some() && self.st.screen.per_workspace() {
+                        self.load_screen();
+                    }
                 }
-                Err(e) => self.err("Listing workspaces failed", e),
+                Err(e) => {
+                    self.st.workspaces = None;
+                    self.err("Listing workspaces failed", e);
+                }
             },
             Call::WorkspacesAdd(_) => {
                 let r = result.and_then(decode::<WorkspaceAdded>);
@@ -1292,8 +1365,8 @@ impl App {
                 }
                 self.send(Call::WorkspacesList);
             }
-            Call::Status { workspace, .. } => {
-                if self.st.current.as_deref() != Some(&workspace) {
+            Call::Status { ref workspace, .. } => {
+                if self.st.current.as_ref() != Some(workspace) || self.status_call(workspace.clone()) != call {
                     return;
                 }
                 match result.and_then(decode::<Status>) {
@@ -1301,7 +1374,7 @@ impl App {
                         self.st.status = Some(s);
                         self.st.status_error = None;
                     }
-                    Err(e) => self.st.status_error = Some(e.to_string()),
+                    Err(e) => { self.st.status = None; self.st.status_error = Some(e.to_string()); }
                 }
             }
             Call::Subject { workspace, reference } => {
@@ -1371,7 +1444,7 @@ impl App {
                         self.st.overview.overview = Some(o);
                         self.st.overview.error = None;
                     }
-                    Err(e) => self.st.overview.error = Some(e.to_string()),
+                    Err(e) => { self.st.overview.overview = None; self.st.overview.error = Some(e.to_string()); }
                 }
             }
             Call::Revisions { workspace, reference } => {
@@ -1466,6 +1539,14 @@ impl App {
                         p.error = None;
                         p.edited.clear();
                     }
+                    Err(e) if e.code == ErrorCode::Stale && req.base_token.is_some() => {
+                        p.stale = Some(e.message);
+                        p.request.hunks = None;
+                        p.request.base_token = None;
+                        p.hunk_pick.clear();
+                        let whole = p.request.clone();
+                        self.send(Call::Preview(whole));
+                    }
                     Err(e) => p.error = Some(e.to_string()),
                 }
             }
@@ -1488,7 +1569,9 @@ impl App {
                                     workspace: r.workspace.clone(),
                                     reference: r.reference.clone(),
                                 };
+                                let recovery = r.recovery_request.clone();
                                 self.send(c);
+                                if let Some(request) = recovery { self.send(Call::Preview(request)); }
                             }
                         }
                         Err(e) => p.error = Some(e.to_string()),
@@ -1502,6 +1585,10 @@ impl App {
                         });
                         p.preview = None;
                         p.choices.clear();
+                        p.request.hunks = None;
+                        p.request.base_token = None;
+                        p.hunk_pick.clear();
+                        p.detail = None;
                         let req = p.request.clone();
                         self.send(Call::Preview(req));
                     }
@@ -1524,6 +1611,9 @@ impl App {
             },
             Call::CheckpointsList { workspace } => {
                 let r = result.and_then(decode::<Checkpoints>);
+                if let Some(review) = &mut self.st.review && review.workspace == workspace {
+                    review.checkpoints = r.as_ref().map(|c| c.checkpoints.clone()).unwrap_or_default();
+                }
                 if let Some(f) = &mut self.st.new_experiment
                     && f.source == workspace
                 {
@@ -1650,6 +1740,9 @@ impl App {
             Call::ExperimentsDiscard { name, .. } => {
                 match result.and_then(decode::<Lines>) {
                     Ok(l) => {
+                        if self.st.review.as_ref().is_some_and(|rv| rv.workspace == name) {
+                            self.st.review = None;
+                        }
                         let mut lines = vec![format!("Discarded experiment {name}.")];
                         lines.extend(l.lines);
                         self.st.experiments.discarded = Some(lines);
@@ -1713,8 +1806,8 @@ impl App {
         let x = NewExperiment {
             workspace: f.source.clone(),
             name: f.name.trim().to_string(),
-            dir: o(&f.dir),
-            mountpoint: o(&f.mountpoint),
+            dir: (!f.dir.is_empty()).then(|| f.dir.clone()),
+            mountpoint: (!f.mountpoint.is_empty()).then(|| f.mountpoint.clone()),
             from: f.from.clone(),
             overlay: f.worktree && f.overlay,
             application: o(&f.application),

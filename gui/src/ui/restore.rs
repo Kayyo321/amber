@@ -34,122 +34,157 @@ pub fn preview_dialog(st: &mut State, ctx: &egui::Context, out: &mut Vec<Msg>) {
     super::widgets::show_modal(ctx, "preview", |ui| {
         ui.set_width((screen.width() - 80.0).clamp(400.0, 1100.0));
         let req = p.request.clone();
-        ui.label(
-            RichText::new(format!("{} {} - preview", kind_words(&req.kind), req.reference))
-                .size(20.0)
-                .strong(),
-        );
-        if let Some(paths) = &req.paths {
-            ui.label(RichText::new(format!("Only the {} selected files", paths.len())).weak());
+        if p.applying {
+            loading(ui, &format!("the result of {} {} in {}", kind_words(&req.kind), req.reference, req.workspace));
+            return;
         }
-        if let Some(h) = &req.hunks {
-            let list: Vec<String> = h.iter().map(|n| n.to_string()).collect();
-            ui.label(RichText::new(format!("Only hunks {} of this revision", list.join(", "))).weak());
+        let has_actions = p.preview.is_some() && p.detail.is_none();
+        let max_h = screen.height() - if has_actions { 205. } else { 100. };
+        let scroll = ("plan-body", &req.workspace, &req.reference, p.detail.as_ref().map(|d| d.path.clone()));
+        egui::ScrollArea::vertical().id_salt(scroll).min_scrolled_height(max_h).max_height(max_h).show(ui, |ui| {
+            preview_body(ui, p, &req, screen.height(), out);
+        });
+        if !has_actions {
+            return;
         }
-        if let Some(sel) = &p.preselect {
-            ui.label(
-                RichText::new(format!(
-                    "You chose {} files before this preview; every other file is set to keep. Check each choice.",
-                    sel.len()
-                ))
-                .weak(),
-            );
+        let Some(pv) = &p.preview else { return };
+        ui.separator();
+        let n = p.changing();
+        if p.hunks_changed() {
+            ui.colored_label(ORANGE, "Hunk selection changed. Preview the new selection before applying.");
         }
-        ui.label(RichText::new("A preview changes nothing. Only the button below applies it.").weak());
-        if let Some(why) = &p.stale {
-            warn_box(
-                ui,
-                &format!(
-                    "The files changed after the last preview, so Amber refused to apply it: {why}\n\
-                     This is a new preview. Check it again before applying."
-                ),
-            );
-        }
-        if let Some(e) = &p.error {
-            error_box(ui, e);
-        }
-        let Some(pv) = p.preview.clone() else {
-            if p.error.is_none() {
-                loading(ui, "the preview");
+        ui.horizontal_wrapped(|ui| {
+            let text = format!("Apply: change {n} file{}", if n == 1 { "" } else { "s" });
+            let ok = pv.mounted && n > 0 && !p.hunks_changed();
+            let r = primary(ui, ok, &text, &text);
+            if r.clicked() {
+                out.push(Msg::Apply);
             }
             if btn(ui, "Cancel", "Cancel preview").clicked() {
                 out.push(Msg::ClosePreview);
             }
-            return;
-        };
-        if p.detail.is_some() {
-            detail_view(ui, p, &req, out, screen.height());
-            return;
-        }
-        ui.label(RichText::new(&pv.title).size(16.0).strong());
-        for f in &pv.facts {
-            ui.label(format!("- {f}"));
-        }
-        if !pv.mounted {
-            warn_box(
-                ui,
-                "This workspace isn't mounted. Amber applies a restoration only through its mount, so \
-                 applying is not possible now. Mount it from the Workspaces screen, then preview again.",
-            );
-        }
-
-        // Counts of the decisions as given.
-        let count = |d: Decision| pv.files.iter().filter(|f| f.decision == d).count();
-        let conflicts = count(Decision::Conflict);
-        ui.horizontal_wrapped(|ui| {
-            for d in [
-                Decision::Exact,
-                Decision::Review,
-                Decision::Merged,
-                Decision::Conflict,
-                Decision::AlreadyRestored,
-                Decision::MissingHistory,
-            ] {
-                let n = count(d.clone());
-                if n > 0 {
-                    decision_chip(ui, &d);
-                    ui.label(format!("{n}"));
-                }
-            }
         });
-        if conflicts > 0 {
-            egui::Frame::new()
-                .fill(RED.linear_multiply(0.14))
-                .stroke(egui::Stroke::new(1.0, RED))
-                .corner_radius(6.0)
-                .inner_margin(8.0)
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{conflicts} {} with later changes. {} kept unless you choose \
-                             otherwise; choosing the earlier state discards the later changes to that file.",
-                            if conflicts == 1 { "file conflicts" } else { "files conflict" },
-                            if conflicts == 1 { "It is" } else { "They are" }
-                        ))
-                        .color(ui.visuals().strong_text_color()),
-                    );
-                });
-        }
+        ui.label(RichText::new("Amber takes a checkpoint of the selected files before applying.").weak().small());
+    });
+}
 
-        ui.add_space(4.0);
-        let max_h = (screen.height() - 380.0).max(160.0);
-        egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).id_salt("preview-files").show(ui, |ui| {
-            for f in &pv.files {
-                let is_conflict = f.decision == Decision::Conflict;
-                let frame = egui::Frame::new()
-                    .fill(if is_conflict { RED.linear_multiply(0.08) } else { ui.visuals().faint_bg_color })
-                    .stroke(egui::Stroke::new(1.0, if is_conflict { RED } else { ui.visuals().widgets.noninteractive.bg_stroke.color }))
-                    .corner_radius(6.0)
-                    .inner_margin(6.0);
-                frame.show(ui, |ui| {
+fn preview_body(ui: &mut Ui, p: &mut PreviewState, req: &PreviewRequest, height: f32, out: &mut Vec<Msg>) {
+    ui.label(
+        RichText::new(format!("Preview {} {}  /  {}", kind_words(&req.kind).to_lowercase(), req.reference, req.workspace))
+            .size(20.0)
+            .strong(),
+    );
+    if let Some(paths) = &req.paths {
+        ui.label(RichText::new(format!("Only the {} selected files", paths.len())).weak());
+    }
+    if let Some(h) = &req.hunks {
+        let list: Vec<String> = h.iter().map(|n| n.to_string()).collect();
+        ui.label(RichText::new(format!("Only hunks {} of this revision", list.join(", "))).weak());
+    }
+    if let Some(sel) = &p.preselect {
+        ui.label(
+            RichText::new(format!(
+                "You chose {} files before this preview; every other file is set to keep. Check each choice.",
+                sel.len()
+            ))
+            .weak(),
+        );
+    }
+
+    if let Some(why) = &p.stale {
+        warn_box(
+            ui,
+            &format!(
+                "The files changed after the last preview, so Amber refused to apply it: {why}\n\
+                     This is a new preview. Check it again before applying."
+            ),
+        );
+    }
+    if let Some(e) = &p.error {
+        error_box(ui, e);
+    }
+    let Some(pv) = p.preview.as_ref() else {
+        if p.error.is_none() {
+            loading(ui, "the preview");
+        }
+        if btn(ui, "Cancel", "Cancel preview").clicked() {
+            out.push(Msg::ClosePreview);
+        }
+        return;
+    };
+    if p.detail.is_some() {
+        detail_view(ui, p, req, out, height);
+        return;
+    }
+    ui.label(RichText::new(&pv.title).size(16.0).strong());
+    for f in &pv.facts {
+        ui.weak(f);
+    }
+    if !pv.mounted {
+        warn_box(
+            ui,
+            "This workspace isn't mounted. Amber applies a restoration only through its mount, so \
+                 applying is not possible now. Mount it from the Workspaces screen, then preview again.",
+        );
+    }
+
+    // Counts of the decisions as given.
+    let count = |d: Decision| pv.files.iter().filter(|f| f.decision == d).count();
+    let conflicts = count(Decision::Conflict);
+    ui.horizontal_wrapped(|ui| {
+        for d in [
+            Decision::Exact,
+            Decision::Review,
+            Decision::Merged,
+            Decision::Conflict,
+            Decision::AlreadyRestored,
+            Decision::MissingHistory,
+        ] {
+            let n = count(d.clone());
+            if n > 0 {
+                let ink = if d == Decision::Conflict { RED } else { GREY };
+                ui.colored_label(ink, format!("{n} {}", d.as_str()));
+            }
+        }
+    });
+    if conflicts > 0 {
+        egui::Frame::new()
+            .fill(RED.gamma_multiply(0.06))
+            .stroke(egui::Stroke::new(1.0, RED.gamma_multiply(0.45)))
+            .corner_radius(6.0)
+            .inner_margin(8.0)
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{conflicts} {} with later changes. {} kept by default. \
+                             Taking the earlier state discards those changes.",
+                        if conflicts == 1 { "file conflicts" } else { "files conflict" },
+                        if conflicts == 1 { "It is" } else { "They are" }
+                    ))
+                    .color(ui.visuals().strong_text_color()),
+                );
+            });
+    }
+
+    ui.add_space(4.0);
+    ui.spacing_mut().interact_size.y = 22.;
+    ui.spacing_mut().item_spacing.y = 4.;
+    for f in &pv.files {
+        let is_conflict = f.decision == Decision::Conflict;
+        let frame = egui::Frame::new()
+            .fill(if is_conflict { RED.gamma_multiply(0.05) } else { ui.visuals().faint_bg_color })
+            .stroke(egui::Stroke::new(1.0, if is_conflict { RED.gamma_multiply(0.5) } else { LINE }))
+            .corner_radius(6.0)
+            .inner_margin(6.0);
+        frame.show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
-                        decision_chip(ui, &f.decision);
                         ui.label(RichText::new(&f.path).monospace().strong());
+                        decision_chip(ui, &f.decision);
                         ui.label(RichText::new(format!("+{}", f.added)).color(GREEN).monospace());
                         ui.label(RichText::new(format!("-{}", f.removed)).color(RED).monospace());
                         if f.conflicts > 0 {
-                            chip(ui, &format!("{} conflicting regions", f.conflicts), RED);
+                            chip(ui, &format!("{} conflicting region{}", f.conflicts, if f.conflicts == 1 { "" } else { "s" }), RED);
                         }
                     });
                     if !f.note.is_empty() {
@@ -160,19 +195,21 @@ pub fn preview_dialog(st: &mut State, ctx: &egui::Context, out: &mut Vec<Msg>) {
                             ui.label(RichText::new("Nothing to choose: this file is left as it is.").weak());
                             return;
                         }
-                        ui.label(RichText::new("Choice:").weak());
+
                         let cur = p.choices.entry(f.path.clone()).or_insert_with(|| f.default.clone());
                         for c in &f.choices {
-                            let r = ui.radio(*cur == *c, choice_words(c));
+                            let chosen = *cur == *c;
+                            let ink = if chosen { ui.visuals().strong_text_color() } else { GREY };
+                            let r = ui.radio(chosen, RichText::new(choice_words(c)).color(ink));
                             let lab = format!("{}: {}", c.as_str(), f.path);
-                            let sel = *cur == *c;
-                            r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, sel, lab.clone()));
+
+                            r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, chosen, lab.clone()));
                             if r.clicked() {
                                 *cur = c.clone();
                             }
                         }
                         if f.default == Choice::Apply {
-                            ui.label(RichText::new("(applied unless you keep it)").weak().small());
+                            ui.label(RichText::new("Default: apply").weak().small());
                         }
                     });
                     if matches!(f.decision, Decision::Merged | Decision::Conflict) || f.choices.contains(&Choice::Edited) {
@@ -235,71 +272,43 @@ pub fn preview_dialog(st: &mut State, ctx: &egui::Context, out: &mut Vec<Msg>) {
                                     }
                                 }
                                 let pick: Vec<u64> = p.hunk_pick.iter().copied().collect();
-                                if btn_enabled(ui, !pick.is_empty(), format!("Preview only the selected hunks ({})", pick.len()), "Preview selected hunks").clicked() {
+                                let label = if pick.is_empty() { "Preview whole file".to_string() } else { format!("Preview selected hunks ({})", pick.len()) };
+                                if btn_enabled(ui, pick.as_slice() != req.hunks.as_deref().unwrap_or_default(), label, "Preview selected hunks").clicked() {
                                     out.push(Msg::PreviewHunks(pick));
                                 }
                             });
                     }
                 });
-                ui.add_space(3.0);
-            }
-        });
+        ui.add_space(3.0);
+    }
 
-        ui.collapsing("Amber's full preview text", |ui| {
-            egui::ScrollArea::vertical().max_height(160.0).id_salt("preview-text").show(ui, |ui| {
-                ui.monospace(&pv.text);
-            });
+    ui.collapsing("Amber's full preview text", |ui| {
+        egui::ScrollArea::vertical().max_height(160.0).id_salt("preview-text").show(ui, |ui| {
+            ui.monospace(&pv.text);
         });
-
-        ui.add_space(6.0);
-        let n = p.changing();
-        ui.horizontal(|ui| {
-            let text = format!(
-                "Apply: change {n} file{}",
-                if n == 1 { "" } else { "s" }
-            );
-            let ok = pv.mounted && n > 0 && !p.applying;
-            let r = primary(ui, ok, &text, &text);
-            if r.clicked() {
-                out.push(Msg::Apply);
-            }
-            if p.applying {
-                ui.spinner();
-                ui.label("Applying...");
-            }
-            if btn(ui, "Cancel", "Cancel preview").clicked() {
-                out.push(Msg::ClosePreview);
-            }
-        });
-        ui.label(
-            RichText::new(
-                "Amber takes a checkpoint of these files first, and never touches the Git index, HEAD or branches.",
-            )
-            .weak()
-            .small(),
-        );
     });
 }
 
 pub fn result_screen(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
     let Some(v) = &st.applied else { return };
     let a = &v.applied;
-    title(ui, &format!("{} {}: done", kind_words(&v.request.kind), v.request.reference));
-    card(ui, |ui| {
-        let head = match &a.restoration {
-            Some(r) => format!("Restoration {r} changed {} of {} files.", a.applied, a.total),
-            None => "Nothing was selected, so nothing changed.".to_string(),
-        };
-        ui.label(RichText::new(head).size(16.0).strong());
-        match &a.checkpoint {
-            Some(c) => ui.label(format!("Before changing anything, Amber took checkpoint {c} of these files.")),
-            None => ui.label("Amber reported no pre-restore checkpoint."),
-        };
-        lines_box(ui, &a.lines);
-    });
-    let restored: Vec<_> = a.files.iter().filter(|f| f.outcome == Outcome::Restored).collect();
-    let left: Vec<_> = a.files.iter().filter(|f| f.outcome != Outcome::Restored).collect();
-    egui::ScrollArea::vertical().max_height(ui.available_height() - 60.0).auto_shrink([false, true]).show(ui, |ui| {
+    title(ui, &format!("{} {}  /  {}", kind_words(&v.request.kind), v.request.reference, v.request.workspace));
+    egui::ScrollArea::vertical().id_salt("result").max_height((ui.available_height() - 56.).max(100.)).show(ui, |ui| {
+        card(ui, |ui| {
+            let head = match &a.restoration {
+                Some(r) => format!("Restoration {r} changed {} of {} files.", a.applied, a.total),
+                None => "Nothing was selected, so nothing changed.".to_string(),
+            };
+            ui.label(RichText::new(head).size(16.0).strong());
+            match &a.checkpoint {
+                Some(c) => ui.label(format!("Before changing anything, Amber took checkpoint {c} of these files.")),
+                None => ui.label("Amber reported no pre-restore checkpoint."),
+            };
+            lines_box(ui, &a.lines);
+        });
+        let restored: Vec<_> = a.files.iter().filter(|f| f.outcome == Outcome::Restored).collect();
+        let left: Vec<_> = a.files.iter().filter(|f| f.outcome != Outcome::Restored).collect();
+
         subtitle(ui, &format!("Restored ({})", restored.len()));
         for f in &restored {
             ui.horizontal(|ui| {
@@ -324,8 +333,8 @@ pub fn result_screen(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
     ui.horizontal(|ui| {
         if let Some(rr) = &a.restoration
             && primary(ui, true, "Take this back", "Take this back")
-            .on_hover_text("Previews undoing this restoration: it reverses exactly what it applied.")
-            .clicked()
+                .on_hover_text("Previews undoing this restoration: it reverses exactly what it applied.")
+                .clicked()
         {
             out.push(Msg::OpenPreview(PreviewRequest {
                 workspace: v.request.workspace.clone(),
@@ -333,6 +342,7 @@ pub fn result_screen(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
                 reference: rr.clone(),
                 paths: None,
                 hunks: None,
+                base_token: None,
             }));
         }
         if btn(ui, "Close", "Close result").clicked() {
@@ -369,6 +379,7 @@ pub fn recovery_screen(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
                         reference: p.reference.clone(),
                         paths: None,
                         hunks: None,
+                        base_token: None,
                     }));
                 }
             });
@@ -388,7 +399,7 @@ pub fn recovery_screen(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
         empty_state(ui, "No restorations yet", "Undo, restore and import all start with a preview from the timeline.");
         return;
     }
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+    egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
         egui::Grid::new("restorations").striped(true).num_columns(7).spacing([12.0, 4.0]).show(ui, |ui| {
             for h in ["Ref", "Time", "Kind", "Source", "State", "Applied", ""] {
                 ui.label(RichText::new(h).strong());
@@ -413,6 +424,7 @@ pub fn recovery_screen(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
                         reference: r.reference.clone(),
                         paths: None,
                         hunks: None,
+                        base_token: None,
                     }));
                 }
                 ui.end_row();
@@ -432,7 +444,7 @@ fn side_column(ui: &mut Ui, title: &str, side: Option<&Side>, width: f32, id: &s
             Some(s) => {
                 ui.label(RichText::new(super::diff::side_text(s)).weak().small());
                 if let Some(t) = &s.text {
-                    egui::ScrollArea::both().max_height(220.0).id_salt(("side", id)).show(ui, |ui| {
+                    egui::ScrollArea::both().max_width(width).max_height(130.0).id_salt(("side", id)).show(ui, |ui| {
                         ui.add(egui::Label::new(RichText::new(t).monospace()).extend());
                     });
                 }
@@ -470,16 +482,16 @@ fn detail_view(ui: &mut Ui, p: &mut PreviewState, req: &PreviewRequest, out: &mu
     let Some(dv) = &mut p.detail else { return };
     let path = dv.path.clone();
     ui.horizontal(|ui| {
-        if btn(ui, "< Back to the preview", "Back to the preview").clicked() {
+        if btn(ui, "Back to preview", "Back to the preview").clicked() {
             out.push(Msg::CloseDetail);
         }
         ui.label(RichText::new(format!("Three-way view: {path}")).size(16.0).strong());
     });
-    ui.label(RichText::new("Opening this view changes nothing.").weak());
     if let Some(e) = &dv.error {
         error_box(ui, &format!("Amber could not describe {path}: {e}"));
         return;
     }
+    ui.label(RichText::new("Opening this view changes nothing.").weak());
     let Some(d) = dv.detail.clone() else {
         loading(ui, "the three versions");
         return;
@@ -489,7 +501,7 @@ fn detail_view(ui: &mut Ui, p: &mut PreviewState, req: &PreviewRequest, out: &mu
     ui.horizontal_wrapped(|ui| {
         decision_chip(ui, &d.decision);
         if d.conflicts > 0 {
-            chip(ui, &format!("{} overlapping regions", d.conflicts), RED);
+            chip(ui, &format!("{} overlapping region{}", d.conflicts, if d.conflicts == 1 { "" } else { "s" }), RED);
         }
         ui.label(&d.note);
     });
@@ -508,10 +520,12 @@ fn detail_view(ui: &mut Ui, p: &mut PreviewState, req: &PreviewRequest, out: &mu
         }
         return;
     }
-    let w = (ui.available_width() / 4.0 - 10.0).max(120.0);
+    let w = (ui.available_width() / 2.0 - 8.0).max(120.0);
     ui.horizontal_top(|ui| {
         side_column(ui, b, Some(&d.before), w, "before");
         side_column(ui, a, Some(&d.after), w, "after");
+    });
+    ui.horizontal_top(|ui| {
         side_column(ui, "Current (the file now)", Some(&d.current), w, "current");
         side_column(ui, "Proposed result", d.proposed.as_ref(), w, "proposed");
     });

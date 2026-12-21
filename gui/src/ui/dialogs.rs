@@ -7,7 +7,7 @@ use crate::app::{Msg, State};
 use crate::launch::StepState;
 use crate::protocol::{AddWorkspace, Call};
 
-use super::picker::Picker;
+use super::picker::{Picker, protocol_path};
 use super::widgets::*;
 
 fn opt(s: &str) -> Option<String> {
@@ -44,14 +44,14 @@ pub fn add_workspace(st: &mut State, ctx: &egui::Context, out: &mut Vec<Msg>) {
             ui.add(egui::TextEdit::singleline(&mut f.dir).hint_text("/home/you/Projects/app").desired_width(380.0))
                 .labelled_by(l.id);
             if btn(ui, "Browse...", "Browse for folder").clicked() {
-                f.picker = Some(Picker::new(Some(std::path::Path::new(&f.dir))));
+                f.picker = Some(Picker::new(Some(std::path::Path::new(&crate::launch::unescape_path(&f.dir)))));
             }
         });
         if let Some(p) = &mut f.picker {
             let mut picked = None;
             card(ui, |ui| picked = p.show(ui));
             if let Some(d) = picked {
-                f.dir = d.display().to_string();
+                f.dir = protocol_path(&d);
                 f.picker = None;
             }
         }
@@ -76,9 +76,9 @@ pub fn add_workspace(st: &mut State, ctx: &egui::Context, out: &mut Vec<Msg>) {
                 f.busy = true;
                 f.error = None;
                 out.push(Msg::Call(Call::WorkspacesAdd(AddWorkspace {
-                    dir: f.dir.trim().to_string(),
+                    dir: f.dir.clone(),
                     name: opt(&f.name),
-                    mountpoint: opt(&f.mountpoint),
+                    mountpoint: (!f.mountpoint.is_empty()).then(|| f.mountpoint.clone()),
                     automount: f.automount,
                     hide_history: f.hide_history,
                     application: opt(&f.application),
@@ -198,7 +198,7 @@ pub fn new_experiment(st: &mut State, ctx: &egui::Context, out: &mut Vec<Msg>) {
                 .weak()
                 .small(),
             );
-            let dir = f.dir.trim();
+            let dir = f.dir.as_str();
             match (&backing, dir.is_empty()) {
                 (Some(b), false) => {
                     ui.label(RichText::new("This command runs first, then Amber registers the worktree:").strong());
@@ -212,7 +212,7 @@ pub fn new_experiment(st: &mut State, ctx: &egui::Context, out: &mut Vec<Msg>) {
             field(ui, "Folder", &mut f.dir, "optional; Amber chooses one outside the workspace");
             ui.label(
                 RichText::new(
-                    "Without a worktree, Amber copies the files itself, so uncommitted changes are always included.",
+                    "Amber copies the files held by the starting checkpoint into an empty folder. A folder with files is registered as it is.",
                 )
                 .weak()
                 .small(),
@@ -226,7 +226,7 @@ pub fn new_experiment(st: &mut State, ctx: &egui::Context, out: &mut Vec<Msg>) {
             });
             if let Some(d) = picked {
                 let name = if f.name.trim().is_empty() { "experiment" } else { f.name.trim() };
-                f.dir = d.join(name).display().to_string();
+                f.dir = protocol_path(&d.join(name));
                 f.picker = None;
             }
         }
@@ -293,9 +293,9 @@ pub fn export(st: &mut State, ctx: &egui::Context, out: &mut Vec<Msg>) {
             let mut picked = None;
             card(ui, |ui| picked = p.show(ui));
             if let Some(d) = picked {
-                let name = std::path::Path::new(&f.to).file_name().map(|n| n.to_string_lossy().into_owned());
-                let name = name.unwrap_or_else(|| format!("{}.patch", f.reference));
-                f.to = d.join(name).display().to_string();
+                let name = std::path::Path::new(&crate::launch::unescape_path(&f.to)).file_name().map(|n| n.to_owned());
+                let name = name.unwrap_or_else(|| format!("{}.patch", f.reference).into());
+                f.to = protocol_path(&d.join(name));
                 f.picker = None;
             }
         }
@@ -314,7 +314,7 @@ pub fn export(st: &mut State, ctx: &egui::Context, out: &mut Vec<Msg>) {
                 out.push(Msg::Call(Call::Export {
                     workspace: f.workspace.clone(),
                     reference: f.reference.clone(),
-                    to: f.to.trim().to_string(),
+                    to: f.to.clone(),
                     format: f.format.clone(),
                 }));
             }

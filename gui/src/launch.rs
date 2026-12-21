@@ -278,10 +278,11 @@ impl Launcher {
             .unwrap_or_else(|| Captured::success(Vec::new()))
     }
 
-    /// `git -C BACKING status --porcelain=v1 --branch`: read-only.
+    /// `git --no-optional-locks -C BACKING status --porcelain=v1 --branch`: read-only.
     pub fn git_status_argv(backing: &str) -> Argv {
         Argv::new([
             OsString::from("git"),
+            "--no-optional-locks".into(),
             "-C".into(),
             unescape_path(backing),
             "status".into(),
@@ -636,7 +637,7 @@ mod tests {
     fn git_commands_only_read_or_add_a_worktree() {
         assert_eq!(
             Launcher::git_status_argv("/p/neura").display(),
-            "git -C /p/neura status --porcelain=v1 --branch"
+            "git --no-optional-locks -C /p/neura status --porcelain=v1 --branch"
         );
         assert_eq!(Launcher::git_show_argv("/p", GitSide::Head, "src/a b.rs").display(), "git -C /p show 'HEAD:./src/a b.rs'");
         assert_eq!(Launcher::git_show_argv("/p", GitSide::Index, "a.rs").display(), "git -C /p show :./a.rs");

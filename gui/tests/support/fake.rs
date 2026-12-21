@@ -489,7 +489,7 @@ impl Fake {
                 }
                 Ok(json!({}))
             }
-            "forget.preview" => Ok(json!({"revisions": 3, "checkpoints": 1, "lines": ["3 revisions of this path go"]})),
+            "forget.preview" => Ok(json!({"token":"forget-reviewed","revisions": 3, "checkpoints": 1, "lines": ["3 revisions of this path go"]})),
             "forget" => Ok(json!({"revisions": 3, "objects": 2, "bytes": 4096})),
             "integrations.list" => Ok(to(&self.data.entry(wsname).or_default().integrations)),
             _ => e("unknown-method", method),

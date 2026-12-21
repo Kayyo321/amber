@@ -18,13 +18,7 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
             }
         });
     });
-    ui.label(
-        RichText::new(
-            "Applications must open a workspace's mountpoint. Changes made in the backing folder \
-             directly are not recorded as they happen.",
-        )
-        .weak(),
-    );
+    ui.weak("Open the mountpoint in your editor. Amber records changes made through that folder.");
     ui.add_space(6.0);
 
     unmount_result(st, ui);
@@ -34,11 +28,7 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
         return;
     };
     if list.is_empty() {
-        empty_state(
-            ui,
-            "No workspaces yet",
-            "Add a folder, such as a Git repository, to start recording its history.",
-        );
+        empty_state(ui, "No workspaces yet", "Add a folder, such as a Git repository, to start recording its history.");
         return;
     }
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -50,57 +40,53 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
 }
 
 fn workspace_card(st: &mut State, ui: &mut Ui, w: &Workspace, out: &mut Vec<Msg>) {
-    card(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(&w.name).size(18.0).strong());
-            protection_badge(ui, &w.protection);
+    ui.push_id(&w.name, |ui| {
+        ui.separator();
+        ui.add_space(6.);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(&w.name).size(20.).strong());
             if let Some(p) = &w.experiment_of {
-                chip(ui, &format!("experiment of {p}"), BLUE);
+                ui.weak(format!("Experiment of {p}"));
             }
             if let Some(g) = &w.git {
-                git_chip(ui, g);
+                ui.colored_label(BLUE, git_label(g));
                 if let (Some(_), Some(c)) = (&g.branch, &g.commit) {
                     ui.label(RichText::new(short(c)).monospace().weak());
                 }
             } else {
-                ui.label(RichText::new("not a Git repository").weak());
-            }
-            if st.current.as_deref() == Some(&w.name) {
-                chip(ui, "selected", AMBER);
+                ui.weak("No Git repository");
             }
         });
         protection_line(ui, &w.protection, &w.notes, w.mounted);
-        egui::Grid::new(("ws-grid", &w.name)).num_columns(2).spacing([12.0, 2.0]).show(ui, |ui| {
-            ui.label(RichText::new("Mountpoint").weak());
-            ui.horizontal(|ui| {
-                ui.monospace(&w.mountpoint);
-                ui.label(RichText::new("(open applications here)").weak().small());
-            });
-            ui.end_row();
-            ui.label(RichText::new("Backing folder").weak());
-            ui.monospace(&w.backing);
-            ui.end_row();
-            ui.label(RichText::new("Options").weak());
-            let mut opts = vec![];
+        ui.horizontal_wrapped(|ui| {
+            ui.weak("Mountpoint");
+            ui.monospace(&w.mountpoint);
             if w.automount {
-                opts.push("mounts at login".to_string());
+                ui.weak("Mounts at login");
             }
             if w.hide_history {
-                opts.push(".amber/ history hidden".to_string());
+                ui.weak(".amber/ hidden");
             }
             if let Some(a) = &w.application {
-                opts.push(format!("application: {a}"));
+                ui.weak(a);
             }
-            ui.label(if opts.is_empty() { "none".to_string() } else { opts.join(", ") });
-            ui.end_row();
         });
-
+        ui.horizontal_wrapped(|ui| {
+            ui.weak("Backing folder");
+            ui.monospace(&w.backing);
+        });
         if let Some(job) = st.mounts.get(&w.name) {
             mount_job(ui, job, w.mounted);
         }
 
         ui.horizontal_wrapped(|ui| {
-            if primary(ui, true, "Open timeline", &format!("Open timeline {}", w.name)).clicked() {
+            let label = format!("Open timeline {}", w.name);
+            let timeline = if st.current.as_ref() == Some(&w.name) {
+                primary(ui, true, "Open timeline", &label)
+            } else {
+                btn(ui, "Open timeline", &label)
+            };
+            if timeline.clicked() {
                 out.push(Msg::SelectWorkspace(w.name.clone()));
             }
             if btn(ui, "Overview", &format!("Overview of {}", w.name)).clicked() {
@@ -123,7 +109,7 @@ fn workspace_card(st: &mut State, ui: &mut Ui, w: &Workspace, out: &mut Vec<Msg>
                     out.push(Msg::Mount(w.name.clone()));
                 }
             }
-            if btn(ui, "Mount at login...", &format!("Mount at login {}", w.name))
+            if quiet(ui, "Mount at login…", &format!("Mount at login {}", w.name))
                 .on_hover_text("Installs a systemd user service for this workspace.")
                 .clicked()
             {
@@ -136,7 +122,7 @@ fn workspace_card(st: &mut State, ui: &mut Ui, w: &Workspace, out: &mut Vec<Msg>
             if !w.mounted {
                 open.on_disabled_hover_text("Mount the workspace first: an unmounted mountpoint records nothing.");
             }
-            if btn(ui, "Remove...", &format!("Remove {}", w.name)).clicked() {
+            if quiet(ui, "Remove…", &format!("Remove {}", w.name)).clicked() {
                 out.push(Msg::Ask(Confirm {
                     title: format!("Remove workspace {}?", w.name),
                     body: vec![
@@ -153,37 +139,36 @@ fn workspace_card(st: &mut State, ui: &mut Ui, w: &Workspace, out: &mut Vec<Msg>
 }
 
 fn mount_job(ui: &mut Ui, job: &crate::launch::MountJob, mounted: bool) {
-    egui::Frame::new()
-        .fill(ui.visuals().extreme_bg_color)
-        .corner_radius(6.0)
-        .inner_margin(8.0)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| match &job.state {
-                MountState::Running if mounted => {
-                    chip(ui, "mount running", GREEN);
-                    ui.monospace(job.argv.display());
-                }
-                MountState::Running => {
-                    ui.spinner();
-                    ui.label("Mounting:");
-                    ui.monospace(job.argv.display());
-                }
-                MountState::Ended(s) => {
-                    chip(ui, "mount process ended", if mounted { GREY } else { RED });
-                    ui.label(format!("{} {s}", job.argv.display()));
-                }
-                MountState::FailedToStart(e) => {
-                    chip(ui, "could not start", RED);
-                    ui.label(format!("{}: {e}", job.argv.display()));
-                }
-            });
-            if !job.log.trim().is_empty() {
-                ui.label(RichText::new("Its output:").weak());
-                egui::ScrollArea::vertical().max_height(120.0).stick_to_bottom(true).id_salt(("mountlog", &job.workspace)).show(ui, |ui| {
-                    ui.monospace(job.log.trim_end());
-                });
+    egui::Frame::new().fill(ui.visuals().extreme_bg_color).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
+        ui.horizontal(|ui| match &job.state {
+            MountState::Running if mounted => {
+                chip(ui, "mount running", GREEN);
+                ui.monospace(job.argv.display());
+            }
+            MountState::Running => {
+                ui.spinner();
+                ui.label("Mounting:");
+                ui.monospace(job.argv.display());
+            }
+            MountState::Ended(s) => {
+                chip(ui, "mount process ended", if mounted { GREY } else { RED });
+                ui.label(format!("{} {s}", job.argv.display()));
+            }
+            MountState::FailedToStart(e) => {
+                chip(ui, "could not start", RED);
+                ui.label(format!("{}: {e}", job.argv.display()));
             }
         });
+        if !job.log.trim().is_empty() {
+            ui.label(RichText::new("Its output:").weak());
+            egui::ScrollArea::vertical().max_height(120.0).stick_to_bottom(true).id_salt(("mountlog", &job.workspace)).show(
+                ui,
+                |ui| {
+                    ui.monospace(job.log.trim_end());
+                },
+            );
+        }
+    });
 }
 
 /// What the last unmount answered: open files keep a workspace mounted.
@@ -194,9 +179,7 @@ pub fn unmount_result(st: &mut State, ui: &mut Ui) {
             if u.open_files.is_empty() {
                 ui.label(RichText::new(format!("Unmount of {name}")).strong());
             } else {
-                ui.label(
-                    RichText::new(format!("{name} stays mounted: these files are open")).color(ORANGE).strong(),
-                );
+                ui.label(RichText::new(format!("{name} stays mounted: these files are open")).color(ORANGE).strong());
                 for f in &u.open_files {
                     ui.monospace(f);
                 }

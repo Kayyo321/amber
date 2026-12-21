@@ -43,6 +43,7 @@ fn apply_sends_choices_and_leaves_out_empty_lists() {
         reference: "s3".into(),
         paths: Some(vec!["a.rs".into()]),
         hunks: None,
+        base_token: None,
     };
     let call = Call::Apply(ApplyRequest {
         preview,
@@ -64,7 +65,7 @@ fn apply_sends_choices_and_leaves_out_empty_lists() {
 #[test]
 fn destructive_requests_need_confirmation() {
     let ws = || "w".to_string();
-    assert!(Call::Forget { workspace: ws(), path: "p".into() }.needs_confirmation());
+    assert!(Call::Forget { workspace: ws(), path: "p".into(), token: "t".into() }.needs_confirmation());
     assert!(Call::CheckpointsDelete { workspace: ws(), reference: "c1".into() }.needs_confirmation());
     assert!(Call::SessionsDelete { workspace: ws(), reference: "s1".into() }.needs_confirmation());
     assert!(Call::WorkspacesRemove { name: ws() }.needs_confirmation());
@@ -76,6 +77,7 @@ fn destructive_requests_need_confirmation() {
         reference: "c1".into(),
         paths: None,
         hunks: None,
+        base_token: None,
     })
     .needs_confirmation());
 }
@@ -319,10 +321,13 @@ fn second_round_requests() {
 
     let mut req = PreviewRequest::new("w", RestoreKind::Restore, "v9");
     req.hunks = Some(vec![0, 2]);
+    req.base_token = Some("whole".into());
     assert_eq!(Call::Preview(req.clone()).params()["hunks"], json!([0, 2]));
-    let pf = Call::PreviewFile { request: req.clone(), path: "a".into() };
+    let pf = Call::PreviewFile { request: req.clone(), path: "a".into(), token: "partial".into() };
     assert_eq!(pf.method(), "preview.file");
     assert_eq!(pf.params()["path"], "a");
+    assert_eq!(pf.params()["token"], "partial");
+    assert_eq!(pf.params()["base_token"], "whole");
     let mut edited = std::collections::BTreeMap::new();
     edited.insert("a".to_string(), "mine\n".to_string());
     let a = Call::Apply(ApplyRequest { preview: req, token: "t".into(), select: vec![], earlier: vec![], theirs: vec![], keep: vec![], edited });

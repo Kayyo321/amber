@@ -12,11 +12,10 @@ use crate::protocol::{
 use super::widgets::*;
 
 pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
-    let checkpoints = st.checkpoints.list.clone().unwrap_or_default();
     let current = st.current.clone().unwrap_or_default();
     let Some(rv) = &mut st.review else { return };
-    ui.horizontal(|ui| {
-        if btn(ui, "< Back", "Back").on_hover_text("Escape").clicked() {
+    ui.horizontal_wrapped(|ui| {
+        if btn(ui, "Back", "Back").on_hover_text("Escape").clicked() {
             out.push(Msg::CloseReview);
         }
         ui.label(RichText::new(format!("Review {}", rv.reference)).size(20.0).strong());
@@ -28,109 +27,107 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
         error_box(ui, &format!("Amber could not describe {}: {e}", rv.reference));
         return;
     }
-    let Some(s) = rv.subject.clone() else {
+    egui::ScrollArea::vertical().id_salt(("review", &rv.workspace, &rv.reference)).auto_shrink([false, true]).show(
+        ui,
+        |ui| {
+            review_body(ui, rv, &current, out);
+        },
+    );
+}
+
+fn review_body(ui: &mut Ui, rv: &mut crate::app::Review, current: &str, out: &mut Vec<Msg>) {
+    let checkpoints = &rv.checkpoints;
+    let Some(s) = rv.subject.as_ref() else {
         loading(ui, &rv.reference);
         return;
     };
     let is_session = matches!(s.kind, EntryKind::Session | EntryKind::Group);
-
-    egui::ScrollArea::vertical().id_salt("review-top").max_height(ui.available_height() * 0.6).auto_shrink([false, true]).show(ui, |ui| {
-        card(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(&s.who).strong().color(AMBER).size(16.0));
-                ui.label(RichText::new("-").weak());
-                ui.label(RichText::new(&s.title).strong().size(16.0));
-                chip(ui, s.kind.as_str(), GREY);
-                if s.pinned == Some(true) {
-                    chip(ui, "pinned", AMBER);
-                }
-            });
-            egui::Grid::new("facts").num_columns(2).spacing([14.0, 3.0]).show(ui, |ui| {
-                ui.label(RichText::new("Ref").weak());
-                ui.monospace(&s.reference);
-                ui.end_row();
-                ui.label(RichText::new("Who").weak());
-                ui.label(format!("{} (a label, not an identity)", s.who));
-                ui.end_row();
-                ui.label(RichText::new("From").weak());
-                ui.label(&s.from.text);
-                ui.end_row();
-                ui.label(RichText::new("To").weak());
-                ui.label(s.to.as_ref().map_or("not ended", |t| t.text.as_str()));
-                ui.end_row();
-                ui.label(RichText::new("Files").weak());
-                match &s.counts {
-                    Some(c) => ui.label(format!(
-                        "{} modified, {} created, {} deleted; {} revisions",
-                        c.modified, c.created, c.deleted, c.revisions
-                    )),
-                    None => ui.label(format!("{} files listed", s.files.len())),
-                };
-                ui.end_row();
-                if let Some(a) = &s.attribution {
-                    ui.label(RichText::new("Attribution").weak());
-                    ui.label(format!(
-                        "files by the confidence of their changes: {} confirmed, {} observed, {} mixed, {} unattributed",
-                        a.confirmed, a.observed, a.mixed, a.unattributed
-                    ));
-                    ui.end_row();
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                confidence_chip(ui, s.confidence.as_ref());
-                coverage_chip(ui, s.coverage.as_ref());
-            });
-            let color = match (&s.confidence, &s.coverage) {
-                (Some(crate::protocol::Confidence::Confirmed), Some(crate::protocol::Coverage::Complete)) => GREY,
-                _ => ORANGE,
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(&s.title).size(21.).strong());
+        if !s.who.is_empty() {
+            ui.weak(&s.who).on_hover_text("A label alone cannot confirm identity.");
+        }
+        chip(ui, s.kind.as_str(), GREY);
+        if s.pinned == Some(true) {
+            chip(ui, "pinned", GREY);
+        }
+    });
+    ui.weak(format!("{}  –  {}", s.from.text, s.to.as_ref().map_or("in progress", |t| t.text.as_str())));
+    egui::Grid::new("facts")
+        .num_columns(2)
+        .spacing([14.0, 3.0])
+        .max_col_width((ui.available_width() - 110.).max(160.))
+        .show(ui, |ui| {
+            ui.label(RichText::new("Files").weak());
+            match &s.counts {
+                Some(c) => ui.label(format!(
+                    "{} modified, {} created, {} deleted; {} revisions",
+                    c.modified, c.created, c.deleted, c.revisions
+                )),
+                None => ui.label(format!("{} files listed", s.files.len())),
             };
-            notes_box(ui, &s.notes, color);
-            if !s.results.is_empty() {
-                ui.label(RichText::new("Recorded results").strong());
-                for r in &s.results {
-                    result_line(ui, r);
+            ui.end_row();
+            if let Some(a) = &s.attribution {
+                ui.label(RichText::new("Attribution").weak());
+                ui.label(format!(
+                    "{} confirmed, {} observed, {} mixed, {} unattributed",
+                    a.confirmed, a.observed, a.mixed, a.unattributed
+                ));
+                ui.end_row();
+            }
+        });
+    ui.horizontal_wrapped(|ui| {
+        confidence_chip(ui, s.confidence.as_ref());
+        coverage_chip(ui, s.coverage.as_ref());
+    });
+    let color = match (&s.confidence, &s.coverage) {
+        (Some(crate::protocol::Confidence::Confirmed), Some(crate::protocol::Coverage::Complete)) => GREY,
+        _ => ORANGE,
+    };
+    notes_box(ui, &s.notes, color);
+    if !s.results.is_empty() {
+        ui.label(RichText::new("Recorded results").strong());
+        for r in &s.results {
+            result_line(ui, r);
+        }
+    }
+
+    if rv.recovery_request.is_some() {
+        card(ui, |ui| {
+            ui.label(RichText::new("What an undo would do now").strong());
+            match &rv.recovery {
+                None => loading(ui, "the preview"),
+                Some(Err(e)) => {
+                    ui.label(RichText::new(format!("Amber didn't preview it: {e}")).color(ORANGE));
+                }
+                Some(Ok(pv)) => {
+                    ui.horizontal_wrapped(|ui| {
+                        for (d, words) in [
+                            (Decision::Exact, "restore exactly"),
+                            (Decision::Review, "need review"),
+                            (Decision::Merged, "merge around later changes"),
+                            (Decision::Conflict, "conflict"),
+                            (Decision::AlreadyRestored, "already restored"),
+                            (Decision::MissingHistory, "missing history"),
+                        ] {
+                            let n = pv.files.iter().filter(|f| f.decision == d).count();
+                            if n > 0 {
+                                let color = match d {
+                                    Decision::Conflict => RED,
+                                    Decision::MissingHistory => ORANGE,
+                                    _ => GREY,
+                                };
+                                chip(ui, &format!("{n} {words}"), color);
+                            }
+                        }
+                    });
+                    for f in &pv.facts {
+                        ui.label(RichText::new(f).weak());
+                    }
                 }
             }
         });
-
-        if rv.recovery_request.is_some() {
-            card(ui, |ui| {
-                ui.label(RichText::new("What an undo would do now").strong());
-                ui.label(
-                    RichText::new(format!("Amber's preview of undoing {}; showing it applies nothing.", rv.reference))
-                        .weak()
-                        .small(),
-                );
-                match &rv.recovery {
-                    None => loading(ui, "the preview"),
-                    Some(Err(e)) => {
-                        ui.label(RichText::new(format!("Amber didn't preview it: {e}")).color(ORANGE));
-                    }
-                    Some(Ok(pv)) => {
-                        ui.horizontal_wrapped(|ui| {
-                            for (d, words) in [
-                                (Decision::Exact, "restore exactly"),
-                                (Decision::Review, "need review"),
-                                (Decision::Merged, "merge around later changes"),
-                                (Decision::Conflict, "conflict"),
-                                (Decision::AlreadyRestored, "already restored"),
-                                (Decision::MissingHistory, "missing history"),
-                            ] {
-                                let n = pv.files.iter().filter(|f| f.decision == d).count();
-                                if n > 0 {
-                                    decision_chip(ui, &d);
-                                    ui.label(format!("{n} {words}"));
-                                }
-                            }
-                        });
-                        for f in &pv.facts {
-                            ui.label(RichText::new(format!("- {f}")).weak());
-                        }
-                    }
-                }
-            });
-        }
-    });
+    }
 
     // Actions: restorations only where the timeline entry listed them.
     let ws = rv.workspace.clone();
@@ -142,7 +139,7 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
             match a {
                 Action::Undo => {
                     let text = if s.kind == EntryKind::Restoration { "Take back" } else { "Undo eligible changes" };
-                    if primary(ui, true, text, &format!("{text} {reference}")).clicked() {
+                    if primary(ui, true, "Preview undo", &format!("{text} {reference}")).clicked() {
                         out.push(Msg::OpenPreview(PreviewRequest::new(&ws, RestoreKind::Undo, &reference)));
                     }
                     if is_session
@@ -157,12 +154,13 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
                     }
                 }
                 Action::Restore => {
-                    if primary(ui, true, "Restore", &format!("Restore {reference}")).clicked() {
+                    if primary(ui, true, "Preview restore", &format!("Restore {reference}")).clicked() {
                         out.push(Msg::OpenPreview(PreviewRequest::new(&ws, RestoreKind::Restore, &reference)));
                     }
                     // Only a checkpoint's restore takes a list of paths.
                     if s.kind == EntryKind::Checkpoint
-                        && btn_enabled(ui, n > 0, format!("Restore selected files ({n})"), "Restore selected files").clicked()
+                        && btn_enabled(ui, n > 0, format!("Restore selected files ({n})"), "Restore selected files")
+                            .clicked()
                     {
                         let mut req = PreviewRequest::new(&ws, RestoreKind::Restore, &reference);
                         req.paths = Some(selected.clone());
@@ -184,7 +182,7 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
             if btn(ui, "Discard...", &format!("Discard {ws}")).clicked() {
                 out.push(Msg::Ask(Confirm {
                     title: format!("Discard experiment {ws}?"),
-                    body: vec!["Amber removes the experiment's registration and its recorded history.".into()],
+                    body: vec!["Amber removes the registration. Its files and recorded history remain on disk.".into()],
                     button: format!("Discard {ws}"),
                     call: Call::ExperimentsDiscard { workspace: parent.clone(), name: ws.clone() },
                 }));
@@ -293,7 +291,7 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
     }
     let mut open_diff = None;
     let mut open_history = None;
-    let list_h = if rv.diff.is_some() { 160.0 } else { ui.available_height() - 10.0 };
+    let list_h = if rv.diff.is_some() { 185.0 } else { 520.0 };
     let selectable = (s.kind == EntryKind::Checkpoint && rv.actions.contains(&Action::Restore))
         || (is_session && rv.actions.contains(&Action::Undo))
         || rv.import_into.is_some();
@@ -301,7 +299,7 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
         for (i, f) in s.files.iter().enumerate() {
             let open = rv.diff.as_ref().is_some_and(|d| d.path == f.path);
             let bg = if open {
-                AMBER.linear_multiply(0.12)
+                ui.visuals().selection.bg_fill
             } else if i % 2 == 1 {
                 ui.visuals().faint_bg_color
             } else {
@@ -323,13 +321,22 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
                             }
                         }
                     }
+                    let path = egui::Label::new(RichText::new(&f.path).monospace().strong()).wrap();
+                    if ui.available_width() >= 690. {
+                        ui.allocate_ui(egui::vec2(230., 22.), |ui| {
+                            ui.set_width(230.);
+                            ui.add(path);
+                        });
+                    } else {
+                        ui.add(path);
+                    }
                     let r = ui.add(egui::Button::selectable(open, "Diff"));
                     let lab = format!("Diff {}", f.path);
                     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, lab.clone()));
                     if r.clicked() {
                         open_diff = Some(f.path.clone());
                     }
-                    if btn(ui, "History", &format!("History of {}", f.path)).clicked() {
+                    if quiet(ui, "History", &format!("History of {}", f.path)).clicked() {
                         open_history = Some(f.path.clone());
                     }
                     let c = match f.change {
@@ -337,7 +344,10 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
                         ChangeKind::Deleted => RED,
                         _ => BLUE,
                     };
-                    chip(ui, f.change.as_str(), c);
+                    ui.allocate_ui(egui::vec2(70., 20.), |ui| {
+                        ui.set_width(70.);
+                        ui.colored_label(c, f.change.as_str());
+                    });
                     ui.label(RichText::new(format!("+{}", f.added)).color(GREEN).monospace());
                     ui.label(RichText::new(format!("-{}", f.removed)).color(RED).monospace());
                     ui.label(RichText::new(format!("{} rev.", f.revisions)).weak());
@@ -350,7 +360,7 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
                     if !f.writers.is_empty() {
                         ui.label(RichText::new(format!("by {}", f.writers.join(", "))).weak());
                     }
-                    ui.add(egui::Label::new(RichText::new(&f.path).monospace().strong()).wrap());
+
                     if let Some(old) = &f.renamed_from {
                         ui.label(RichText::new(format!("(renamed from {old})")).weak());
                     }
@@ -366,13 +376,22 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
     }
     if let Some(d) = &rv.diff {
         let path = d.path.clone();
+        let scroll_key = ui.scope_id().with("shown-diff");
+        let last = ui.data(|data| data.get_temp::<u64>(scroll_key));
+        if let Some(id) = d.request
+            && last != Some(id)
+            && !d.loading
+        {
+            ui.scroll_to_cursor(Some(egui::Align::TOP));
+            ui.data_mut(|data| data.insert_temp(scroll_key, id));
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(format!("Compare {path}:")).weak());
             let l = ui.label("Checkpoint");
             egui::ComboBox::from_id_salt("review-checkpoint")
                 .selected_text(rv.checkpoint.clone().unwrap_or_else(|| "choose".into()))
                 .show_ui(ui, |ui| {
-                    for c in &checkpoints {
+                    for c in checkpoints {
                         let t = format!("{} {} ({})", c.reference, c.name.clone().unwrap_or_default(), c.time.text);
                         ui.selectable_value(&mut rv.checkpoint, Some(c.reference.clone()), t);
                     }
@@ -389,9 +408,7 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
                     title: format!("checkpoint {c} to the file now"),
                 });
             }
-            if s.kind == EntryKind::Session
-                && btn(ui, "Session start to now", "Compare session start with now").clicked()
-            {
+            if s.kind == EntryKind::Session && btn(ui, "Session start to now", "Compare session start with now").clicked() {
                 out.push(Msg::ReviewCompare {
                     path: path.clone(),
                     from: End::Named(format!("start:{reference}")),

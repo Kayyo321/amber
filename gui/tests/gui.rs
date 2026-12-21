@@ -269,6 +269,7 @@ fn a_server_that_cannot_start_is_shown_and_can_be_restarted() {
     });
     let app = App::new("/nonexistent/amber".into(), connect, Launcher::recording());
     let mut h = egui_kittest::Harness::builder()
+        .with_context_setup(amber_gui::ui::setup_style)
         .with_size([1280.0, 1400.0])
         .with_max_steps(40)
         .build_ui_state(|ui, app: &mut App| amber_gui::ui::frame(ui, app), app);
@@ -466,7 +467,7 @@ fn overview_shows_what_amber_gives_and_git_state_as_gits() {
     h.run();
     h.get_by_label_contains("node_modules/");
     h.state().launcher.respond(
-        "git -C /home/user/Projects/neura status --porcelain=v1 --branch",
+        "git --no-optional-locks -C /home/user/Projects/neura status --porcelain=v1 --branch",
         amber_gui::launch::Captured::success("## experiment/concurrent-gc\n M src/main.rs\n"),
     );
     h.get_by_label("View Git state").click();
@@ -478,7 +479,7 @@ fn overview_shows_what_amber_gives_and_git_state_as_gits() {
     assert_eq!(fake.lock().unwrap().requests("workspaces.unmount").len(), 1);
     assert_eq!(
         h.state().launcher.recorded(),
-        vec!["git -C /home/user/Projects/neura status --porcelain=v1 --branch"],
+        vec!["git --no-optional-locks -C /home/user/Projects/neura status --porcelain=v1 --branch"],
         "git only reads"
     );
 }
@@ -493,6 +494,8 @@ fn an_older_server_without_overview_is_said_plainly() {
     h.get_by_label_contains("Amber didn't give an overview: unknown-method");
     h.get_by_label("Activity").click();
     h.run();
+    h.get_by_label("Filters").click();
+    h.run();
     h.get_by_label_contains("Amber offered no branches to filter by (unknown-method");
     h.get_by_label("Review s4");
 }
@@ -504,6 +507,8 @@ fn filters_are_sent_for_the_server_to_select() {
     // Branches are shown only where Amber recorded them.
     assert_eq!(h.query_all_by_label("on main").count(), 2);
     assert!(h.query_by_label("on detached:9f5ab5f").is_none());
+    h.get_by_label("Filters").click();
+    h.run();
     h.get_by_label_contains("a checkout's own writes are recorded on the branch it left");
     h.get_by_label("Branch").click();
     h.run();
@@ -1005,4 +1010,109 @@ fn the_preview_can_be_cancelled_after_the_three_way_view() {
     h.get_by_label("Cancel preview").click();
     h.run();
     assert!(h.state().st.preview.is_none(), "after back");
+}
+
+#[test]
+fn changing_hunks_cannot_apply_the_previous_plan() {
+    use amber_gui::app::Msg;
+    let (mut h, fake) = harness(Fake::demo());
+    h.state_mut().handle(Msg::OpenHistory { path: "src/scheduler.rs".into() });
+    h.run();
+    h.get_by_label("Restore version v183").click();
+    h.run();
+    h.get_by_label("apply: src/scheduler.rs").click();
+    h.run();
+    assert!(h.state().st.preview.as_ref().unwrap().apply_request().is_some());
+    h.get_by_label("Hunk 1 of src/scheduler.rs").click();
+    h.run();
+    h.get_by_label_contains("Hunk selection changed");
+    h.state_mut().handle(Msg::Apply);
+    assert!(fake.lock().unwrap().requests("apply").is_empty());
+    h.get_by_label("Preview selected hunks").click();
+    h.run();
+    h.get_by_label("apply: src/scheduler.rs").click();
+    h.run();
+    h.get_by_label("Hunk 1 of src/scheduler.rs").click();
+    h.run();
+    assert!(h.state().st.preview.as_ref().unwrap().apply_request().is_none());
+    h.get_by_label("Preview selected hunks").click();
+    h.run();
+    assert!(fake.lock().unwrap().requests("preview").last().unwrap()["params"].get("hunks").is_none());
+}
+
+#[test]
+fn a_late_forget_preview_cannot_follow_a_workspace_switch() {
+    use amber_gui::{app::Msg, protocol::Call};
+    let (mut h, fake) = harness(Fake::demo());
+    h.state_mut().handle(Msg::Call(Call::ForgetPreview {
+        workspace: "neura".into(), path: "src/scheduler.rs".into(),
+    }));
+    h.state_mut().handle(Msg::SelectWorkspace("website".into()));
+    h.run();
+    assert_eq!(h.state().st.current.as_deref(), Some("website"));
+    assert!(h.state().st.coverage.forget_preview.is_none());
+    assert!(fake.lock().unwrap().requests("forget").is_empty());
+}
+
+#[test]
+fn do_not_lose_an_in_flight_apply_to_escape() {
+    use amber_gui::app::Msg;
+    let (mut h, fake) = harness(Fake::demo());
+    open_timeline(&mut h);
+    h.get_by_label("Undo eligible changes s4").click();
+    h.run();
+    h.state_mut().handle(Msg::Apply);
+    h.state_mut().handle(Msg::ClosePreview);
+    assert!(h.state().st.preview.as_ref().unwrap().applying);
+    h.run();
+    h.get_by_label("Take this back");
+    assert_eq!(fake.lock().unwrap().requests("apply").len(), 1);
+}
+
+#[test]
+fn compact_overview_can_review_and_cancel_without_applying() {
+    let (mut h, fake) = harness(Fake::demo());
+    h.set_size(eframe::egui::vec2(760.,480.));
+    h.run();
+    h.get_by_label("Overview").click();
+    h.run();
+    h.get_by_label("Undo eligible changes s4").click();
+    h.run();
+    h.get_by_label("Cancel preview").click();
+    h.run();
+    assert!(h.state().st.preview.is_none());
+    assert!(fake.lock().unwrap().requests("apply").is_empty());
+}
+
+#[test]
+fn experiment_review_opens_its_own_history() {
+    let (mut h, fake) = harness(Fake::demo());
+    h.get_by_label("Experiments").click();
+    h.run();
+    h.get_by_label("Review experiment faster-scheduler").click();
+    h.run();
+    h.get_by_label("History of src/runtime.rs").click();
+    h.run();
+    assert_eq!(fake.lock().unwrap().requests("history")[0]["params"]["workspace"], "faster-scheduler");
+}
+
+#[test]
+fn picker_preserves_raw_path_bytes() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::ffi::OsStr;
+    let raw = OsStr::from_bytes(b"/tmp/literal\\x41/\xff\n/caf\xc3\xa9 ");
+    let encoded = amber_gui::ui::picker::protocol_path(raw.as_ref());
+    assert_eq!(amber_gui::launch::unescape_path(&encoded), raw);
+    assert!(!encoded.contains('\n'));
+}
+
+#[test]
+fn null_id_parse_error_finishes_the_request() {
+    use amber_gui::{App, client::Client, launch::Launcher};
+    let mut app = App::new("amber".into(), Box::new(|| Ok(Client::in_process(Box::new(|_| {
+        json!({"id":null,"ok":false,"error":{"code":"parse","message":"bad line"}}).to_string()
+    })))), Launcher::recording());
+    app.tick(0.);
+    assert_eq!(app.st.busy, 0);
+    assert!(matches!(app.st.conn, amber_gui::app::Conn::Down { .. }));
 }

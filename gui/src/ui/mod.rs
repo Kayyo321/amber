@@ -3,8 +3,8 @@
 
 pub mod checkpoints;
 pub mod coverage;
-pub mod diff;
 pub mod dialogs;
+pub mod diff;
 pub mod experiments;
 pub mod history;
 pub mod overview;
@@ -12,6 +12,8 @@ pub mod picker;
 pub mod restore;
 pub mod review;
 pub mod sessions;
+mod shell;
+pub use shell::{icon, setup_style};
 pub mod settings;
 pub mod timeline;
 pub mod widgets;
@@ -39,18 +41,15 @@ pub fn frame(ui: &mut Ui, app: &mut App) {
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
 }
 
-/// Sets the look once.
-pub fn setup_style(ctx: &egui::Context) {
-    ctx.all_styles_mut(|s| {
-        s.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        s.spacing.button_padding = egui::vec2(10.0, 4.0);
-        s.visuals.selection.bg_fill = AMBER.linear_multiply(0.55);
-        s.visuals.hyperlink_color = AMBER;
-        s.visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, AMBER);
-    });
-}
-
 fn shortcuts(ui: &Ui, st: &State, out: &mut Vec<Msg>) {
+    if st.add_workspace.is_some()
+        || st.new_experiment.is_some()
+        || st.export.is_some()
+        || st.service.is_some()
+        || st.preview.as_ref().is_some_and(|p| p.applying)
+    {
+        return;
+    }
     ui.input(|i| {
         if i.key_pressed(Key::Escape) {
             if st.confirm.is_some() {
@@ -64,6 +63,9 @@ fn shortcuts(ui: &Ui, st: &State, out: &mut Vec<Msg>) {
             } else if st.review.is_some() {
                 out.push(Msg::CloseReview);
             }
+        }
+        if st.preview.is_some() || st.confirm.is_some() {
+            return;
         }
         if i.key_pressed(Key::F5) {
             out.push(Msg::Refresh);
@@ -79,6 +81,7 @@ fn shortcuts(ui: &Ui, st: &State, out: &mut Vec<Msg>) {
                 Key::Num7,
                 Key::Num8,
                 Key::Num9,
+                Key::Num0,
             ];
             for (k, s) in keys.iter().zip(Screen::ALL) {
                 if i.key_pressed(*k) {
@@ -138,7 +141,7 @@ fn render(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
                 ui.label(format!("Amber binary: {}", st.amber_bin.display()));
                 ui.label(
                     "Start the interface with --amber PATH, or set AMBER_BIN, to use another binary. \
-                     Nothing was changed while it was down.",
+                     If a request was interrupted, check its outcome before retrying.",
                 );
                 ui.add_space(8.0);
                 if btn(ui, "Restart server", "Restart server").clicked() {
@@ -149,39 +152,43 @@ fn render(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
         }
     }
 
-    top_bar(st, ui, out);
-    nav(st, ui, out);
+    shell::navigation(st, ui, out);
+    shell::toolbar(st, ui, out);
+    let margin = if ui.available_width() < 720.0 { 14 } else { 26 };
 
-    egui::CentralPanel::default().show(ui, |ui| {
-        banners(st, ui, out);
-        if st.applied.is_some() {
-            restore::result_screen(st, ui, out);
-        } else if st.review.is_some() {
-            review::show(st, ui, out);
-        } else if st.screen.per_workspace() && st.current.is_none() {
-            empty_state(
-                ui,
-                "No workspace selected",
-                "Add a workspace on the Workspaces screen, or choose one above.",
-            );
-            if btn(ui, "Go to Workspaces", "Go to Workspaces").clicked() {
-                out.push(Msg::Go(Screen::Workspaces));
+    egui::CentralPanel::default()
+        .frame(egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin::symmetric(margin, 16)))
+        .show(ui, |ui| {
+            if !st.errors.is_empty() || !st.notices.is_empty() {
+                egui::ScrollArea::vertical()
+                    .id_salt("notifications")
+                    .max_height(ui.available_height() * 0.32)
+                    .show(ui, |ui| banners(st, ui, out));
             }
-        } else {
-            match st.screen {
-                Screen::Workspaces => workspaces::show(st, ui, out),
-                Screen::Overview => overview::show(st, ui, out),
-                Screen::Activity => timeline::show(st, ui, out),
-                Screen::Sessions => sessions::show(st, ui, out),
-                Screen::FileHistory => history::show(st, ui, out),
-                Screen::Checkpoints => checkpoints::show(st, ui, out),
-                Screen::Experiments => experiments::show(st, ui, out),
-                Screen::Recovery => restore::recovery_screen(st, ui, out),
-                Screen::Coverage => coverage::show(st, ui, out),
-                Screen::Settings => settings::show(st, ui, out),
+            if st.applied.is_some() {
+                restore::result_screen(st, ui, out);
+            } else if st.review.is_some() {
+                review::show(st, ui, out);
+            } else if st.screen.per_workspace() && st.current.is_none() {
+                empty_state(ui, "No workspace selected", "Add a workspace on the Workspaces screen, or choose one above.");
+                if btn(ui, "Go to Workspaces", "Go to Workspaces").clicked() {
+                    out.push(Msg::Go(Screen::Workspaces));
+                }
+            } else {
+                match st.screen {
+                    Screen::Workspaces => workspaces::show(st, ui, out),
+                    Screen::Overview => overview::show(st, ui, out),
+                    Screen::Activity => timeline::show(st, ui, out),
+                    Screen::Sessions => sessions::show(st, ui, out),
+                    Screen::FileHistory => history::show(st, ui, out),
+                    Screen::Checkpoints => checkpoints::show(st, ui, out),
+                    Screen::Experiments => experiments::show(st, ui, out),
+                    Screen::Recovery => restore::recovery_screen(st, ui, out),
+                    Screen::Coverage => coverage::show(st, ui, out),
+                    Screen::Settings => settings::show(st, ui, out),
+                }
             }
-        }
-    });
+        });
 
     let ctx = ui.ctx().clone();
     restore::preview_dialog(st, &ctx, out);
@@ -190,71 +197,6 @@ fn render(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
     dialogs::export(st, &ctx, out);
     dialogs::service(st, &ctx, out);
     dialogs::confirm(st, &ctx, out);
-}
-
-fn top_bar(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
-    egui::Panel::top("top").show(ui, |ui| {
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("AMBER").color(AMBER).strong().size(20.0));
-            ui.separator();
-            let names: Vec<String> = st
-                .workspaces
-                .as_ref()
-                .map(|w| w.iter().map(|w| w.name.clone()).collect())
-                .unwrap_or_default();
-            let current = st.current.clone().unwrap_or_else(|| "(none)".into());
-            let label = ui.label("Workspace");
-            egui::ComboBox::from_id_salt("workspace-select")
-                .selected_text(current.clone())
-                .width(200.0)
-                .show_ui(ui, |ui| {
-                    for n in names {
-                        if ui.selectable_label(st.current.as_deref() == Some(&n), &n).clicked() {
-                            out.push(Msg::SelectWorkspace(n));
-                        }
-                    }
-                })
-                .response
-                .labelled_by(label.id);
-            if let Some(w) = st.current_workspace() {
-                protection_badge(ui, &w.protection);
-                if let Some(g) = &w.git {
-                    git_chip(ui, g);
-                }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if btn(ui, "Refresh", "Refresh").on_hover_text("F5").clicked() {
-                    out.push(Msg::Refresh);
-                }
-                if st.busy > 0 {
-                    ui.spinner();
-                }
-                if let Conn::Ready { amber } = &st.conn {
-                    ui.label(RichText::new(format!("amber {amber}")).weak().small());
-                }
-            });
-        });
-        ui.add_space(4.0);
-    });
-}
-
-fn nav(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
-    egui::Panel::left("nav").resizable(false).exact_size(170.0).show(ui, |ui| {
-        ui.add_space(8.0);
-        for (i, s) in Screen::ALL.iter().enumerate() {
-            let selected = st.screen == *s && st.review.is_none() && st.applied.is_none();
-            let r = ui
-                .add_sized([150.0, 28.0], egui::Button::selectable(selected, s.title()))
-                .on_hover_text(format!("Ctrl+{}", i + 1));
-            if r.clicked() {
-                out.push(Msg::Go(*s));
-            }
-        }
-        ui.add_space(16.0);
-        ui.separator();
-        ui.label(RichText::new("Amber decides; this window shows what it says.").weak().small());
-    });
 }
 
 fn banners(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
@@ -277,20 +219,16 @@ fn banners(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
             });
     }
     for (i, n) in st.notices.iter().enumerate().rev().take(4) {
-        egui::Frame::new()
-            .fill(ui.visuals().faint_bg_color)
-            .corner_radius(6.0)
-            .inner_margin(6.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(n);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if btn(ui, "OK", &format!("Dismiss notice {}", i + 1)).clicked() {
-                            out.push(Msg::DismissNotice(i));
-                        }
-                    });
+        egui::Frame::new().fill(ui.visuals().faint_bg_color).corner_radius(6.0).inner_margin(6.0).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(n);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if btn(ui, "OK", &format!("Dismiss notice {}", i + 1)).clicked() {
+                        out.push(Msg::DismissNotice(i));
+                    }
                 });
             });
+        });
     }
 }
 

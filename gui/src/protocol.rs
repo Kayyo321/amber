@@ -666,6 +666,7 @@ pub struct Privacy {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ForgetPreview {
+    pub token: String,
     #[serde(default)]
     pub revisions: u64,
     #[serde(default)]
@@ -957,7 +958,7 @@ pub enum Call {
     Export { workspace: String, reference: String, to: String, format: Format },
     Check { workspace: String, full: bool },
     Preview(PreviewRequest),
-    PreviewFile { request: PreviewRequest, path: String },
+    PreviewFile { request: PreviewRequest, path: String, token: String },
     Apply(ApplyRequest),
     RestoresList { workspace: String },
     CheckpointsList { workspace: String },
@@ -976,7 +977,7 @@ pub enum Call {
     Privacy { workspace: String },
     PrivacySet { workspace: String, task_text: bool },
     ForgetPreview { workspace: String, path: String },
-    Forget { workspace: String, path: String },
+    Forget { workspace: String, path: String, token: String },
     IntegrationsList { workspace: String },
 }
 
@@ -999,11 +1000,12 @@ pub struct PreviewRequest {
     pub paths: Option<Vec<String>>,
     /// For the restore of a `v` ref: only these of its hunks.
     pub hunks: Option<Vec<u64>>,
+    pub base_token: Option<String>,
 }
 
 impl PreviewRequest {
     pub fn new(workspace: &str, kind: RestoreKind, reference: &str) -> PreviewRequest {
-        PreviewRequest { workspace: workspace.into(), kind, reference: reference.into(), paths: None, hunks: None }
+        PreviewRequest { workspace: workspace.into(), kind, reference: reference.into(), paths: None, hunks: None, base_token: None }
     }
 }
 
@@ -1182,7 +1184,7 @@ impl Call {
                 .done(),
             Call::Check { workspace, full } => Params::ws(workspace).set("full", full).done(),
             Call::Preview(p) => preview_params(p).done(),
-            Call::PreviewFile { request, path } => preview_params(request).set("path", path).done(),
+            Call::PreviewFile { request, path, token } => preview_params(request).set("path", path).set("token", token).done(),
             Call::Apply(a) => {
                 let p = preview_params(&a.preview)
                     .set("token", &a.token)
@@ -1241,7 +1243,8 @@ impl Call {
             Call::PrivacySet { workspace, task_text } => {
                 Params::ws(workspace).set("task_text", task_text).done()
             }
-            Call::ForgetPreview { workspace, path } | Call::Forget { workspace, path } => {
+            Call::Forget { workspace, path, token } => Params::ws(workspace).set("path", path).set("token", token).done(),
+            Call::ForgetPreview { workspace, path } => {
                 Params::ws(workspace).set("path", path).done()
             }
         }
@@ -1254,6 +1257,7 @@ fn preview_params(p: &PreviewRequest) -> Params {
         .set("ref", &p.reference)
         .opt("paths", p.paths.as_ref())
         .opt("hunks", p.hunks.as_ref())
+        .opt("base_token", p.base_token.as_ref())
 }
 
 #[cfg(test)]

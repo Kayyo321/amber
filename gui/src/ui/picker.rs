@@ -6,6 +6,34 @@ use std::path::{Path, PathBuf};
 use eframe::egui::{self, RichText, Ui};
 
 use super::widgets::*;
+use crate::launch::unescape_path;
+
+/// Paths selected locally must round-trip through the client protocol, including
+/// literal backslashes and bytes that cannot be displayed in a text field.
+pub fn protocol_path(p: &Path) -> String {
+    use std::fmt::Write;
+    use std::os::unix::ffi::OsStrExt;
+    let mut out = String::new();
+    for chunk in p.as_os_str().as_bytes().utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                c if c.is_control()
+                    || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}') =>
+                {
+                    for byte in c.encode_utf8(&mut [0; 4]).as_bytes() {
+                        write!(out, "\\x{byte:02x}").unwrap();
+                    }
+                }
+                c => out.push(c),
+            }
+        }
+        for byte in chunk.invalid() {
+            write!(out, "\\x{byte:02x}").unwrap();
+        }
+    }
+    out
+}
 
 #[derive(Clone, Debug)]
 pub struct Picker {
@@ -23,14 +51,14 @@ impl Picker {
             .map(Path::to_path_buf)
             .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from("/"));
-        let mut p = Picker { typed: dir.display().to_string(), dir, entries: vec![], error: None, show_hidden: false };
+        let mut p = Picker { typed: protocol_path(&dir), dir, entries: vec![], error: None, show_hidden: false };
         p.read();
         p
     }
 
     pub fn go(&mut self, dir: PathBuf) {
         self.dir = dir;
-        self.typed = self.dir.display().to_string();
+        self.typed = protocol_path(&self.dir);
         self.read();
     }
 
@@ -41,7 +69,7 @@ impl Picker {
             Ok(rd) => {
                 for e in rd.flatten() {
                     let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                    let name = e.file_name().to_string_lossy().into_owned();
+                    let name = protocol_path(Path::new(&e.file_name()));
                     if is_dir && (self.show_hidden || !name.starts_with('.')) {
                         self.entries.push(name);
                     }
@@ -64,14 +92,12 @@ impl Picker {
                 go = std::env::var_os("HOME").map(PathBuf::from);
             }
             let l = ui.label("Folder");
-            let r = ui
-                .add(egui::TextEdit::singleline(&mut self.typed).desired_width(300.0))
-                .labelled_by(l.id);
+            let r = ui.add(egui::TextEdit::singleline(&mut self.typed).desired_width(300.0)).labelled_by(l.id);
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                go = Some(PathBuf::from(&self.typed));
+                go = Some(PathBuf::from(unescape_path(&self.typed)));
             }
             if btn(ui, "Go", "Go to typed folder").clicked() {
-                go = Some(PathBuf::from(&self.typed));
+                go = Some(PathBuf::from(unescape_path(&self.typed)));
             }
         });
         if ui.checkbox(&mut self.show_hidden, "Show hidden folders").changed() {
@@ -80,25 +106,21 @@ impl Picker {
         if let Some(e) = &self.error {
             error_box(ui, e);
         }
-        egui::Frame::new()
-            .fill(ui.visuals().extreme_bg_color)
-            .corner_radius(6.0)
-            .inner_margin(4.0)
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical().max_height(200.0).id_salt("picker").auto_shrink([false, true]).show(ui, |ui| {
-                    if self.entries.is_empty() && self.error.is_none() {
-                        ui.label(RichText::new("No folders here").weak());
+        egui::Frame::new().fill(ui.visuals().extreme_bg_color).corner_radius(6.0).inner_margin(4.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(200.0).id_salt("picker").auto_shrink([false, true]).show(ui, |ui| {
+                if self.entries.is_empty() && self.error.is_none() {
+                    ui.label(RichText::new("No folders here").weak());
+                }
+                for name in &self.entries {
+                    let r = ui.selectable_label(false, format!("{name}/"));
+                    if r.clicked() {
+                        go = Some(self.dir.join(unescape_path(name)));
                     }
-                    for name in &self.entries {
-                        let r = ui.selectable_label(false, format!("{name}/"));
-                        if r.clicked() {
-                            go = Some(self.dir.join(name));
-                        }
-                    }
-                });
+                }
             });
+        });
         ui.horizontal(|ui| {
-            ui.label(RichText::new(self.dir.display().to_string()).monospace());
+            ui.label(RichText::new(protocol_path(&self.dir)).monospace());
             if primary(ui, true, "Use this folder", "Use this folder").clicked() {
                 chosen = Some(self.dir.clone());
             }

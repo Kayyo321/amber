@@ -21,8 +21,7 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
     });
     ui.label(
         RichText::new(format!(
-            "Each experiment is a copy of {ws} with its own mount and history. Importing merges its \
-             changes into {ws} through a preview; {ws}'s own later edits are never overwritten unasked."
+            "Each experiment has its own mount and history. Preview changes before importing them into {ws}."
         ))
         .weak(),
     );
@@ -135,6 +134,7 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
                     }
                     if btn(ui, "Timeline", &format!("Timeline of {}", x.name)).clicked() {
                         out.push(Msg::SelectWorkspace(x.name.clone()));
+                        out.push(Msg::Go(crate::app::Screen::Activity));
                     }
                     if btn(ui, "Import selected changes...", &format!("Import selected changes {}", x.name))
                         .on_hover_text("Opens the experiment's review, where you choose the files.")
@@ -150,7 +150,7 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
                     if btn(ui, "Keep", &format!("Keep {}", x.name)).on_hover_text("Leaves the experiment as it is.").clicked() {
                         out.push(Msg::KeepExperiment(x.name.clone()));
                     }
-                    if primary(ui, true, "Import all...", &format!("Import {}", x.name))
+                    if btn(ui, "Preview import", &format!("Import {}", x.name))
                         .on_hover_text("Previews merging this experiment's changes into the workspace.")
                         .clicked()
                     {
@@ -160,13 +160,14 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
                             reference: x.name.clone(),
                             paths: None,
                             hunks: None,
+                            base_token: None,
                         }));
                     }
                     if btn(ui, "Discard...", &format!("Discard {}", x.name)).clicked() {
                         out.push(Msg::Ask(Confirm {
                             title: format!("Discard experiment {}?", x.name),
                             body: vec![
-                                "Amber removes the experiment's registration and its recorded history.".into(),
+                                "Amber removes the registration. Its recorded history remains on disk.".into(),
                                 format!("Its folder {} is left in place.", x.dir),
                             ],
                             button: format!("Discard {}", x.name),
@@ -182,7 +183,7 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
         ui.horizontal(|ui| {
             let n = st.experiments.compare_with.len();
             let text = if n == 0 { "Compare all".to_string() } else { format!("Compare selected ({n})") };
-            if primary(ui, true, &text, "Compare experiments").clicked() {
+            if btn(ui, &text, "Compare experiments").clicked() {
                 out.push(Msg::Call(Call::ExperimentsCompare {
                     workspace: ws.clone(),
                     names: if n == 0 { None } else { Some(st.experiments.compare_with.iter().cloned().collect()) },

@@ -64,13 +64,14 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
                             compare: true,
                         });
                     }
-                    if primary(ui, true, "Restore", &format!("Restore {}", c.reference)).clicked() {
+                    if btn(ui, "Preview restore", &format!("Restore {}", c.reference)).clicked() {
                         out.push(Msg::OpenPreview(PreviewRequest {
                             workspace: ws.clone(),
                             kind: RestoreKind::Restore,
                             reference: c.reference.clone(),
                             paths: None,
                             hunks: None,
+                            base_token: None,
                         }));
                     }
                     if !renaming && btn(ui, "Rename", &format!("Rename {}", c.reference)).clicked() {

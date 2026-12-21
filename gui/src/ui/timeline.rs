@@ -13,141 +13,127 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
 
     egui::Panel::bottom("timeline-footer").show(ui, |ui| {
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            if primary(ui, true, "+ New AI experiment", "New AI experiment").clicked() {
+        ui.horizontal_wrapped(|ui| {
+            if btn(ui, "New experiment", "New AI experiment").clicked() {
                 out.push(Msg::NewExperiment { from: None, note: None });
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if primary(ui, true, "Create checkpoint", "Create checkpoint").clicked() {
-                    let name = st.checkpoints.new_name.trim().to_string();
-                    out.push(Msg::Call(Call::CheckpointsCreate {
-                        workspace: ws.clone(),
-                        name: if name.is_empty() { None } else { Some(name) },
-                    }));
-                }
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    let l = ui.label("Checkpoint name");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut st.checkpoints.new_name)
-                            .hint_text("optional")
-                            .desired_width(180.0),
-                    )
-                    .labelled_by(l.id);
-                });
-            });
+            let narrow = ui.max_rect().width() < 680.;
+            let l = ui.label(if narrow { "Name" } else { "Checkpoint name" });
+            let width = if narrow { 130. } else { (ui.max_rect().width() - 460.).clamp(140., 280.) };
+            ui.add(egui::TextEdit::singleline(&mut st.checkpoints.new_name).hint_text("Optional").desired_width(width))
+                .labelled_by(l.id);
+            if primary(ui, true, "Create checkpoint", "Create checkpoint").clicked() {
+                let name = st.checkpoints.new_name.trim().to_string();
+                out.push(Msg::Call(Call::CheckpointsCreate {
+                    workspace: ws.clone(),
+                    name: (!name.is_empty()).then_some(name),
+                }));
+            }
         });
         ui.add_space(4.0);
     });
 
-    // Header: workspace, Git branch and the protection line, as the server
-    // gives them.
-    let header_ws = st.status.as_ref().map(|s| s.workspace.clone()).or_else(|| st.current_workspace().cloned());
-    if let Some(w) = &header_ws {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(&w.name).size(22.0).strong());
-            if let Some(g) = &w.git {
-                git_chip(ui, g).on_hover_text("The workspace's current branch, as Amber reads it now.");
-            }
+    ui.horizontal_wrapped(|ui| {
+        title(ui, "Activity");
+        ui.add_space(8.);
+        text_filter(ui, "Search", &mut st.filter.text, "Search loaded entries", 190.);
+        let label = if st.filter.open { "Hide filters" } else { "Filters" };
+        if btn(ui, label, "Filters").clicked() {
+            st.filter.open = !st.filter.open;
+        }
+    });
+    egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt(("timeline", &ws)).show(ui, |ui| {
+        if let Some(w) = st.current_workspace() {
+            protection_line(ui, &w.protection, &w.notes, w.mounted);
             if let Some(p) = &w.experiment_of {
                 chip(ui, &format!("experiment of {p}"), BLUE);
             }
-        });
-        protection_line(ui, &w.protection, &w.notes, w.mounted);
-    }
-
-    if let Some(e) = &st.status_error {
-        error_box(ui, &format!("The timeline could not be read: {e}"));
-    }
-    let Some(status) = st.status.clone() else {
-        if st.status_error.is_none() {
-            loading(ui, "the timeline");
         }
-        return;
-    };
+        if let Some(e) = &st.status_error {
+            error_box(ui, &format!("The timeline could not be read: {e}"));
+        }
+        let Some(status) = st.status.clone() else {
+            if st.status_error.is_none() {
+                loading(ui, "the timeline");
+            }
+            return;
+        };
 
-    if !status.proposals.is_empty() {
-        subtitle(ui, "Proposals");
-        ui.label(
-            RichText::new(
-                "Integrations proposed these restorations. Nothing happens unless you preview one and apply it.",
-            )
-            .weak(),
-        );
-        for p in &status.proposals {
-            card(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    chip(ui, "proposal", AMBER);
-                    ui.label(RichText::new(format!("{} proposes restoring {}", p.by, p.reference)).strong());
-                    if let Some(n) = &p.note {
-                        ui.label(format!("\"{n}\""));
-                    }
+        filters(st, ui, &status.entries, out);
+        range_bar(st, ui, &ws, out);
+        if !status.proposals.is_empty() {
+            for p in &status.proposals {
+                card(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        chip(ui, "Proposal", GREY);
+                        ui.label(RichText::new(format!("{} proposes restoring {}", p.by, p.reference)).strong());
+                        if let Some(n) = &p.note {
+                            ui.label(format!("\"{n}\""));
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        if btn(ui, "Review", &format!("Review proposal {}", p.id)).clicked() {
+                            out.push(Msg::OpenReview {
+                                workspace: ws.clone(),
+                                reference: p.reference.clone(),
+                                actions: vec![],
+                                compare: false,
+                            });
+                        }
+                        if btn(ui, "Preview", &format!("Preview proposal {}", p.id)).clicked() {
+                            out.push(Msg::OpenPreview(PreviewRequest {
+                                workspace: ws.clone(),
+                                kind: proposal_kind(&p.reference),
+                                reference: p.reference.clone(),
+                                paths: None,
+                                hunks: None,
+                                base_token: None,
+                            }));
+                        }
+                        if btn(ui, "Dismiss", &format!("Dismiss proposal {}", p.id)).clicked() {
+                            out.push(Msg::Call(Call::ProposalsDismiss { workspace: ws.clone(), id: p.id }));
+                        }
+                    });
                 });
-                ui.horizontal(|ui| {
-                    if btn(ui, "Review", &format!("Review proposal {}", p.id)).clicked() {
-                        out.push(Msg::OpenReview {
-                            workspace: ws.clone(),
-                            reference: p.reference.clone(),
-                            actions: vec![],
-                            compare: false,
-                        });
-                    }
-                    if btn(ui, "Preview", &format!("Preview proposal {}", p.id)).clicked() {
-                        out.push(Msg::OpenPreview(PreviewRequest {
-                            workspace: ws.clone(),
-                            kind: proposal_kind(&p.reference),
-                            reference: p.reference.clone(),
-                            paths: None,
-                            hunks: None,
-                        }));
-                    }
-                    if btn(ui, "Dismiss", &format!("Dismiss proposal {}", p.id)).clicked() {
-                        out.push(Msg::Call(Call::ProposalsDismiss { workspace: ws.clone(), id: p.id }));
-                    }
-                });
-            });
+            }
         }
-    }
 
-    filters(st, ui, &ws, &status.entries, out);
-    range_bar(st, ui, &ws, out);
+        let needle = st.filter.text.to_lowercase();
+        let shown: Vec<&Entry> = status
+            .entries
+            .iter()
+            .filter(|e| {
+                needle.is_empty()
+                    || e.title.to_lowercase().contains(&needle)
+                    || e.summary.to_lowercase().contains(&needle)
+                    || e.who.to_lowercase().contains(&needle)
+                    || e.lines.iter().any(|l| l.to_lowercase().contains(&needle))
+            })
+            .collect();
 
-    let needle = st.filter.text.to_lowercase();
-    let shown: Vec<&Entry> = status
-        .entries
-        .iter()
-        .filter(|e| {
-            needle.is_empty()
-                || e.title.to_lowercase().contains(&needle)
-                || e.summary.to_lowercase().contains(&needle)
-                || e.who.to_lowercase().contains(&needle)
-                || e.lines.iter().any(|l| l.to_lowercase().contains(&needle))
-        })
-        .collect();
-
-    if status.entries.is_empty() {
-        if st.filter.applied.is_empty() {
-            empty_state(
-                ui,
-                "Nothing recorded yet",
-                "Changes made through the mount appear here as sessions, groups and checkpoints.",
-            );
-        } else {
-            empty_state(ui, "Amber lists no entries for this filter", "Clear the filters to see everything.");
+        if status.entries.is_empty() {
+            if st.filter.applied.is_empty() {
+                empty_state(
+                    ui,
+                    "Nothing recorded yet",
+                    "Changes made through the mount appear here as sessions, groups and checkpoints.",
+                );
+            } else {
+                empty_state(ui, "Amber lists no entries for this filter", "Clear the filters to see everything.");
+            }
+            return;
         }
-        return;
-    }
-    if shown.is_empty() {
-        empty_state(ui, "No entries match the search", "Clear the search to see every entry Amber listed.");
-        return;
-    }
+        if shown.is_empty() {
+            empty_state(ui, "No entries match the search", "Clear the search to see every entry Amber listed.");
+            return;
+        }
 
-    egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("timeline").show(ui, |ui| {
         let mut day = "";
         for e in &shown {
             if e.time.day() != day {
                 day = e.time.day();
                 ui.add_space(8.0);
-                ui.label(RichText::new(day).size(16.0).strong().color(AMBER));
+                ui.label(RichText::new(day).size(16.0).strong());
                 ui.separator();
             }
             entry(st, ui, &ws, e, out);
@@ -194,8 +180,18 @@ fn text_filter(ui: &mut Ui, label: &str, value: &mut String, hint: &str, width: 
     ui.add(egui::TextEdit::singleline(value).hint_text(hint).desired_width(width)).labelled_by(l.id);
 }
 
-fn filters(st: &mut State, ui: &mut Ui, ws: &str, entries: &[Entry], out: &mut Vec<Msg>) {
-    let _ = ws;
+fn filters(st: &mut State, ui: &mut Ui, entries: &[Entry], out: &mut Vec<Msg>) {
+    let applied = st.filter.applied.describe();
+    if !applied.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            for a in &applied {
+                chip(ui, a, BLUE);
+            }
+        });
+    }
+    if !st.filter.open {
+        return;
+    }
     ui.add_space(4.0);
     let participants: Vec<(String, String)> = st
         .coverage
@@ -215,12 +211,8 @@ fn filters(st: &mut State, ui: &mut Ui, ws: &str, entries: &[Entry], out: &mut V
         .filter_map(|e| e.reference.clone().map(|r| (r.clone(), format!("{r} {}", e.title))))
         .collect();
     sessions.dedup();
-    egui::CollapsingHeader::new("Filters").id_salt("filters").default_open(true).show(ui, |ui| {
+    card(ui, |ui| {
         let f = &mut st.filter;
-        ui.horizontal_wrapped(|ui| {
-            text_filter(ui, "Search", &mut f.text, "in the entries shown", 160.0);
-            ui.label(RichText::new("(searches what is listed; the fields below ask Amber)").weak().small());
-        });
         ui.horizontal_wrapped(|ui| {
             combo(ui, "Participant", "f-participant", &mut f.participant, &participants, !participants.is_empty());
             text_filter(ui, "Application", &mut f.application, "a participant's label", 120.0);
@@ -231,11 +223,29 @@ fn filters(st: &mut State, ui: &mut Ui, ws: &str, entries: &[Entry], out: &mut V
         });
         ui.horizontal_wrapped(|ui| {
             use crate::protocol::{ChangeKind as K, Confidence as C, Coverage as V};
-            let changes: Vec<_> = [K::Created, K::Modified, K::Deleted, K::Renamed].into_iter().map(|k| { let t = k.as_str().to_string(); (k, t) }).collect();
+            let changes: Vec<_> = [K::Created, K::Modified, K::Deleted, K::Renamed]
+                .into_iter()
+                .map(|k| {
+                    let t = k.as_str().to_string();
+                    (k, t)
+                })
+                .collect();
             combo(ui, "Operation", "f-change", &mut f.change, &changes, true);
-            let confs: Vec<_> = [C::Confirmed, C::Observed, C::Mixed, C::Unattributed].into_iter().map(|c| { let t = confidence_text(&c); (c, t) }).collect();
+            let confs: Vec<_> = [C::Confirmed, C::Observed, C::Mixed, C::Unattributed]
+                .into_iter()
+                .map(|c| {
+                    let t = confidence_text(&c);
+                    (c, t)
+                })
+                .collect();
             combo(ui, "Attribution", "f-confidence", &mut f.confidence, &confs, true);
-            let covs: Vec<_> = [V::Complete, V::Partial, V::None].into_iter().map(|c| { let t = c.as_str().to_string(); (c, t) }).collect();
+            let covs: Vec<_> = [V::Complete, V::Partial, V::None]
+                .into_iter()
+                .map(|c| {
+                    let t = c.as_str().to_string();
+                    (c, t)
+                })
+                .collect();
             combo(ui, "Capture", "f-coverage", &mut f.coverage, &covs, true);
             let results = vec![("passed".to_string(), "passed".to_string()), ("failed".to_string(), "failed".to_string())];
             combo(ui, "Test result", "f-result", &mut f.result, &results, true);
@@ -267,15 +277,6 @@ fn filters(st: &mut State, ui: &mut Ui, ws: &str, entries: &[Entry], out: &mut V
             };
             ui.label(RichText::new(why).weak().small());
         }
-        let applied = st.filter.applied.describe();
-        if !applied.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Amber selected the entries for:").strong());
-                for a in &applied {
-                    chip(ui, a, BLUE);
-                }
-            });
-        }
     });
 }
 
@@ -288,10 +289,8 @@ fn range_bar(st: &mut State, ui: &mut Ui, ws: &str, out: &mut Vec<Msg>) {
         ui.label(RichText::new("Make a session from a time range").strong());
         let show = |x: &Option<(String, String)>| x.as_ref().map_or("not chosen".to_string(), |(_, t)| t.clone());
         ui.label(format!("From {} to {}", show(&f.range_from), show(&f.range_to)));
-        ui.label(
-            RichText::new("A session made afterwards claims nothing about who made the changes.").weak().small(),
-        );
-        ui.horizontal(|ui| {
+        ui.label(RichText::new("A session made afterwards claims nothing about who made the changes.").weak().small());
+        ui.horizontal_wrapped(|ui| {
             let l = ui.label("Range session name");
             ui.add(egui::TextEdit::singleline(&mut f.range_name).desired_width(220.0)).labelled_by(l.id);
             let ok = f.range_from.is_some() && !f.range_name.trim().is_empty();
@@ -352,15 +351,28 @@ fn kind_label(k: &EntryKind) -> &str {
 }
 
 fn entry(st: &mut State, ui: &mut Ui, ws: &str, e: &Entry, out: &mut Vec<Msg>) {
-    card(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(e.time.clock()).monospace().size(15.0).strong());
-            ui.add_space(6.0);
+    ui.push_id((ws, &e.reference, &e.time.text), |ui| {
+        ui.horizontal_top(|ui| {
+            ui.label(RichText::new(e.time.clock()).monospace().size(14.0).weak());
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(14., 22.), egui::Sense::hover());
+            let color = match e.kind {
+                EntryKind::External | EntryKind::Gap => ORANGE,
+                _ => GREY,
+            };
+            ui.painter().circle_stroke(rect.center(), 4., egui::Stroke::new(2., color));
+            let wide = ui.available_width() > 740.;
+            let width = ui.available_width();
             ui.vertical(|ui| {
+                if wide {
+                    ui.set_width(width - 309.);
+                }
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(&e.who).strong().color(AMBER));
-                    ui.label(RichText::new("-").weak());
-                    ui.label(RichText::new(&e.title).strong().size(15.0));
+                    if !e.title.is_empty() {
+                        ui.label(RichText::new(&e.title).strong().size(17.0));
+                    }
+                    if !e.who.is_empty() {
+                        ui.label(RichText::new(&e.who).color(GREY));
+                    }
                     let kind_color = if matches!(e.kind, EntryKind::External | EntryKind::Gap) { ORANGE } else { GREY };
                     chip(ui, kind_label(&e.kind), kind_color);
                     if let Some(r) = &e.reference {
@@ -378,33 +390,47 @@ fn entry(st: &mut State, ui: &mut Ui, ws: &str, e: &Entry, out: &mut Vec<Msg>) {
                     coverage_chip(ui, e.coverage.as_ref());
                     // Only branches Amber recorded; none is inferred.
                     for b in &e.branches {
-                        chip(ui, &format!("on {b}"), BLUE).on_hover_text("The branch Amber recorded this on.");
+                        chip(ui, &format!("on {b}"), GREY).on_hover_text("The branch Amber recorded this on.");
                     }
                 });
                 for l in &e.lines {
                     ui.label(RichText::new(l).weak());
                 }
-                let id = e.reference.clone().unwrap_or_else(|| e.time.text.clone());
-                ui.horizontal_wrapped(|ui| {
-                    if let Some(r) = &e.reference {
-                        for a in &e.actions {
-                            action_button(ui, ws, r, e, a, out);
-                        }
-                    }
-                    ui.add_space(8.0);
-                    if btn(ui, RichText::new("From here").small(), &format!("Range from {id}")).clicked() {
-                        set_range(st, e, true);
-                    }
-                    if btn(ui, RichText::new("To here").small(), &format!("Range to {id}")).clicked() {
-                        set_range(st, e, false);
-                    }
-                });
+                if !wide {
+                    entry_actions(st, ui, ws, e, out);
+                }
             });
+            if wide {
+                ui.vertical(|ui| {
+                    ui.set_width(300.);
+                    entry_actions(st, ui, ws, e, out);
+                });
+            }
         });
+        ui.separator();
     });
 }
 
-fn action_button(ui: &mut Ui, ws: &str, r: &str, e: &Entry, a: &Action, out: &mut Vec<Msg>) {
+fn entry_actions(st: &mut State, ui: &mut Ui, ws: &str, e: &Entry, out: &mut Vec<Msg>) {
+    let id = e.reference.clone().unwrap_or_else(|| e.time.text.clone());
+    ui.horizontal_wrapped(|ui| {
+        if let Some(r) = &e.reference {
+            for a in &e.actions {
+                action_button(ui, ws, r, e, a, out);
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.weak("Select range");
+        if quiet(ui, "Set start", &format!("Range from {id}")).clicked() {
+            set_range(st, e, true);
+        }
+        if quiet(ui, "Set end", &format!("Range to {id}")).clicked() {
+            set_range(st, e, false);
+        }
+    });
+}
+pub(super) fn action_button(ui: &mut Ui, ws: &str, r: &str, e: &Entry, a: &Action, out: &mut Vec<Msg>) {
     match a {
         Action::Review => {
             if btn(ui, "Review", &format!("Review {r}")).clicked() {
@@ -428,24 +454,26 @@ fn action_button(ui: &mut Ui, ws: &str, r: &str, e: &Entry, a: &Action, out: &mu
         }
         Action::Undo => {
             let text = if e.kind == EntryKind::Restoration { "Take back" } else { "Undo eligible changes" };
-            if primary(ui, true, text, &format!("{text} {r}")).clicked() {
+            if btn(ui, "Preview undo", &format!("{text} {r}")).clicked() {
                 out.push(Msg::OpenPreview(PreviewRequest {
                     workspace: ws.into(),
                     kind: RestoreKind::Undo,
                     reference: r.into(),
                     paths: None,
                     hunks: None,
+                    base_token: None,
                 }));
             }
         }
         Action::Restore => {
-            if primary(ui, true, "Restore", &format!("Restore {r}")).clicked() {
+            if btn(ui, "Preview restore", &format!("Restore {r}")).clicked() {
                 out.push(Msg::OpenPreview(PreviewRequest {
                     workspace: ws.into(),
                     kind: RestoreKind::Restore,
                     reference: r.into(),
                     paths: None,
                     hunks: None,
+                    base_token: None,
                 }));
             }
         }

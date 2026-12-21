@@ -25,6 +25,7 @@ pub fn harness(fake: Fake) -> (Harness<'static, App>, Arc<Mutex<Fake>>) {
     });
     let app = App::new(PathBuf::from("/usr/bin/amber"), connect, Launcher::recording());
     let mut h = Harness::builder()
+        .with_context_setup(amber_gui::ui::setup_style)
         .with_size([1280.0, 1400.0])
         .with_max_steps(40)
         .build_ui_state(|ui, app: &mut App| amber_gui::ui::frame(ui, app), app);

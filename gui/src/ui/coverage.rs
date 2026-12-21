@@ -97,24 +97,24 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
         subtitle(ui, "Forget a path");
         ui.label(
             RichText::new(
-                "Removes a path's recorded versions and what checkpoints hold of it. A file that still \
-                 exists keeps the one revision of its current content.",
+                "Removes a path's recorded versions and what checkpoints hold of it. The index \
+                 keeps the last recorded version of a file it considers present. Run a full check first if files changed outside the mount.",
             )
             .weak(),
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let l = ui.label("Path to forget");
             ui.add(egui::TextEdit::singleline(&mut st.coverage.forget_path).desired_width(360.0))
                 .labelled_by(l.id);
-            let ok = !st.coverage.forget_path.trim().is_empty();
+            let ok = !st.coverage.forget_path.is_empty();
             if btn_enabled(ui, ok, "Preview forget", "Preview forget").clicked() {
                 out.push(Msg::Call(Call::ForgetPreview {
                     workspace: ws.clone(),
-                    path: st.coverage.forget_path.trim().into(),
+                    path: st.coverage.forget_path.clone(),
                 }));
             }
         });
-        if let Some((path, p)) = &st.coverage.forget_preview {
+        if let Some((path, p)) = &st.coverage.forget_preview && *path == st.coverage.forget_path {
             card(ui, |ui| {
                 ui.label(
                     RichText::new(format!(
@@ -132,7 +132,7 @@ pub fn show(st: &mut State, ui: &mut Ui, out: &mut Vec<Msg>) {
                             "This can't be undone.".into(),
                         ],
                         button: format!("Forget {path}"),
-                        call: Call::Forget { workspace: ws.clone(), path: path.clone() },
+                        call: Call::Forget { workspace: ws.clone(), path: path.clone(), token: p.token.clone() },
                     }));
                 }
             });
