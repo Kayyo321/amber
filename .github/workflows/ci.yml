@@ -94,4 +94,4 @@ jobs:
       - name: Run the acceptance scenario through the graphical client
         run: |
           command -v cargo
-          cd gui && AMBER_BIN="$GITHUB_WORKSPACE/bazel-bin/crates/daemon/amber" cargo test --locked --test acceptance
+          cd gui && AMBER_STRICT=1 AMBER_BIN="$GITHUB_WORKSPACE/bazel-bin/crates/daemon/amber" cargo test --locked --test acceptance
