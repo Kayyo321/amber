@@ -9,9 +9,30 @@
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
+// The crate's prints go through `output`, which ends a command quietly when its reader has gone
+// instead of panicking as std's macros do. They come before the modules, which use them.
+macro_rules! print {
+    ($($input:tt)*) => { crate::output::put(&format!($($input)*), false) };
+}
+
+macro_rules! println {
+    () => { crate::output::put("", true) };
+    ($($input:tt)*) => { crate::output::put(&format!($($input)*), true) };
+}
+
+macro_rules! eprint {
+    ($($input:tt)*) => { crate::output::complain(&format!($($input)*), false) };
+}
+
+macro_rules! eprintln {
+    () => { crate::output::complain("", true) };
+    ($($input:tt)*) => { crate::output::complain(&format!($($input)*), true) };
+}
+
 mod api;
 mod backend;
 mod capture;
+mod cli_participants;
 mod cli_restore;
 mod cli_status;
 mod client;
@@ -24,6 +45,8 @@ mod adapter;
 mod mcp;
 mod mounting;
 mod ops;
+mod participants;
+mod output;
 mod reconcile;
 mod records;
 mod sqlite;
@@ -113,7 +136,7 @@ pub fn fail(message: &str) -> u8 {
 
 /// Prints every command.
 fn usage() {
-    eprintln!("{}\n{}\n{}\n{}\n{}", USAGE, cli_status::USAGE, cli_restore::USAGE, mcp::USAGE, api::USAGE);
+    eprintln!("{}\n{}\n{}\n{}\n{}\n{}", USAGE, cli_status::USAGE, cli_restore::USAGE, cli_participants::USAGE, mcp::USAGE, api::USAGE);
 }
 
 fn main() -> u8 {
@@ -135,7 +158,7 @@ fn main() -> u8 {
         _ => {}
     }
     // The interface's commands take their own arguments. What they leave is the daemon's.
-    let families: [fn(&[u8], &[Vec<u8>]) -> Option<u8>; 4] = [cli_status::run, cli_restore::run, mcp::run, api::run];
+    let families: [fn(&[u8], &[Vec<u8>]) -> Option<u8>; 5] = [cli_status::run, cli_restore::run, cli_participants::run, mcp::run, api::run];
     for family in families {
         if let Some(code) = family(&command, &args[2..]) {
             return code;

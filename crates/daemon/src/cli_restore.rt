@@ -19,7 +19,7 @@ use amber_plan::coverage::{self as places, Place, Protection, Sight};
 use amber_plan::evidence::Confidence;
 use amber_plan::restore::{self as planner, Choice, Current, Decision, Merge, Party};
 use amber_plan::session::Coverage;
-use amber_review::activity::{self, State};
+use amber_review::activity::{self, Basis, State};
 use amber_review::merge::{self, Merged};
 use amber_review::protocol::{self, Command};
 use amber_review::{diff, text};
@@ -36,6 +36,8 @@ pub const USAGE: &str = "  amber review REF                       what a session
   amber diff REF [PATH] [--stat]         its changes as a diff; for a checkpoint, what changed since
   amber undo REF [--apply TOKEN] [--all] [--select PATH]... [--earlier PATH]... [--keep PATH]...
                                          preview undoing a session, group or restoration; apply with the token
+  amber undo vN [vM]... [--apply TOKEN] [--all] [--select PATH]... [--earlier PATH]... [--keep PATH]...
+                                         preview reversing exactly those revisions, keeping later changes
   amber restore REF [PATH]... [--apply TOKEN] [--all] [--select PATH]... [--keep PATH]...
                                          preview restoring a checkpoint (cN) or a revision (vN)
   amber restores                         the restorations that were applied
@@ -187,7 +189,13 @@ pub fn judge(
         _ => related,
     };
     let decision = planner::decide(confidence, true, known, coverage_complete, outside, related, merge_found);
-    let note = match decision {
+    let note = note_for(decision, confidence, coverage_complete, outside, conflicts, current, earlier);
+    Planned { path: path.to_vec(), earlier, earlier_bytes, later, current, current_bytes, decision, merged, conflicts, note, mode: None }
+}
+
+/// Why Amber offers what it offers for one file, in a line.
+fn note_for(decision: Decision, confidence: Confidence, coverage_complete: bool, outside: bool, conflicts: usize, current: State, earlier: State) -> String {
+    match decision {
         Decision::Exact => "restores exactly".to_string(),
         Decision::Review => {
             if outside {
@@ -221,8 +229,7 @@ pub fn judge(
             }
         }
         Decision::OtherWorkspace => "belongs to another workspace".to_string(),
-    };
-    Planned { path: path.to_vec(), earlier, earlier_bytes, later, current, current_bytes, decision, merged, conflicts, note, mode: None }
+    }
 }
 
 /// Where a workspace's files are read: its mountpoint while it is mounted, or its backing
@@ -272,6 +279,198 @@ fn plan_undo(view: &View, root: &[u8], subject: &Subject, apart: bool, now_ns: i
         command: "undo".to_string(),
         source: view::subject_name(subject),
         title: format!("Undo {}{}: {}", view::subject_name(subject), who, text::display(&selection.title)),
+        facts,
+        files,
+    })
+}
+
+/// What one file of a selective undo is: its transitions to reverse, oldest first, as the state
+/// before and after each run of named revisions that follow each other in the file's history.
+fn chain_of(view: &View, named: &[usize]) -> Vec<(State, State)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for &index in named {
+        let path = &view.changes[index].path;
+        let joined = match runs.last() {
+            Some(&(_, last)) => {
+                // The next revision of the file after the run's last, and it starts where that
+                // one ended: nothing that retention dropped lies between them.
+                let next = view.changes.iter().enumerate().skip(last + 1).find(|(_, it)| it.path == *path).map(|(at, _)| at);
+                next == Some(index) && activity::after(&view.changes[last]) == activity::before(&view.changes[index])
+            }
+            None => false,
+        };
+        match runs.last_mut() {
+            Some(run) if joined => run.1 = index,
+            _ => runs.push((index, index)),
+        }
+    }
+    runs.iter().map(|&(first, last)| (activity::before(&view.changes[first]), activity::after(&view.changes[last]))).collect()
+}
+
+/// `judge` for a file whose transitions are several runs apart: each is taken out of the file in
+/// turn, newest first, by a three-way merge onto what the one before left. `--earlier` takes what
+/// the file held before the oldest, and so discards every change since, named or not.
+fn judge_chain(view: &View, root: &[u8], path: &[u8], runs: &[(State, State)], confidence: Confidence, coverage_complete: bool, outside: bool) -> Planned {
+    if runs.len() == 1 {
+        let (before, after) = runs[0];
+        return judge(root, path, before, view.bytes(before), after, &|| view.bytes(after), confidence, coverage_complete, outside);
+    }
+    let earlier = runs[0].0;
+    let later = runs[runs.len() - 1].1;
+    let earlier_bytes = view.bytes(earlier);
+    let (current, current_bytes) = view::current_state(root, path);
+    let known = current != State::Unknown
+        && runs.iter().all(|(before, after)| *before != State::Unknown && *after != State::Unknown && view.holds(*before) && view.holds(*after))
+        && (earlier == State::Absent || earlier_bytes.is_some());
+    let mut state = current;
+    let mut bytes = current_bytes.clone();
+    let mut exact = true;
+    let mut failed: Option<Merge> = None;
+    let mut conflicts = 0;
+    if known {
+        for (before, after) in runs.iter().rev() {
+            match planner::relate(&activity::state_bytes(state), &activity::state_bytes(*before), &activity::state_bytes(*after)) {
+                Current::IsBefore => {}
+                Current::IsAfter => {
+                    state = *before;
+                    bytes = view.bytes(*before);
+                }
+                Current::Differs => {
+                    exact = false;
+                    let (base, theirs) = (view.bytes(*after), view.bytes(*before));
+                    let present = state != State::Absent && *after != State::Absent && *before != State::Absent;
+                    if !present || !is_plain_text(&bytes) || !is_plain_text(&base) || !is_plain_text(&theirs) {
+                        failed = Some(Merge::Unmergeable);
+                        break;
+                    }
+                    match merge::merge(
+                        base.as_deref().unwrap_or(b""),
+                        bytes.as_deref().unwrap_or(b""),
+                        theirs.as_deref().unwrap_or(b""),
+                        "as it is now",
+                        "the earlier version",
+                    ) {
+                        Merged::Clean(result) => {
+                            state = State::Present(amber_blake3::hash(&result));
+                            bytes = Some(result);
+                        }
+                        Merged::Conflicts { count, .. } => {
+                            failed = Some(Merge::Overlapping);
+                            conflicts = count;
+                            break;
+                        }
+                        Merged::Unmergeable => {
+                            failed = Some(Merge::Unmergeable);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let (related, merge_found, merged) = match failed {
+        _ if !known => (Current::Differs, Merge::Unmergeable, None),
+        Some(merge_found) => (Current::Differs, merge_found, None),
+        None if state == current => (Current::IsBefore, Merge::Clean, None),
+        None if exact && state == earlier => (Current::IsAfter, Merge::Clean, None),
+        None => (Current::Differs, Merge::Clean, bytes),
+    };
+    let decision = planner::decide(confidence, true, known, coverage_complete, outside, related, merge_found);
+    let note = note_for(decision, confidence, coverage_complete, outside, conflicts, current, earlier);
+    Planned { path: path.to_vec(), earlier, earlier_bytes, later, current, current_bytes, decision, merged, conflicts, note, mode: None }
+}
+
+/// The confidence that one revision has of its own: its registered session's, or else what its
+/// process name, or nothing, supports. In an experiment's workspace, every revision is the
+/// experiment's.
+fn revision_confidence(view: &View, index: usize, apart: bool) -> Confidence {
+    let change = &view.changes[index];
+    let basis = if apart {
+        Basis::Dedicated
+    } else {
+        match change.session.and_then(|id| view.session(id)) {
+            Some(session) if session.kind == records::SESSION_REGISTERED => {
+                let abandoned = (session.to_ns.is_some() && session.outcome.is_none()) || view.is_interrupted(session.id);
+                Basis::Registration { session: session.id, connected: !abandoned, verified: session.verified }
+            }
+            _ => match &change.comm {
+                Some(comm) => Basis::Named(comm.clone()),
+                None => Basis::Timed,
+            },
+        }
+    };
+    activity::confidence(&view.changes, &[index], &basis, false)
+}
+
+/// The plan that reverses exactly the named revisions: for each file, each named revision's
+/// recorded earlier state against the content that it recorded, even where later changes to the
+/// file followed. Revisions of a file that follow each other are reversed together; ones apart
+/// are reversed one run at a time, newest first, each merged onto the result. Each file is as
+/// confident as its revisions are, taken together.
+pub fn plan_undo_revisions(view: &View, root: &[u8], ids: &[u64], apart: bool, now_ns: i64) -> Result<Plan, String> {
+    let mut indexes: Vec<usize> = Vec::new();
+    for id in ids {
+        let index = view.changes.iter().position(|it| it.id == *id).ok_or(format!("no revision v{} in this workspace", id))?;
+        if !indexes.contains(&index) {
+            indexes.push(index);
+        }
+    }
+    indexes.sort();
+    let mut paths: Vec<&[u8]> = indexes.iter().map(|&index| view.changes[index].path.as_slice()).collect();
+    paths.sort();
+    paths.dedup();
+    let mut files = Vec::new();
+    let mut facts = Vec::new();
+    for &index in &indexes {
+        let change = &view.changes[index];
+        let mut line = format!(
+            "v{} {}: attribution {}",
+            change.id,
+            text::display(&change.path),
+            view::confidence_words(revision_confidence(view, index, apart))
+        );
+        if activity::before(change) == State::Unknown {
+            line.push_str(" · what it held before isn't recorded");
+        }
+        facts.push(line);
+    }
+    for path in paths {
+        let named: Vec<usize> = indexes.iter().copied().filter(|&index| view.changes[index].path == path).collect();
+        let runs = chain_of(view, &named);
+        // A run that changed nothing has nothing to reverse.
+        if runs.iter().all(|(before, after)| *before != State::Unknown && before == after) {
+            continue;
+        }
+        let each: Vec<Confidence> = named.iter().map(|&index| revision_confidence(view, index, apart)).collect();
+        let one = apart || named.windows(2).all(|pair| activity::actor(&view.changes[pair[0]]) == activity::actor(&view.changes[pair[1]]));
+        let shared = !apart && view.shared_session(&named).is_some();
+        let confidence = amber_plan::evidence::group(&each, one && !shared);
+        let (from_ns, to_ns) = (view.changes[named[0]].time_ns, view.changes[named[named.len() - 1]].time_ns);
+        let (coverage, notes) = view.coverage(from_ns, to_ns, named.len() as u64, false, now_ns);
+        for note in notes {
+            let note = format!("  {}", note);
+            if !facts.contains(&note) {
+                facts.push(note);
+            }
+        }
+        // A change found outside the mount since the first of them means a hole in this file's history.
+        let outside = view.changes[named[0]..].iter().any(|it| it.external && it.path == path);
+        files.push(judge_chain(view, root, path, &runs, confidence, matches!(coverage, Coverage::Complete), outside));
+    }
+    let names: Vec<String> = indexes.iter().map(|&index| format!("v{}", view.changes[index].id)).collect();
+    let count = files.len();
+    Ok(Plan {
+        kind: records::RESTORE_UNDO,
+        command: "undo".to_string(),
+        source: names.join(" "),
+        title: format!(
+            "Undo {}: {} {} of {} {}",
+            names.join(" "),
+            indexes.len(),
+            if indexes.len() == 1 { "revision" } else { "revisions" },
+            count,
+            if count == 1 { "file" } else { "files" }
+        ),
         facts,
         files,
     })
@@ -842,19 +1041,29 @@ fn subject_of(args: &Args) -> Result<Subject, Problem> {
     }
 }
 
-/// `amber undo REF` and `amber restore REF [PATH]...`: the preview, or with `--apply TOKEN` the
-/// change.
+/// `amber undo REF`, `amber undo vN [vM]...` and `amber restore REF [PATH]...`: the preview, or
+/// with `--apply TOKEN` the change.
 fn change(args: &[Vec<u8>], undo: bool) -> Result<u8, Problem> {
     let args = Args::parse(args, &[b"--apply", b"--select", b"--earlier", b"--keep"], &[b"--all"])?;
     let subject = subject_of(&args)?;
     match (undo, &subject) {
-        (true, Subject::Checkpoint(_)) | (true, Subject::Revision(_)) => return usage("a checkpoint or a revision is restored: `amber restore REF`"),
+        (true, Subject::Checkpoint(_)) => return usage("a checkpoint is restored: `amber restore cN`"),
         (false, Subject::Session(_)) | (false, Subject::Group(_)) | (false, Subject::Restoration(_)) => {
             return usage("a session, a group or a restoration is undone: `amber undo REF`")
         }
         _ => {}
     }
-    let filters: Vec<Vec<u8>> = args.positional[1..].to_vec();
+    // `amber undo vN [vM]...` reverses those revisions; `amber restore vN` brings a file back to one.
+    let mut revisions: Vec<u64> = Vec::new();
+    if let (true, Subject::Revision(_)) = (undo, &subject) {
+        for word in &args.positional {
+            match view::parse_subject(word) {
+                Some(Subject::Revision(id)) => revisions.push(id),
+                _ => return usage("undo takes revisions vN together, and nothing else with them"),
+            }
+        }
+    }
+    let filters: Vec<Vec<u8>> = if revisions.is_empty() { args.positional[1..].to_vec() } else { Vec::new() };
     if !filters.is_empty() && !matches!(subject, Subject::Checkpoint(_)) {
         return usage("only a checkpoint's restore takes paths; use --select PATH to choose files");
     }
@@ -862,7 +1071,11 @@ fn change(args: &[Vec<u8>], undo: bool) -> Result<u8, Problem> {
     let live = client::live(&target);
     let view = View::load(&target)?;
     let root = root_of(&target, live.as_ref(), &view)?;
-    let plan = plan_for(&view, &root, &target, &subject, &filters)?;
+    let plan = if revisions.is_empty() {
+        plan_for(&view, &root, &target, &subject, &filters)?
+    } else {
+        plan_undo_revisions(&view, &root, &revisions, is_apart(&target), client::now_ns())?
+    };
     match args.value(b"--apply") {
         Some(given) => {
             // The index is read-only here, but only one connection to it is open at a time.

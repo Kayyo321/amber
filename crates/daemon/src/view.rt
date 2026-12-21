@@ -9,7 +9,9 @@
 use amber_plan::coverage::{self, Protection};
 use amber_plan::evidence::Confidence;
 use amber_plan::session::{self, Coverage};
-use amber_review::activity::{self, Actor, Basis, Change, Group, Profile, State, Window};
+use amber_review::activity::{self, Actor, Basis, Change, Group, State, Window};
+use amber_review::activity::Profile as NameHint;
+use amber_review::profiles::{self, Profile};
 use amber_review::{text, when};
 use amber_term::render::{Button, Entry, Mark};
 
@@ -32,6 +34,15 @@ pub struct View {
     pub gap_times: Vec<i64>,
     /// Operations that began and have no outcome yet.
     pub pending: u64,
+    /// The registered sessions that the index holds as open while no daemon answers: the daemon
+    /// that served them stopped, and the next command that writes to the index will end them.
+    /// They are shown as interrupted; reading the index doesn't end them.
+    pub interrupted: Vec<u64>,
+    /// The user's application profiles: labels for process names, and whether their changes are
+    /// grouped. A profiles file that doesn't parse gives none here; `amber profile list` says why.
+    pub profiles: Vec<Profile>,
+    /// The number that the index gave each participant, by its key.
+    pub participant_keys: Vec<(u64, Vec<u8>)>,
 }
 
 /// What a command names: a session `s4`, an automatic group `g120` by its first revision, a
@@ -103,15 +114,23 @@ pub fn coverage_words(coverage: Coverage) -> &'static str {
 }
 
 /// How an automatic group of one process name is titled. The name is what procfs gave, so the
-/// title says what the name usually is, and claims nothing about who wrote the changes.
-fn title_of(actor: &Actor) -> (Vec<u8>, Vec<u8>) {
+/// title says what the name usually is, or what the user's profile for it says, and claims nothing
+/// about who wrote the changes.
+fn title_of(actor: &Actor, all: &[Profile]) -> (Vec<u8>, Vec<u8>) {
     match actor {
         Actor::Process(comm) => {
+            if let Some(profile) = profiles::for_process(all, comm) {
+                let title = match &profile.title {
+                    Some(title) => title.clone(),
+                    None => format!("Changes by a process of {} ({})", text::display(&profile.name), text::display(&profile.kind)).into_bytes(),
+                };
+                return (comm.clone(), title);
+            }
             let title: &[u8] = match activity::profile(comm) {
-                Profile::AgentName => b"Changes by a process with an agent's name",
-                Profile::EditorName => b"Manual edits",
-                Profile::ToolName => b"Tool activity",
-                Profile::OtherName => b"Changes",
+                NameHint::AgentName => b"Changes by a process with an agent's name",
+                NameHint::EditorName => b"Manual edits",
+                NameHint::ToolName => b"Tool activity",
+                NameHint::OtherName => b"Changes",
             };
             (comm.clone(), title.to_vec())
         }
@@ -151,6 +170,9 @@ impl View {
             mounts: Vec::new(),
             gap_times,
             pending,
+            interrupted: Vec::new(),
+            profiles: crate::workspace::read_profiles().unwrap_or_default(),
+            participant_keys: Vec::new(),
         };
         if current {
             view.sessions = view.store.sessions().map_err(read)?;
@@ -160,6 +182,14 @@ impl View {
             view.results = view.store.results().map_err(read)?;
             view.proposals = view.store.proposals().map_err(read)?;
             view.mounts = view.store.mounts().map_err(read)?;
+            view.participant_keys = view.store.participant_keys().map_err(read)?;
+            let open: Vec<u64> =
+                view.sessions.iter().filter(|it| it.kind == records::SESSION_REGISTERED && it.to_ns.is_none()).map(|it| it.id).collect();
+            // Only a daemon keeps a registered session open. Asking it costs a round trip, so it is
+            // asked only when the index holds one open.
+            if !open.is_empty() && crate::client::live(target).is_none() {
+                view.interrupted = open;
+            }
         }
         Ok(view)
     }
@@ -187,6 +217,25 @@ impl View {
         self.sessions.iter().find(|it| it.id == id)
     }
 
+    /// Whether a registered session is open in the index though no daemon serves it any more.
+    pub fn is_interrupted(&self, id: u64) -> bool {
+        self.interrupted.contains(&id)
+    }
+
+    /// A session's state in words: in progress, interrupted, or how it ended.
+    pub fn session_state(&self, session: &Session) -> &'static str {
+        match (session.to_ns, session.outcome) {
+            (None, _) if self.is_interrupted(session.id) => "interrupted: its daemon stopped",
+            (None, _) => "in progress",
+            (_, Some(records::OUTCOME_COMPLETED)) => "completed",
+            (_, Some(records::OUTCOME_FAILED)) => "failed",
+            (_, Some(_)) => "unknown",
+            // Its integration went away, or the daemon did, before either said how it ended.
+            (_, None) if session.kind == records::SESSION_REGISTERED => "ended without saying how",
+            (_, None) => "none recorded",
+        }
+    }
+
     pub fn checkpoint(&self, id: u64) -> Option<&Checkpoint> {
         self.checkpoints.iter().find(|it| it.id == id)
     }
@@ -209,7 +258,40 @@ impl View {
                     || change.session.map(|id| self.session(id).is_some()).unwrap_or(false)
             })
             .collect();
-        activity::groups(&self.changes, &skip, activity::GROUP_GAP_NS, activity::GROUP_MAX_NS)
+        // A profile that turns grouping off makes each burst of its program's saves a group.
+        let bursts: Vec<bool> = self
+            .changes
+            .iter()
+            .map(|change| match &change.comm {
+                Some(comm) => profiles::for_process(&self.profiles, comm).map(|it| !it.grouping).unwrap_or(false),
+                None => false,
+            })
+            .collect();
+        activity::groups_by(&self.changes, &skip, activity::GROUP_GAP_NS, activity::GROUP_MAX_NS, &bursts)
+    }
+
+    /// A registered session that a process which wrote some of `members` also wrote the same file
+    /// for, if one did: the process's name, PID and start time are the same, as with an editor
+    /// that writes both the user's edits and an assistant's. Amber can't tell which of its changes
+    /// were whose, so such a group is mixed, and undoing it needs review.
+    pub fn shared_session(&self, members: &[usize]) -> Option<u64> {
+        for &index in members {
+            let change = &self.changes[index];
+            if change.pid.is_none() || change.start.is_none() || change.session.is_some() {
+                continue;
+            }
+            let found = self.changes.iter().find(|other| {
+                other.path == change.path
+                    && other.pid == change.pid
+                    && other.start == change.start
+                    && other.comm == change.comm
+                    && other.session.map(|id| self.session(id).is_some()).unwrap_or(false)
+            });
+            if let Some(other) = found {
+                return other.session;
+            }
+        }
+        None
     }
 
     /// The changes found outside the mount, grouped by when they were found.
@@ -300,7 +382,7 @@ impl View {
                 let to_ns = session.to_ns.unwrap_or(now_ns);
                 if session.kind == records::SESSION_REGISTERED {
                     let window = Window { from_ns: session.from_ns, to_ns, comm: None, session: Some(session.id) };
-                    let abandoned = session.to_ns.is_some() && session.outcome.is_none();
+                    let abandoned = (session.to_ns.is_some() && session.outcome.is_none()) || self.is_interrupted(session.id);
                     let basis = Basis::Registration { session: session.id, connected: !abandoned, verified: session.verified };
                     (
                         self.adapter_name(session.adapter),
@@ -334,7 +416,7 @@ impl View {
                     .iter()
                     .find(|group| group.first_id(&self.changes) == *first)
                     .ok_or(format!("no group g{} in this workspace; `amber activity` lists them", first))?;
-                let (who, title) = title_of(&group.actor);
+                let (who, title) = title_of(&group.actor, &self.profiles);
                 let basis = match &group.actor {
                     Actor::Process(comm) => Basis::Named(comm.clone()),
                     _ => Basis::Timed,
@@ -344,8 +426,17 @@ impl View {
             _ => return Err(format!("{} isn't a session or a group", subject_name(subject))),
         };
         let basis = if apart { Basis::Dedicated } else { basis };
-        let confidence = activity::confidence(&self.changes, &members, &basis, false);
-        let (coverage, notes) = self.coverage(from_ns, to_ns, members.len() as u64, abandoned, now_ns);
+        // A process that also wrote for a registered session is shared: its changes here may be
+        // that session's participant's as well as someone else's.
+        let shared = match subject {
+            Subject::Group(_) if !apart => self.shared_session(&members),
+            _ => None,
+        };
+        let confidence = activity::confidence(&self.changes, &members, &basis, shared.is_some());
+        let (coverage, mut notes) = self.coverage(from_ns, to_ns, members.len() as u64, abandoned, now_ns);
+        if let Some(session) = shared {
+            notes.push(format!("a process that wrote these also wrote for session s{}; Amber can't tell their changes apart", session));
+        }
         Ok(Selection { subject: *subject, who, title, members, basis, from_ns, to_ns, confidence, coverage, notes })
     }
 
@@ -451,7 +542,7 @@ impl View {
                 let mut lines = vec![self.summary(&selection.members)];
                 lines.push(format!("attribution {} · coverage {}", confidence_words(selection.confidence), coverage_words(selection.coverage)));
                 if session.to_ns.is_none() {
-                    lines.push("in progress".to_string());
+                    lines.push(self.session_state(session).to_string());
                 }
                 let time = session.to_ns.unwrap_or(session.from_ns).max(session.from_ns);
                 add(
@@ -470,13 +561,14 @@ impl View {
         }
         for group in self.groups() {
             let subject = Subject::Group(group.first_id(&self.changes));
-            let (who, title) = title_of(&group.actor);
+            let (who, title) = title_of(&group.actor, &self.profiles);
             let basis = match (&group.actor, apart) {
                 (_, true) => Basis::Dedicated,
                 (Actor::Process(comm), _) => Basis::Named(comm.clone()),
                 _ => Basis::Timed,
             };
-            let confidence = activity::confidence(&self.changes, &group.members, &basis, false);
+            let shared = !apart && self.shared_session(&group.members).is_some();
+            let confidence = activity::confidence(&self.changes, &group.members, &basis, shared);
             let lines = vec![self.summary(&group.members), format!("attribution {}", confidence_words(confidence))];
             add(
                 group.last_ns,
@@ -685,11 +777,5 @@ pub fn mode_at(root: &[u8], path: &[u8]) -> Option<u32> {
 /// Whether the revision is a file's first recording, made when Amber read a tree that it had no
 /// history of: bytes with no writer and nothing before them. It is a starting point, not a change.
 pub fn is_first_record(change: &Change) -> bool {
-    matches!(change.what, activity::What::Captured)
-        && change.prior == State::Unknown
-        && change.comm.is_none()
-        && change.pid.is_none()
-        && !change.external
-        && change.restore.is_none()
-        && change.session.is_none()
+    activity::is_first_record(change)
 }

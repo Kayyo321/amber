@@ -745,6 +745,9 @@ impl Server {
                     out.push_str(&format!("tied: the changes of process {} and of what it started, as its integration registered it\n", pid));
                 }
                 out.push_str(&match (session.to_ns, session.outcome) {
+                    (None, _) if index.is_interrupted(session.id) => {
+                        "state: interrupted: its daemon stopped before the session ended\n".to_string()
+                    }
                     (None, _) => "state: in progress\n".to_string(),
                     (Some(_), Some(records::OUTCOME_FAILED)) => "state: ended, reported as failed\n".to_string(),
                     (Some(_), Some(_)) => "state: ended, reported as completed\n".to_string(),

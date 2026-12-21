@@ -32,6 +32,7 @@ pub const EBUSY: i32 = 16;
 pub const ESTALE: i32 = 116;
 pub const EPROTO: i32 = 71;
 pub const EMLINK: i32 = 31;
+pub const EPIPE: i32 = 32;
 
 pub const O_RDONLY: u32 = 0;
 pub const O_WRONLY: u32 = 1;

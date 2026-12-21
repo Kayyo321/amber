@@ -152,6 +152,7 @@ check "an upgraded state has no restorations" says "Nothing has been restored" "
 start "$work/v1/backing" "$work/v1/mnt" "$v1"
 check "an upgraded state mounts" mountpoint -q "$work/v1/mnt"
 check "its old history has no recorded earlier states to invent" lacks "Restored exactly" "$amber" undo g1 --state "$v1"
+check "a revision with no recorded earlier state is missing history" says "isn't in history" "$amber" undo v1 --state "$v1"
 stop "$work/v1/mnt"
 
 echo "# undo"
@@ -582,6 +583,140 @@ check "the session is shown without its name or task" lacks "classified" "$amber
 check "the proposal is listed without its note" lacks "classified" "$amber" proposals --state "$r/state"
 stop "$r/mnt"
 check "nothing of the integration's text was stored" bash -c "! grep -aq classified '$r/state'/amber.db*"
+
+echo "# participants and application profiles"
+p=$work/participants
+mkdir -p "$p/backing"
+printf 'one\n' > "$p/backing/f.txt"
+start "$p/backing" "$p/mnt" "$p/state"
+tok=$("$amber" adapter register agent-x --state "$p/state" | sed -n 's/^token: //p')
+# One shell registers two sessions in turn, then writes the same file outside both.
+cat > "$p/agent.sh" << AGENT
+"$amber" notify task-started --token "$tok" --name first --state "$p/state" --pid \$\$ > /dev/null
+echo first >> "$p/mnt/f.txt"
+"$amber" notify task-completed --token "$tok" --session s1 --state "$p/state" > /dev/null
+"$amber" notify task-started --token "$tok" --name second --state "$p/state" --pid \$\$ > /dev/null
+echo second >> "$p/mnt/f.txt"
+"$amber" notify task-completed --token "$tok" --session s2 --state "$p/state" > /dev/null
+echo outside >> "$p/mnt/f.txt"
+AGENT
+bash "$p/agent.sh"
+# Two processes with one name: each instance is a participant of its own.
+python3 -c "open('$p/mnt/g.txt', 'w').write('a\n')"
+python3 -c "open('$p/mnt/g.txt', 'a').write('b\n')"
+"$amber" participant list --state "$p/state" > "$p/list" 2>&1 || true
+check "each registered session is a participant" test "$(grep -c 'registered integration  ' "$p/list")" = 2
+check "both sessions are one application's" test "$(grep 'registered integration  ' "$p/list" | grep -c 'agent-x')" = 2
+check "a registered session's participant is confirmed" bash -c "grep 's1 ' '$p/list' | grep -q confirmed"
+check "a process name's participant is only observed" bash -c "grep python3 '$p/list' | grep -q 'observed, not confirmed'"
+check "a reused name with another PID is another participant" test "$(grep -c python3 "$p/list")" = 2
+check "the shell's changes outside the sessions are mixed" bash -c "grep 'bash' '$p/list' | grep -q mixed"
+first=$(grep 's1 ' "$p/list" | grep -o '^p[0-9]*')
+check "a participant is shown" says "the process tree of process" "$amber" participant show "$first" --state "$p/state"
+check "the session's participant says that its process is shared" says "outside the session" "$amber" participant show "$first" --state "$p/state"
+check "the numbers stay the same" test "$("$amber" participant list --state "$p/state" 2>&1)" = "$(cat "$p/list")"
+check "an unknown participant fails" exits 1 "$amber" participant show p999 --state "$p/state"
+check "a profile is added" exits 0 "$amber" profile add notes --type editor --executable python3 --no-grouping
+check "a profile's name is taken once" exits 1 "$amber" profile add notes --type tool
+check "a profile needs a known type" exits 2 "$amber" profile add other --type robot
+check "an executable name is a process name" exits 2 "$amber" profile add other --type tool --executable /usr/bin/python3
+check "profiles are listed" says "python3" "$amber" profile list
+check "the profiles file is beside the registry" test -f "$XDG_STATE_HOME/amber/profiles"
+"$amber" participant list --state "$p/state" > "$p/labelled" 2>&1 || true
+check "a profile names the application" test "$(grep -c ' notes ' "$p/labelled")" = 2
+check "a profile never raises confidence" bash -c "grep ' notes ' '$p/labelled' | grep -q 'observed, not confirmed'"
+check "a profile labels a process with an observed name" says "a label, which confirms nothing" "$amber" participant show "$(grep ' notes ' "$p/labelled" | grep -o '^p[0-9]*' | head -1)" --state "$p/state"
+check "without grouping, each burst is a group" says "Changes by a process of notes (editor)" "$amber" activity --state "$p/state"
+check "a profile is removed" exits 0 "$amber" profile remove notes
+check "a removed profile is gone" lacks "notes" "$amber" profile list
+stop "$p/mnt"
+
+echo "# undoing single revisions"
+u=$work/selective
+mkdir -p "$u/backing"
+printf 'l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\n' > "$u/backing/f.txt"
+start "$u/backing" "$u/mnt" "$u/state"
+edit() {
+    python3 -c "import sys; p = sys.argv[1]; t = open(p).read().replace(sys.argv[2], sys.argv[3], 1); open(p, 'w').write(t)" "$u/mnt/f.txt" "$1" "$2"
+}
+edit l2 "l2 A"
+edit l5 "l5 B"
+edit l8 "l8 C"
+rev() { "$amber" history f.txt --state "$u/state" | grep -o '^v[0-9]\+' | sed -n "${1}p"; }
+vA=$(rev 3) vB=$(rev 2) vC=$(rev 1)
+check "undoing a revision with later changes merges" says "merging keeps the later changes" "$amber" undo "$vA" --state "$u/state"
+t=$("$amber" undo "$vA" --state "$u/state" | token)
+check "the revision's undo is applied" exits 0 "$amber" undo "$vA" --state "$u/state" --apply "$t" --all
+check "only that revision's change is reversed" holds "$u/backing/f.txt" "$(printf 'l1\nl2\nl3\nl4\nl5 B\nl6\nl7\nl8 C\nl9')"
+check "the undo of a revision is a restoration" says "undo  $vA" "$amber" restores --state "$u/state"
+r=$("$amber" restores --state "$u/state" | grep -o '^r[0-9]*' | head -1)
+t=$("$amber" undo "$r" --state "$u/state" | token)
+check "undoing the undo is offered" test -n "$t"
+check "the undo is undone" exits 0 "$amber" undo "$r" --state "$u/state" --apply "$t" --all
+check "the revision's change is back" holds "$u/backing/f.txt" "$(printf 'l1\nl2 A\nl3\nl4\nl5 B\nl6\nl7\nl8 C\nl9')"
+# Two revisions apart from each other, with one between them kept.
+check "two revisions apart are reversed together" says "Undo $vA $vC" "$amber" undo "$vA" "$vC" --state "$u/state"
+t=$("$amber" undo "$vA" "$vC" --state "$u/state" | token)
+check "the two revisions' undo is applied" exits 0 "$amber" undo "$vA" "$vC" --state "$u/state" --apply "$t" --all
+check "both are reversed and the one between kept" holds "$u/backing/f.txt" "$(printf 'l1\nl2\nl3\nl4\nl5 B\nl6\nl7\nl8\nl9')"
+# A later change that overlaps the revision's.
+edit "l5 B" "l5 D"
+vD=$(rev 1)
+check "an overlapping later change is a conflict" says "overlaps" "$amber" undo "$vB" --state "$u/state"
+t=$("$amber" undo "$vB" --state "$u/state" | token)
+check "a conflict isn't applied by default" says "nothing was changed" "$amber" undo "$vB" --state "$u/state" --apply "$t" --all
+check "the conflict left the file alone" says "l5 D" cat "$u/backing/f.txt"
+t=$("$amber" undo "$vB" --state "$u/state" | token)
+check "--earlier takes what the file held before the revision" exits 0 "$amber" undo "$vB" --state "$u/state" --apply "$t" --earlier f.txt
+check "--earlier discards the later change too" holds "$u/backing/f.txt" "$(printf 'l1\nl2 A\nl3\nl4\nl5\nl6\nl7\nl8\nl9')"
+# Two revisions of a file in a row are one transition.
+edit l7 "l7 E"
+edit l9 "l9 F"
+vE=$(rev 2) vF=$(rev 1)
+t=$("$amber" undo "$vE" "$vF" --state "$u/state" | token)
+check "two revisions in a row are reversed as one" says "+2 -2  f.txt" "$amber" undo "$vE" "$vF" --state "$u/state"
+check "and applied" exits 0 "$amber" undo "$vE" "$vF" --state "$u/state" --apply "$t" --all
+check "both of their changes are gone" holds "$u/backing/f.txt" "$(printf 'l1\nl2 A\nl3\nl4\nl5\nl6\nl7\nl8\nl9')"
+check "undo takes revisions with nothing else" exits 2 "$amber" undo "$vA" s1 --state "$u/state"
+check "an unknown revision fails" exits 1 "$amber" undo v999 --state "$u/state"
+stop "$u/mnt"
+
+echo "# a session whose daemon was killed"
+k=$work/killed
+mkdir -p "$k/backing"
+start "$k/backing" "$k/mnt" "$k/state"
+tok=$("$amber" adapter register agent-k --state "$k/state" | sed -n 's/^token: //p')
+sleep 300 &
+sleeper=$!
+"$amber" notify task-started --token "$tok" --name held --state "$k/state" --pid "$sleeper" > /dev/null
+echo x > "$k/mnt/x.txt"
+kill -9 "${daemons[$k/mnt]}"
+wait "${daemons[$k/mnt]}" 2> /dev/null || true
+unset "daemons[$k/mnt]"
+fusermount3 -u -z "$k/mnt" 2> /dev/null || umount -l "$k/mnt" 2> /dev/null || true
+# SQLite rebuilds its shared-memory index after a crash; the index and its log are what count.
+before=$(cat "$k/state/amber.db" "$k/state/amber.db-wal" | sha256sum)
+check "a session whose daemon died is interrupted" says "interrupted" "$amber" session list --state "$k/state"
+check "and not in progress" lacks "in progress" "$amber" session list --state "$k/state"
+check "its review says so" says "interrupted" "$amber" session show s1 --state "$k/state"
+check "showing it wrote nothing" test "$(cat "$k/state/amber.db" "$k/state/amber.db-wal" | sha256sum)" = "$before"
+kill "$sleeper"
+
+echo "# a closed pipe"
+cat > "$work/closed.py" << 'PY'
+import os, subprocess, sys
+read, write = os.pipe()
+os.close(read)
+run = subprocess.run(sys.argv[1:], stdout=write, stderr=subprocess.PIPE)
+os.close(write)
+sys.exit(0 if run.returncode == 141 and run.stderr == b"" else 1)
+PY
+for command in status activity "history f.txt" "diff $vA"; do
+    # shellcheck disable=SC2086
+    check "amber $command ends quietly on a closed pipe" python3 "$work/closed.py" "$amber" $command --state "$u/state"
+done
+check "amber status | head ends at once" bash -c "set -o pipefail; '$amber' status --state '$u/state' 2>&1 | head -1 > /dev/null; test \${PIPESTATUS[0]} = 0 -o \${PIPESTATUS[0]} = 141"
+check "a closed pipe prints no panic" lacks "panicked" bash -c "'$amber' status --state '$u/state' | head -1"
 
 if command -v git > /dev/null; then
     echo "# the acceptance scenario, by command line"

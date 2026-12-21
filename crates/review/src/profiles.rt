@@ -1,0 +1,220 @@
+//! Application profiles: the user's own names for the programs that change a workspace. A profile
+//! says which process names an application's processes may have, which integration speaks for it,
+//! whether its changes are grouped automatically, and how its groups are titled.
+//!
+//! A profile is a label and nothing more. A process can take any name, so a name that matches a
+//! profile gives at most "observed" (`amber_plan::evidence::attribute`), and no profile makes a
+//! restoration exact. Amber ships no profiles.
+//!
+//! The file is `profiles`, beside the workspace registry, in the registry's style: line 1 names the
+//! format; each later line is `profile`, the name, the type and `key=value` words, escaped.
+
+#![dialect(Rust)]
+
+use crate::{registry, text};
+
+/// The first line of the file.
+pub const HEADER: &[u8] = b"amber-profiles 1";
+
+/// The kinds of application a profile can name. A label, like the rest of a profile.
+pub const TYPES: [&str; 6] = ["agent", "editor", "ide", "terminal", "tool", "other"];
+
+/// The longest process name that procfs gives. A longer executable name never matches.
+pub const COMM_MAX: usize = 15;
+
+#[derive(Clone)]
+pub struct Profile {
+    /// Its name, as `amber profile` takes it: a workspace name's characters.
+    pub name: Vec<u8>,
+    /// One of `TYPES`.
+    pub kind: Vec<u8>,
+    /// The process names that its processes may have, as procfs gives them.
+    pub executables: Vec<Vec<u8>>,
+    /// Whether its changes are grouped by pauses, as other programs' are. Otherwise each burst of
+    /// saves is a group of its own.
+    pub grouping: bool,
+    /// The name of the integration that registers its sessions, if one does.
+    pub integration: Option<Vec<u8>>,
+    /// How its groups are titled, instead of the default.
+    pub title: Option<Vec<u8>>,
+    /// A colour that an interface may show it in: a word, which Amber doesn't interpret.
+    pub color: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ParseError {
+    /// The first line isn't a format that this version reads.
+    Format,
+    /// This line, counting from 1, isn't a profile.
+    Line(usize),
+    /// A profile on this line has the name of an earlier one.
+    Duplicate(usize),
+}
+
+pub fn valid_type(kind: &[u8]) -> bool {
+    TYPES.iter().any(|it| it.as_bytes() == kind)
+}
+
+/// Whether `name` can be an executable name of a profile: 1 to 15 bytes, with no `/` or NUL.
+pub fn valid_executable(name: &[u8]) -> bool {
+    !name.is_empty() && name.len() <= COMM_MAX && !name.iter().any(|byte| *byte == b'/' || *byte == 0)
+}
+
+fn parse_line(line: &[u8]) -> Option<Profile> {
+    let mut words = line.split(|byte| *byte == b' ');
+    if words.next()? != b"profile" {
+        return None;
+    }
+    let name = text::unescape(words.next()?)?;
+    let kind = text::unescape(words.next()?)?;
+    if !registry::valid_name(&name) || !valid_type(&kind) {
+        return None;
+    }
+    let mut profile = Profile { name, kind, executables: Vec::new(), grouping: true, integration: None, title: None, color: None };
+    for word in words {
+        let at = word.iter().position(|byte| *byte == b'=')?;
+        let value = text::unescape(&word[at + 1..])?;
+        match &word[..at] {
+            b"executable" => {
+                if !valid_executable(&value) {
+                    return None;
+                }
+                profile.executables.push(value);
+            }
+            b"grouping" => {
+                profile.grouping = match value.as_slice() {
+                    b"1" => true,
+                    b"0" => false,
+                    _ => return None,
+                }
+            }
+            b"integration" => profile.integration = Some(value),
+            b"title" => profile.title = Some(value),
+            b"color" => profile.color = Some(value),
+            // A later version's key. This version keeps the profile and drops the key.
+            _ => {}
+        }
+    }
+    Some(profile)
+}
+
+/// Reads a profiles file. An empty file has none.
+pub fn parse(file: &[u8]) -> Result<Vec<Profile>, ParseError> {
+    let mut out: Vec<Profile> = Vec::new();
+    if file.is_empty() {
+        return Ok(out);
+    }
+    let mut number = 0;
+    for line in file.split(|byte| *byte == b'\n') {
+        number += 1;
+        if number == 1 {
+            if line != HEADER {
+                return Err(ParseError::Format);
+            }
+            continue;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let profile = parse_line(line).ok_or(ParseError::Line(number))?;
+        if out.iter().any(|it| it.name == profile.name) {
+            return Err(ParseError::Duplicate(number));
+        }
+        out.push(profile);
+    }
+    Ok(out)
+}
+
+/// Writes a profiles file.
+pub fn encode(profiles: &[Profile]) -> Vec<u8> {
+    let mut out = HEADER.to_vec();
+    out.push(b'\n');
+    for profile in profiles {
+        out.extend_from_slice(b"profile ");
+        out.extend_from_slice(&text::escape(&profile.name));
+        out.push(b' ');
+        out.extend_from_slice(&text::escape(&profile.kind));
+        for executable in &profile.executables {
+            out.extend_from_slice(b" executable=");
+            out.extend_from_slice(&text::escape(executable));
+        }
+        if !profile.grouping {
+            out.extend_from_slice(b" grouping=0");
+        }
+        for (key, value) in [(&b"integration"[..], &profile.integration), (b"title", &profile.title), (b"color", &profile.color)] {
+            if let Some(value) = value {
+                out.push(b' ');
+                out.extend_from_slice(key);
+                out.push(b'=');
+                out.extend_from_slice(&text::escape(value));
+            }
+        }
+        out.push(b'\n');
+    }
+    out
+}
+
+pub fn find<'a>(profiles: &'a [Profile], name: &[u8]) -> Option<&'a Profile> {
+    profiles.iter().find(|it| it.name == name)
+}
+
+/// The first profile that lists the process name `comm`.
+pub fn for_process<'a>(profiles: &'a [Profile], comm: &[u8]) -> Option<&'a Profile> {
+    profiles.iter().find(|it| it.executables.iter().any(|name| name.as_slice() == comm))
+}
+
+/// The first profile whose integration has the name `integration`.
+pub fn for_integration<'a>(profiles: &'a [Profile], integration: &[u8]) -> Option<&'a Profile> {
+    profiles.iter().find(|it| it.integration.as_deref() == Some(integration))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(name: &[u8]) -> Profile {
+        Profile {
+            name: name.to_vec(),
+            kind: b"editor".to_vec(),
+            executables: vec![b"code".to_vec()],
+            grouping: true,
+            integration: None,
+            title: None,
+            color: None,
+        }
+    }
+
+    #[test]
+    fn round_trips() {
+        let mut odd = sample(b"agent-x");
+        odd.kind = b"agent".to_vec();
+        odd.executables = vec![b"node".to_vec(), b"a b".to_vec()];
+        odd.grouping = false;
+        odd.integration = Some(b"x adapter".to_vec());
+        odd.title = Some(b"Assistant work".to_vec());
+        odd.color = Some(b"teal".to_vec());
+        let file = encode(&[sample(b"vscode"), odd]);
+        let read = parse(&file).unwrap();
+        assert!(read.len() == 2 && read[0].grouping && read[0].integration.is_none());
+        assert!(read[1].executables.len() == 2 && read[1].executables[1].as_slice() == b"a b");
+        assert!(!read[1].grouping && read[1].title.as_deref() == Some(&b"Assistant work"[..]));
+        assert!(encode(&read) == file);
+        assert!(for_process(&read, b"node").map(|it| it.name.as_slice()) == Some(&b"agent-x"[..]));
+        assert!(for_process(&read, b"vim").is_none());
+        assert!(for_integration(&read, b"x adapter").is_some() && for_integration(&read, b"x").is_none());
+        assert!(find(&read, b"vscode").is_some());
+    }
+
+    #[test]
+    fn refuses_what_it_cannot_read() {
+        assert!(parse(b"").unwrap().is_empty());
+        assert!(parse(b"amber-profiles 2\n").err() == Some(ParseError::Format));
+        assert!(parse(b"amber-profiles 1\nprofile a\n").err() == Some(ParseError::Line(2)));
+        assert!(parse(b"amber-profiles 1\nprofile a robot\n").err() == Some(ParseError::Line(2)));
+        assert!(parse(b"amber-profiles 1\nprofile a tool executable=a/b\n").err() == Some(ParseError::Line(2)));
+        assert!(parse(b"amber-profiles 1\nprofile a tool executable=0123456789abcdef\n").err() == Some(ParseError::Line(2)));
+        assert!(parse(b"amber-profiles 1\nprofile a tool grouping=no\n").err() == Some(ParseError::Line(2)));
+        assert!(parse(b"amber-profiles 1\nprofile a tool\nprofile a editor\n").err() == Some(ParseError::Duplicate(3)));
+        assert!(parse(b"amber-profiles 1\nprofile a tool later=1\n").unwrap().len() == 1);
+    }
+}

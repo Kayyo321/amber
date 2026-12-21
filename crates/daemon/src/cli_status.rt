@@ -482,16 +482,8 @@ fn session_who(view: &View, session: &Session) -> String {
     }
 }
 
-pub fn session_outcome(session: &Session) -> &'static str {
-    match (session.to_ns, session.outcome) {
-        (None, _) => "in progress",
-        (_, Some(records::OUTCOME_COMPLETED)) => "completed",
-        (_, Some(records::OUTCOME_FAILED)) => "failed",
-        (_, Some(_)) => "unknown",
-        // Its integration went away, or the daemon did, before either said how it ended.
-        (_, None) if session.kind == records::SESSION_REGISTERED => "ended without saying how",
-        (_, None) => "none recorded",
-    }
+pub fn session_outcome(view: &View, session: &Session) -> &'static str {
+    view.session_state(session)
 }
 
 fn session_list(args: &[Vec<u8>]) -> Outcome {
@@ -508,7 +500,7 @@ fn session_list(args: &[Vec<u8>]) -> Outcome {
         .iter()
         .rev()
         .map(|session| {
-            let mut state = session_outcome(session).to_string();
+            let mut state = session_outcome(&view, session).to_string();
             if session.pinned {
                 state.push_str(", pinned");
             }
@@ -517,6 +509,7 @@ fn session_list(args: &[Vec<u8>]) -> Outcome {
                 View::stamp(session.from_ns, call.offset),
                 match session.to_ns {
                     Some(to_ns) => View::stamp(to_ns, call.offset),
+                    None if view.is_interrupted(session.id) => "unknown".to_string(),
                     None => "open".to_string(),
                 },
                 session_kind(session.kind).to_string(),
@@ -578,6 +571,9 @@ fn session_show(args: &[Vec<u8>]) -> Outcome {
             fact("kind", session_kind(session.kind), style);
             match session.to_ns {
                 Some(to_ns) => fact("window", &format!("{} to {} ({})", from, View::stamp(to_ns, call.offset), zone), style),
+                None if view.is_interrupted(session.id) => {
+                    fact("window", &format!("{} until its daemon stopped ({}); not ended yet", from, zone), style)
+                }
                 None => fact("window", &format!("{} until now ({}); still open", from, zone), style),
             }
             fact("who", &session_who(&view, session), style);
@@ -588,7 +584,7 @@ fn session_show(args: &[Vec<u8>]) -> Outcome {
                 fact("note", &text::display(note), style);
             }
             fact("pinned", if session.pinned { "yes: retention keeps its revisions" } else { "no" }, style);
-            fact("outcome", session_outcome(session), style);
+            fact("outcome", session_outcome(&view, session), style);
         }
         None => {
             fact("kind", "automatic group, by process name and time", style);

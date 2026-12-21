@@ -61,6 +61,43 @@ pub fn classify(
     }
 }
 
+/// How Amber came to associate a participant with its changes, as `amber participant` says it.
+#[derive(Clone, Copy)]
+pub enum Method {
+    /// An integration registered a session, and the changes came from its process tree.
+    ByRegistration,
+    /// Only the name that procfs gave the writer, which may match an application profile.
+    ByProcessName,
+    /// The workspace is dedicated to one attempt, as an experiment's is.
+    ByDedicatedWorkspace,
+    /// The user named a time window afterwards.
+    ByUserWindow,
+    /// Nothing: no writer was observed, or the change was found outside the mount.
+    ByNothing,
+}
+
+/// The confidence that a participant's method supports for one of its changes. An application
+/// profile that matches the writer's name, or the integration's, is a label: `profile_matches` and
+/// `name_observed` are arguments, and the contract says that with them alone nothing is confirmed.
+#[total]
+pub fn attribute(method: Method, adapter_connected: bool, registration_verified: bool, profile_matches: bool, name_observed: bool) -> Confidence
+    ensures confirmed {
+        result ≡ types.Confirmed
+        → (method ≡ types.ByDedicatedWorkspace)
+          ⊎ ((method ≡ types.ByRegistration) × (adapter_connected ≡ true) × (registration_verified ≡ true))
+    }
+    ensures labels { method ≢ types.ByRegistration → method ≢ types.ByDedicatedWorkspace → result ≢ types.Confirmed }
+{
+    let evidence = match method {
+        Method::ByRegistration => Evidence::AuthenticatedSession,
+        Method::ByDedicatedWorkspace => Evidence::DedicatedWorkspace,
+        Method::ByProcessName => Evidence::ProcessObserved,
+        Method::ByUserWindow => Evidence::Temporal,
+        Method::ByNothing => Evidence::NoEvidence,
+    };
+    classify(evidence, adapter_connected, registration_verified, profile_matches, name_observed, false)
+}
+
 /// The confidence of two changes taken together, such as two transitions of one file. Together they
 /// claim no more than either does alone, and changes by different participants are mixed.
 #[total]
@@ -122,6 +159,21 @@ mod tests {
         assert!(matches!(classify(Evidence::AuthenticatedSession, true, true, false, false, false), Confidence::Confirmed));
         assert!(matches!(classify(Evidence::NoEvidence, false, false, false, false, true), Confidence::Unattributed));
         assert!(matches!(classify(Evidence::Temporal, false, false, false, true, false), Confidence::Observed));
+    }
+
+    #[test]
+    fn a_profile_or_a_name_never_confirms() {
+        for method in [Method::ByProcessName, Method::ByUserWindow, Method::ByNothing] {
+            for connected in [false, true] {
+                assert!(!matches!(attribute(method, connected, true, true, true), Confidence::Confirmed));
+            }
+        }
+        assert!(matches!(attribute(Method::ByProcessName, false, false, true, true), Confidence::Observed));
+        assert!(matches!(attribute(Method::ByUserWindow, false, false, false, false), Confidence::Unattributed));
+        assert!(matches!(attribute(Method::ByNothing, false, false, true, false), Confidence::Unattributed));
+        assert!(matches!(attribute(Method::ByRegistration, true, true, false, false), Confidence::Confirmed));
+        assert!(matches!(attribute(Method::ByRegistration, false, true, true, true), Confidence::Observed));
+        assert!(matches!(attribute(Method::ByDedicatedWorkspace, false, false, false, false), Confidence::Confirmed));
     }
 
     #[test]

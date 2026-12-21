@@ -3,7 +3,7 @@
 
 #![dialect(Rust)]
 
-use amber_review::activity::State;
+use amber_review::activity::{self, State};
 
 use crate::sqlite::{blob_at, int_at, is_null_at, Value};
 use crate::store::{db_error, digest_of, now_ns, state_from, Digest, Store};
@@ -294,7 +294,9 @@ impl Store {
                     ],
                 )
                 .map_err(db_error)?;
-            Ok(store.db.last_id() as u64)
+            let id = store.db.last_id() as u64;
+            store.note_participant(&activity::session_key(id), session.from_ns)?;
+            Ok(id)
         })
     }
 

@@ -75,6 +75,9 @@ pub struct Change {
     /// The writer's process name, as procfs gave it. An observation.
     pub comm: Option<Vec<u8>>,
     pub pid: Option<u32>,
+    /// The writer's start time in clock ticks, which tells it from a later process with its PID.
+    /// `None` for a revision from before Amber recorded it.
+    pub start: Option<u64>,
     /// For an arrival, the path that the file was renamed from.
     pub source: Option<Vec<u8>>,
     /// What the daemon recorded that the path held before this revision. `Unknown` for a revision
@@ -148,6 +151,70 @@ pub fn actor(change: &Change) -> Actor {
     }
 }
 
+/// Which participant a recorded change belongs to, as the key that the index keeps the
+/// participant's number under. A registered session, a session over a time window and an
+/// experiment's session are their own participants. Otherwise one process instance (its name, PID
+/// and start time) is one, and all changes with no observed writer are one, as are all changes found
+/// outside the mount. A restoration's changes are Amber's own, and a file's first record is no
+/// change: neither has a participant.
+pub fn participant_key(
+    session: Option<u64>,
+    restore: Option<u64>,
+    external: bool,
+    first_record: bool,
+    comm: Option<&[u8]>,
+    pid: Option<u32>,
+    start: Option<u64>,
+) -> Option<Vec<u8>> {
+    if restore.is_some() || first_record {
+        return None;
+    }
+    if let Some(session) = session {
+        return Some(session_key(session));
+    }
+    if external {
+        return Some(b"outside".to_vec());
+    }
+    if comm.is_none() && pid.is_none() {
+        return Some(b"unobserved".to_vec());
+    }
+    let mut key = b"process ".to_vec();
+    key.extend_from_slice(&crate::text::hex(comm.unwrap_or(b"")));
+    key.push(b' ');
+    match pid {
+        Some(pid) => key.extend_from_slice(pid.to_string().as_bytes()),
+        None => key.push(b'-'),
+    }
+    key.push(b' ');
+    match start {
+        Some(start) => key.extend_from_slice(start.to_string().as_bytes()),
+        None => key.push(b'-'),
+    }
+    Some(key)
+}
+
+/// The participant key of a session, of whatever kind.
+pub fn session_key(session: u64) -> Vec<u8> {
+    format!("session {}", session).into_bytes()
+}
+
+/// Whether the revision is a file's first recording, made when Amber read a tree that it had no
+/// history of: bytes with no writer and nothing before them. It is a starting point, not a change.
+pub fn is_first_record(change: &Change) -> bool {
+    matches!(change.what, What::Captured)
+        && change.prior == State::Unknown
+        && change.comm.is_none()
+        && change.pid.is_none()
+        && !change.external
+        && change.restore.is_none()
+        && change.session.is_none()
+}
+
+/// The participant key of a change. See `participant_key`.
+pub fn key_of(change: &Change, first_record: bool) -> Option<Vec<u8>> {
+    participant_key(change.session, change.restore, change.external, first_record, change.comm.as_deref(), change.pid, change.start)
+}
+
 /// Changes shown together.
 #[derive(Clone)]
 pub struct Group {
@@ -169,6 +236,12 @@ impl Group {
 /// `gap_ns` or the group has run for `max_ns`. `changes` are in ID order. `skip` marks changes that
 /// are shown elsewhere, such as those of a named session.
 pub fn groups(changes: &[Change], skip: &[bool], gap_ns: i64, max_ns: i64) -> Vec<Group> {
+    groups_by(changes, skip, gap_ns, max_ns, &[])
+}
+
+/// `groups`, where a change marked in `bursts` joins a group only within a burst of saves: its
+/// application's profile turned automatic grouping off.
+pub fn groups_by(changes: &[Change], skip: &[bool], gap_ns: i64, max_ns: i64, bursts: &[bool]) -> Vec<Group> {
     let mut out: Vec<Group> = Vec::new();
     // The open group of each actor, as an index into `out`.
     let mut open: Vec<(Actor, usize)> = Vec::new();
@@ -184,6 +257,7 @@ pub fn groups(changes: &[Change], skip: &[bool], gap_ns: i64, max_ns: i64) -> Ve
                 // A clock that went backwards doesn't split a group.
                 let pause = change.time_ns.saturating_sub(group.last_ns);
                 let length = change.time_ns.saturating_sub(group.first_ns);
+                let (gap_ns, max_ns) = if bursts.get(index).copied().unwrap_or(false) { (BURST_NS, BURST_NS) } else { (gap_ns, max_ns) };
                 if pause <= gap_ns && length <= max_ns {
                     group.members.push(index);
                     if change.time_ns > group.last_ns {
@@ -434,8 +508,10 @@ pub fn parent_pid(stat: &[u8]) -> Option<u32> {
     if value > u32::MAX as u64 { None } else { Some(value as u32) }
 }
 
-/// How a process name is shown. A profile is a label for a name that procfs gave: it identifies no
-/// application, and a process can take any name.
+/// How a process name is titled when no application profile of the user's names it. These are
+/// title hints only, never evidence: they identify no application, a process can take any name, and
+/// nothing that decides attribution or restoration reads them. Amber has no table of trusted names;
+/// the user's own profiles (`amber profile`) are labels too.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Profile {
     /// A command-line coding agent's usual process name.
@@ -487,6 +563,7 @@ mod tests {
             object: Some(digest(object)),
             comm: comm.map(|it| it.to_vec()),
             pid: Some(100),
+            start: Some(7),
             source: None,
             prior,
             session: None,
@@ -536,6 +613,44 @@ mod tests {
             change(2, What::Captured, b"a", 300, 2, Some(b"x"), State::Present(digest(1))),
         ];
         assert!(all(&edge).len() == 1);
+    }
+
+    #[test]
+    fn keys_participants() {
+        let mut tied = change(1, What::Captured, b"a", 0, 1, Some(b"node"), State::Absent);
+        tied.session = Some(3);
+        assert!(key_of(&tied, false) == Some(b"session 3".to_vec()));
+        let plain = change(2, What::Captured, b"a", 0, 1, Some(b"vi"), State::Absent);
+        assert!(key_of(&plain, false) == Some(b"process 7669 100 7".to_vec()));
+        let mut reused = plain.clone();
+        reused.start = Some(8);
+        assert!(key_of(&reused, false) != key_of(&plain, false));
+        assert!(key_of(&plain, true).is_none());
+        let mut restored = plain.clone();
+        restored.restore = Some(1);
+        assert!(key_of(&restored, false).is_none());
+        let mut found = plain.clone();
+        found.external = true;
+        assert!(key_of(&found, false) == Some(b"outside".to_vec()));
+        let mut nobody = plain.clone();
+        nobody.comm = None;
+        nobody.pid = None;
+        assert!(key_of(&nobody, false) == Some(b"unobserved".to_vec()));
+        nobody.start = None;
+        nobody.pid = Some(4);
+        assert!(key_of(&nobody, false) == Some(b"process  4 -".to_vec()));
+    }
+
+    #[test]
+    fn groups_bursts_only_where_asked() {
+        let changes = vec![
+            change(1, What::Captured, b"a", 0, 1, Some(b"x"), State::Absent),
+            change(2, What::Captured, b"a", 100, 2, Some(b"x"), State::Present(digest(1))),
+            change(3, What::Captured, b"a", 110, 3, Some(b"x"), State::Present(digest(2))),
+        ];
+        assert!(all(&changes).len() == 1);
+        let split = groups_by(&changes, &[], GROUP_GAP_NS, GROUP_MAX_NS, &[true, true, true]);
+        assert!(split.len() == 2 && split[1].members == vec![1, 2]);
     }
 
     #[test]

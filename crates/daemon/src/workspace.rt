@@ -15,6 +15,7 @@ use amber_core::control::Request;
 use amber_core::{names, paths};
 use amber_plan::coverage::{self, Protection};
 use amber_review::git;
+use amber_review::profiles::{self, Profile};
 use amber_review::registry::{self, ParseError, Workspace};
 use amber_review::text::display;
 
@@ -24,6 +25,9 @@ use crate::{control, store, sys};
 /// The registry's file and its lock, in the registry's directory.
 const REGISTRY: &[u8] = b"workspaces";
 const LOCK: &[u8] = b"workspaces.lock";
+
+/// The user's application profiles, beside the registry and changed under the registry's lock.
+const PROFILES: &[u8] = b"profiles";
 
 /// The line that keeps the virtual history directory out of Git's untracked files.
 const EXCLUDE: &[u8] = b"/.amber/";
@@ -274,6 +278,34 @@ pub fn read_registry() -> Result<Vec<Workspace>, String> {
     }
 }
 
+/// Reads a profiles file's bytes. One that doesn't parse is named with its line, and left alone.
+fn parse_profiles(file: &[u8], bytes: &[u8]) -> Result<Vec<Profile>, String> {
+    let (line, what) = match profiles::parse(bytes) {
+        Ok(found) => return Ok(found),
+        Err(profiles::ParseError::Format) => (1, "isn't the header of a profiles file that this version of Amber reads"),
+        Err(profiles::ParseError::Line(line)) => (line, "isn't a profile"),
+        Err(profiles::ParseError::Duplicate(line)) => (line, "repeats the name of an earlier profile"),
+    };
+    Err(format!("line {} of the profiles file {} {}; Amber left the file as it is, so mend or move it first", line, display(file), what))
+}
+
+/// The user's application profiles, without changing anything. None if the file doesn't exist.
+pub fn read_profiles() -> Result<Vec<Profile>, String> {
+    let home = registry_dir().ok_or(NO_HOME)?;
+    let file = join(&home, PROFILES);
+    let dir = match open_registry_dir(&home)? {
+        Some(fd) => fd,
+        None => return Ok(Vec::new()),
+    };
+    let bytes = read_in(dir, PROFILES);
+    sys::close(dir);
+    match bytes {
+        Ok(Some(bytes)) => parse_profiles(&file, &bytes),
+        Ok(None) => Ok(Vec::new()),
+        Err(errno) => Err(format!("can't read the profiles file {}: {}", display(&file), why(errno))),
+    }
+}
+
 /// Makes the registry's directory if it is missing, takes the lock and reads the registry.
 pub fn lock_registry() -> Result<Registry, String> {
     let given = registry_dir().ok_or(NO_HOME)?;
@@ -335,6 +367,22 @@ impl Registry {
     pub fn write(&self) -> Result<(), String> {
         replace_file(self.dir, REGISTRY, &registry::encode(&self.workspaces), 0o600)
             .map_err(|errno| format!("can't write the registry {}: {}", display(&self.file()), why(errno)))
+    }
+
+    /// The profiles, as the file holds them while the lock is held.
+    pub fn profiles(&self) -> Result<Vec<Profile>, String> {
+        let file = join(&self.home, PROFILES);
+        match read_in(self.dir, PROFILES) {
+            Ok(Some(bytes)) => parse_profiles(&file, &bytes),
+            Ok(None) => Ok(Vec::new()),
+            Err(errno) => Err(format!("can't read the profiles file {}: {}", display(&file), why(errno))),
+        }
+    }
+
+    /// Replaces the profiles file, as the registry is replaced.
+    pub fn write_profiles(&self, all: &[Profile]) -> Result<(), String> {
+        replace_file(self.dir, PROFILES, &profiles::encode(all), 0o600)
+            .map_err(|errno| format!("can't write the profiles file {}: {}", display(&join(&self.home, PROFILES)), why(errno)))
     }
 
     /// Lets go of the lock.

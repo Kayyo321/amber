@@ -8,7 +8,7 @@
 #![dialect(Rust)]
 
 use amber_blake3 as blake3;
-use amber_review::activity::{Change, State, What};
+use amber_review::activity::{self, Change, State, What};
 
 use crate::sqlite::{blob_at, int_at, is_null_at, Db, DbError, Value};
 use crate::sys;
@@ -186,6 +186,11 @@ CREATE TABLE proposals (
     target BLOB NOT NULL,
     note BLOB,
     state INTEGER NOT NULL
+);
+CREATE TABLE participants (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    key BLOB NOT NULL UNIQUE,
+    first_ns INTEGER NOT NULL
 );
 ";
 
@@ -619,6 +624,13 @@ impl Store {
     fn upgrade_to_2(&mut self) -> Result<(), i32> {
         self.transaction(|store| {
             store.db.exec(UPGRADE_2).map_err(db_error)?;
+            // Format 1's revisions get their participants' numbers now, in the order they were
+            // recorded, as the daemon gives a new revision's participant one.
+            for change in store.changes()? {
+                if let Some(key) = activity::key_of(&change, activity::is_first_record(&change)) {
+                    store.note_participant(&key, change.time_ns)?;
+                }
+            }
             store
                 .db
                 .execute("UPDATE meta SET value = ?2 WHERE key = ?1", &[Value::Blob(b"format".to_vec()), Value::Int(2)])
@@ -627,6 +639,24 @@ impl Store {
         })?;
         self.format = 2;
         Ok(())
+    }
+
+    /// Gives the participant that `key` names a number, if it has none yet. Numbers are never reused.
+    pub fn note_participant(&self, key: &[u8], time_ns: i64) -> Result<(), i32> {
+        self.db
+            .execute(
+                "INSERT INTO participants (key, first_ns) SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM participants WHERE key = ?1)",
+                &[Value::Blob(key.to_vec()), Value::Int(time_ns)],
+            )
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    /// Every participant's number and key. A format 1 index read as it is has none.
+    pub fn participant_keys(&self) -> Result<Vec<(u64, Vec<u8>)>, i32> {
+        self.need_current()?;
+        let rows = self.db.query("SELECT id, key FROM participants ORDER BY id", &[], 2).map_err(db_error)?;
+        Ok(rows.iter().map(|row| (int_at(row, 0) as u64, blob_at(row, 1).unwrap_or_default())).collect())
     }
 
     /// Fails unless the state directory has this version's format, which the newer tables need.
@@ -885,6 +915,25 @@ impl Store {
                     )
                     .map_err(db_error)?;
                 let id = store.db.last_id();
+                let first_record = revision.kind == Kind::Capture
+                    && revision.prior == State::Unknown
+                    && revision.comm.is_none()
+                    && revision.pid.is_none()
+                    && !revision.external
+                    && revision.restore.is_none()
+                    && revision.session.is_none();
+                let key = activity::participant_key(
+                    revision.session,
+                    revision.restore,
+                    revision.external,
+                    first_record,
+                    revision.comm.as_deref(),
+                    revision.pid,
+                    revision.start,
+                );
+                if let Some(key) = key {
+                    store.note_participant(&key, time_ns)?;
+                }
                 match revision.live {
                     Some(true) => {
                         store
@@ -1082,9 +1131,9 @@ impl Store {
     /// Every committed revision, as the review code reads it, in ID order. A format 1 state directory
     /// read without upgrading has no prior states, sessions or restorations to give.
     pub fn changes(&self) -> Result<Vec<Change>, i32> {
-        let extra = if self.format >= 2 { "prior_state, prior, session, restore, external" } else { "0, NULL, NULL, NULL, 0" };
+        let extra = if self.format >= 2 { "prior_state, prior, session, restore, external, start_ticks" } else { "0, NULL, NULL, NULL, 0, NULL" };
         let sql = format!("SELECT id, operation, kind, path, time_ns, source_path, object, comm, pid, {} FROM revisions ORDER BY id", extra);
-        let rows = self.db.query(&sql, &[], 14).map_err(db_error)?;
+        let rows = self.db.query(&sql, &[], 15).map_err(db_error)?;
         let optional = |row: &Vec<Value>, at: usize| if is_null_at(row, at) { None } else { Some(int_at(row, at) as u64) };
         Ok(rows
             .iter()
@@ -1103,6 +1152,7 @@ impl Store {
                     session: optional(row, 11),
                     restore: optional(row, 12),
                     external: int_at(row, 13) != 0,
+                    start: optional(row, 14),
                 }
             })
             .collect())

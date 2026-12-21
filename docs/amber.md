@@ -47,6 +47,7 @@ Use the compiler and proof kernel from `RATTLE_COMMIT` on x86-64 Linux. The daem
 |---|---|
 | Grouping can't upgrade uncertain attribution | `evidence::join` (`confirmed`, `left`, `right`), `evidence::group` (`confirmed`) |
 | Closeness in time, a process name or an application label never gives more than "observed" | `evidence::classify` (`confirmed`) |
+| A participant is confirmed only by a registration or a dedicated workspace; a profile, a process name or a user's window never confirms it | `evidence::attribute` (`confirmed`, `labels`) |
 | Only a confirmed, fully covered, unchanged file is restored without review | `restore::decide` (`exact`, `later_changes`), `restore::may_apply` (`reviewed`, `conflict`, `merged`, `untouched`) |
 | A retrospective session gets the coverage that its revisions have | `session::window` (`complete`, `inactive`), `evidence::inherit` |
 | A missing or inferred integration event is never a registration | `integration::boundary` (`registered`, `missing`, `inferred`) |
@@ -183,6 +184,7 @@ Format 2 adds the records below. A writable open upgrades format 1 in one transa
 | Restoration | Kind, source, state (prepared, applied, interrupted, failed), its pre-restore checkpoint, and one step per file: the expected current state, the target state, and whether it was applied. |
 | Result | A test or benchmark outcome, with its session, integration and checkpoint if any. |
 | Proposal | A restoration that an integration or a tool proposed, and whether the user dismissed or applied it. |
+| Participant | A never-reused number and the key it is kept under: a session, a process instance (name, PID and start time), changes with no observed writer, or changes found outside the mount. The daemon numbers a participant when it records its first change or its session; everything else about it is derived (section 11). |
 
 `meta` also holds the backing tree's identity, whether every tracked file has been recorded (`baselined`), the newest revision when the current mount finished its first walk (`mount_base`), and whether integrations' text is stored (`task_text`).
 
@@ -291,17 +293,21 @@ Amber records history without any application's cooperation. Everything else in 
 
 **Automatic groups.** `amber status` and `amber activity` group a workspace's revisions for review: changes by one observed process name, or with no observed writer, that are at most 5 minutes apart, for at most 2 hours; changes within 30 seconds are one burst. The thresholds are presentation only. A group is named `g` and its first revision's ID. A file's first record, with no earlier state, is listed as first recorded and belongs to no group.
 
-**Confidence.** Each group and session shows one of: *confirmed*, *observed, not confirmed*, *mixed: more than one writer*, *no writer observed*. `evidence::classify` allows *confirmed* only for a connected integration's verified registration, or for a workspace dedicated to one attempt (an experiment). A process name, an application label and closeness in time give *observed* at most. Combining changes never raises confidence. Amber has no table of trusted process names: the names it knows are used to title groups ("looks like a coding agent"), never as identity.
+**Confidence.** Each group and session shows one of: *confirmed*, *observed, not confirmed*, *mixed: more than one writer*, *no writer observed*. `evidence::classify` allows *confirmed* only for a connected integration's verified registration, or for a workspace dedicated to one attempt (an experiment). A process name, an application label and closeness in time give *observed* at most. Combining changes never raises confidence. Amber has no table of trusted process names: the few it knows only title groups ("looks like a coding agent"), and the user's profiles label and group; neither is identity.
 
-**Sessions.** A registered session ties a process and what it starts, from registration until it ends, to an integration's task (section 14); the capture engine tags each revision whose writer is in that tree. `amber session create --from WHEN [--to WHEN] --name NAME` makes a session over a time window after the fact, optionally of one process name. It claims nothing about who made the changes, and its coverage is what `session::window` gives its revisions: partial if the window began before capture, holds a gap, a suspension or an unclean mount end, or touches a file that changed outside the mount. Sessions can be renamed, annotated, pinned (retention keeps a pinned session's revisions), ended and deleted; deleting one removes the record and leaves its revisions.
+**Participants.** A participant is who changed files, as far as the evidence goes, and is not a process. Each session is one: registered, over a window the user named, or an experiment's. Outside sessions, each process instance that wrote (name, PID and start time, so a reused PID is another instance) is one, all changes with no observed writer are one, and all changes found outside the mount are one. One participant may have many processes, and one process may serve several participants, as when a session in its tree ends and another begins. `amber participant list` and `show` give each one's application, application instance (the registered or writing process), session, execution context (a registered session's process tree, or an experiment's workspace), the processes observed, its revisions, when it was first and last seen, its attribution method (`registered integration`, `observed process name`, `dedicated workspace`, `time window named by the user` or `none`) and its confidence, from `evidence::attribute` per change and `evidence::group` over them.
 
-**Shared processes.** When an editor writes both the user's and an assistant's changes, both revisions are kept in order under the same observed writer. Amber doesn't separate them, says so in the confidence, and requires review before reversing them.
+**Application profiles.** `amber profile add NAME --type TYPE` records the user's label for an application in the file `profiles` beside the workspace registry, in the registry's format and under its lock: its type (`agent`, `editor`, `ide`, `terminal`, `tool` or `other`), the process names it may have, the integration that registers its sessions, whether its changes are grouped automatically (with `--no-grouping`, each burst of saves is a group), and a title and colour for presentation. A profile names applications and groups; it is an argument of `evidence::attribute`, so a matching name gives at most *observed*, and it never makes a restoration exact.
+
+**Sessions.** A registered session ties a process and what it starts, from registration until it ends, to an integration's task (section 14); the capture engine tags each revision whose writer is in that tree. `amber session create --from WHEN [--to WHEN] --name NAME` makes a session over a time window after the fact, optionally of one process name. It claims nothing about who made the changes, and its coverage is what `session::window` gives its revisions: partial if the window began before capture, holds a gap, a suspension or an unclean mount end, or touches a file that changed outside the mount. Sessions can be renamed, annotated, pinned (retention keeps a pinned session's revisions), ended and deleted; deleting one removes the record and leaves its revisions. A registered session that the index holds open while no daemon answers is shown as interrupted; the views read the index without changing it, and the next command that writes to it ends the session.
+
+**Shared processes.** When an editor writes both the user's and an assistant's changes, both revisions are kept in order under the same observed writer. Amber doesn't separate them, says so in the confidence, and requires review before reversing them. A process instance that wrote a file both for a registered session and outside it is shared: its automatic group and its participant are *mixed*, and the session's participant says so.
 
 ## 12. Checkpoints and guarded restoration
 
 A checkpoint records which object each tracked file held at one moment, after a reconcile walk. `amber checkpoint create` makes one of the whole workspace; a restoration makes one scoped to the files it will change; an experiment and a baseline make their own kinds. A file that couldn't be read, is larger than the capture limit, or isn't a single-link regular file is listed as not held, and the checkpoint is then incomplete. A checkpoint's objects are GC references until it is deleted.
 
-`amber undo REF` reverses a session, a group or an earlier restoration. `amber restore cN` returns files to a checkpoint; `amber restore vN` returns one file to a revision. Each starts as a preview and changes nothing. Per file, the preview compares the live file, by content and without following a symlink, with the transition to reverse:
+`amber undo REF` reverses a session, a group or an earlier restoration. `amber undo vN [vM]...` reverses exactly those revisions, each from its recorded earlier state to the content it recorded, and keeps later changes to the same files: revisions of a file that follow each other are reversed together, and runs apart are reversed one at a time, newest first, each merged onto the result; `--earlier PATH` takes what the file held before the oldest. A revision without a recorded earlier state is missing history, and each file is as confident as its revisions together (a registered session's, else observed or no writer). `amber restore cN` returns files to a checkpoint; `amber restore vN` returns one file to a revision. Each starts as a preview and changes nothing. Per file, the preview compares the live file, by content and without following a symlink, with the transition to reverse:
 
 | Decision | When | To apply |
 |---|---|---|
@@ -402,6 +408,7 @@ amber result benchmark --name TEXT --value TEXT [--summary TEXT] [--session REF]
 amber review REF
 amber diff REF [PATH] [--stat]
 amber undo REF [--apply TOKEN] [--all] [--select PATH]... [--earlier PATH]... [--keep PATH]...
+amber undo vN [vM]... [--apply TOKEN] [--all] [--select PATH]... [--earlier PATH]... [--keep PATH]...
 amber restore REF [PATH]... [--apply TOKEN] [--all] [--select PATH]... [--keep PATH]...
 amber restores
 amber proposals
@@ -410,6 +417,10 @@ amber proposal dismiss N
 amber experiment new NAME [--dir DIR] [--mountpoint DIR]
 amber experiment list | review NAME | diff NAME [PATH]... | compare [NAME]... | discard NAME
 amber experiment import NAME [PATH]... [--apply TOKEN] [--all] [--select PATH]... [--theirs PATH]... [--keep PATH]...
+
+amber participant list | show ID
+amber profile list | remove NAME
+amber profile add NAME --type TYPE [--executable NAME]... [--integration NAME] [--no-grouping] [--title TEXT] [--color WORD]
 
 amber privacy [task-text on|off]
 amber forget PATH [--yes]
@@ -425,9 +436,9 @@ amber mcp
 amber client [--utc-offset +HH:MM]
 ```
 
-The commands after `gc` take `--workspace NAME` or `--state DIR`; without either, the workspace is the registered one that holds the current directory. `REF` is `s<N>` for a session, `g<N>` for an automatic group, `c<N>` for a checkpoint, `r<N>` for a restoration and `v<N>` for a revision. `WHEN` is `now`, `-15m`, `-2h`, `-1d`, `@SECONDS`, `HH:MM`, `YYYY-MM-DD` or `"YYYY-MM-DD HH:MM"`.
+The commands after `gc` take `--workspace NAME` or `--state DIR`; without either, the workspace is the registered one that holds the current directory. `REF` is `s<N>` for a session, `g<N>` for an automatic group, `c<N>` for a checkpoint, `r<N>` for a restoration and `v<N>` for a revision; a participant is `p<N>`. `WHEN` is `now`, `-15m`, `-2h`, `-1d`, `@SECONDS`, `HH:MM`, `YYYY-MM-DD` or `"YYYY-MM-DD HH:MM"`.
 
-Exit codes: 0 done; 1 refused or failed; 2 usage; 3 degraded, inactive, or a check that found changes; 5 a stale plan token; 6 the workspace isn't mounted and the command needs its daemon; 16 busy, as when another restoration is in progress.
+Exit codes: 0 done; 1 refused or failed; 2 usage; 3 degraded, inactive, or a check that found changes; 5 a stale plan token; 6 the workspace isn't mounted and the command needs its daemon; 16 busy, as when another restoration is in progress; 141 standard output was closed under the command, as `amber status | head -3` does. Such a command ends at once and prints nothing more; a restoration prints nothing between `restore-begin` and `restore-end`, so it is never cut short. The runtime ignores `SIGPIPE`, so the daemon, `amber mcp` and the control socket see a closed reader as an error and carry on.
 
 | Command | Behavior |
 |---|---|
@@ -452,7 +463,7 @@ Virtual trees `by-time/`, `by-file/`, `deleted/`, `by-proc/`. Virtual inode tags
 Tiered retention, mark-and-sweep planner, grace window, `amber status` / `amber gc`. `--proved` build of the verified core on x86-64 Linux.
 
 **Review and guarded restoration (the GUI-first amendment).**  
-Format 2, protocol 2, the planner crate with its proofs, workspace registration and the login service, reconcile, sessions, checkpoints, the status timeline, undo, restore, experiments, integrations and the MCP server, privacy and coverage commands. Against the amendment's own milestones: its M1, M2 and M4 to M7 are implemented as commands, and M9's results, last-passing checkpoints and experiment comparison are too. Its M3, the graphical interface, is not built. Its M8 is covered only as far as section 11 says: edits that share a process aren't separated, and reversing them needs review. No application has been tested, so there is no compatibility matrix.
+Format 2, protocol 2, the planner crate with its proofs, workspace registration and the login service, reconcile, sessions, checkpoints, the status timeline, undo, restore, experiments, integrations and the MCP server, privacy and coverage commands. Against the amendment's own milestones: its M1, M2 and M4 to M7 are implemented as commands, and M9's results, last-passing checkpoints and experiment comparison are too. Its M3, the graphical interface, is not built. Its M8 is covered as sections 11 and 12 say: single revisions are undone by guarded inverse merges, and edits that share a process aren't separated and need review. No application has been tested, so there is no compatibility matrix.
 
 ### Release gates
 
