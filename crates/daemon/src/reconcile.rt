@@ -30,6 +30,8 @@ const DT_DIR: u32 = 4;
 pub struct Report {
     /// Tracked files that the walk looked at.
     pub seen: u64,
+    /// Only successful reads in this walk can supply a whole-workspace checkpoint.
+    pub held: Vec<(Vec<u8>, State)>,
     /// Those that it read and hashed.
     pub read: u64,
     /// Files whose bytes differ from the index's, or that the index didn't expect: now recorded.
@@ -135,7 +137,23 @@ pub fn run<B: Backing>(
     full: bool,
     baseline: bool,
     busy: &dyn Fn(&[u8]) -> bool,
-) -> Result<(Report, Vec<Revision>), i32> {
+) -> Result<(Report, Vec<Revision>), (i32, Vec<Revision>)> {
+    let mut pending = Pending { objects: Vec::new(), revisions: Vec::new(), committed: Vec::new() };
+    match walk::<B>(capture, root_fd, full || baseline, baseline, busy, &mut pending) {
+        Ok(report) => Ok((report, pending.committed)),
+        Err(errno) => Err((errno, pending.committed)),
+    }
+}
+
+pub fn stable(a: &sys::Stat, b: &sys::Stat) -> bool {
+    a.dev == b.dev && a.ino == b.ino && b.nlink == 1 && a.mode == b.mode
+        && stamp_of(a) == stamp_of(b) && a.ctime == b.ctime && a.ctime_nsec == b.ctime_nsec
+}
+
+fn walk<B: Backing>(
+    capture: &mut Capture, root_fd: u32, full: bool, baseline: bool,
+    busy: &dyn Fn(&[u8]) -> bool, pending: &mut Pending,
+) -> Result<Report, i32> {
     capture.check_open()?;
     let mut known: HashMap<Vec<u8>, (bool, Option<Digest>, Option<(u64, i64)>)> = HashMap::new();
     for (path, present, digest, stamp) in capture.store.live_entries()? {
@@ -145,25 +163,15 @@ pub fn run<B: Backing>(
     // outside the mount, or came into the rules' sight since.
     let complete_before = capture.store.meta_int(b"baselined") == Some(1);
     let mut report =
-        Report { seen: 0, read: 0, changed: Vec::new(), removed: Vec::new(), baselined: 0, unrecorded: 0, open: 0, uncovered: Vec::new() };
-    let mut pending = Pending { objects: Vec::new(), revisions: Vec::new(), committed: Vec::new() };
+        Report { seen: 0, held: Vec::new(), read: 0, changed: Vec::new(), removed: Vec::new(), baselined: 0, unrecorded: 0, open: 0, uncovered: Vec::new() };
     let mut visited: HashMap<Vec<u8>, ()> = HashMap::new();
 
     let mut stack: Vec<Vec<u8>> = vec![b".".to_vec()];
     while let Some(dir_path) = stack.pop() {
-        let dir = match B::open_beneath(root_fd, &dir_path, sys::O_RDONLY | sys::O_DIRECTORY, 0) {
-            Ok(fd) => fd,
-            // It went away during the walk, or it isn't ours to read.
-            Err(_) => continue,
-        };
-        let entries = B::read_dir(dir);
-        let entries = match entries {
-            Ok(entries) => entries,
-            Err(_) => {
-                B::close(dir);
-                continue;
-            }
-        };
+        // An incomplete enumeration cannot establish absence anywhere below this directory.
+        let handle = crate::fs::Fd::<B>::new(B::open_beneath(root_fd, &dir_path, sys::O_RDONLY | sys::O_DIRECTORY, 0)?);
+        let dir = handle.0;
+        let entries = B::read_dir(dir)?;
         for entry in entries {
             let path = child(&dir_path, &entry.name);
             if !names::is_valid_name(&entry.name) || entry.name.len() > names::NAME_MAX {
@@ -172,10 +180,7 @@ pub fn run<B: Backing>(
             if dir_path == b"." && entry.name == names::RESERVED {
                 continue;
             }
-            let stat = match B::stat_at(dir, &entry.name) {
-                Ok(stat) => stat,
-                Err(_) => continue,
-            };
+            let stat = B::stat_at(dir, &entry.name)?;
             let kind = stat.mode & sys::S_IFMT;
             if kind == sys::S_IFDIR || (kind != sys::S_IFREG && entry.kind == DT_DIR) {
                 if !capture.is_ignored_dir(&path) {
@@ -197,6 +202,9 @@ pub fn run<B: Backing>(
             visited.insert(path.clone(), ());
             if busy(&path) {
                 report.open += 1;
+                if baseline {
+                    report.uncovered.push((path, b"open for writing".to_vec()));
+                }
                 continue;
             }
             let entry = known.get(&path).cloned();
@@ -226,8 +234,7 @@ pub fn run<B: Backing>(
                 }
             };
             let bytes = B::read_all(fd, store::MAX_CAPTURE);
-            // The time after the read: a file that changed meanwhile is read again next time.
-            let after = B::fstat(fd).map(|stat| stamp_of(&stat));
+            let after = B::fstat(fd);
             B::close(fd);
             let bytes = match bytes {
                 Ok(bytes) => bytes,
@@ -237,11 +244,19 @@ pub fn run<B: Backing>(
                 }
             };
             report.read += 1;
-            let stamp = match after {
-                Ok(after) if after == stamp => Some(stamp),
-                _ => None,
+            let unchanged = match (after, B::stat_at(dir, &entry_name(&path))) {
+                (Ok(end), Ok(named)) => stable(&stat, &end) && stable(&stat, &named) && bytes.len() as u64 == stat.size,
+                _ => false,
             };
+            if !unchanged {
+                report.uncovered.push((path, b"changed during capture".to_vec()));
+                continue;
+            }
+            let stamp = Some(stamp);
             let digest = blake3::hash(&bytes);
+            if baseline {
+                report.held.push((path.clone(), State::Present(digest)));
+            }
             if latest == Some(digest) {
                 if let Some(stamp) = stamp {
                     capture.store.set_stamp(&path, stamp)?;
@@ -271,7 +286,6 @@ pub fn run<B: Backing>(
                 }
             }
         }
-        B::close(dir);
     }
 
     // What the index holds and the walk didn't meet: gone, unless it is merely out of the walk's
@@ -279,7 +293,7 @@ pub fn run<B: Backing>(
     let mut missing: Vec<(Vec<u8>, Digest)> = Vec::new();
     for (path, (present, digest, _)) in known.iter() {
         if let (true, Some(digest)) = (*present, digest) {
-            if visited.get(path).is_none() && !busy(path) {
+            if visited.get(path).is_none() && !busy(path) && capture.is_tracked(path, false) {
                 missing.push((path.clone(), *digest));
             }
         }
@@ -296,12 +310,12 @@ pub fn run<B: Backing>(
         }
     }
     pending.flush(capture)?;
-    if baseline && !complete_before {
+    if baseline && !complete_before && report.uncovered.is_empty() {
         capture.store.set_meta_int(b"baselined", 1)?;
     }
     report.changed.sort();
     report.uncovered.sort();
-    Ok((report, pending.committed))
+    Ok(report)
 }
 
 /// The last component of a path.

@@ -89,6 +89,9 @@ pub fn experiment_named(name: &[u8]) -> Result<(Workspace, Workspace), String> {
     ))?;
     let main = registry::find(&all, parent)
         .ok_or(format!("{} was made from the workspace {}, which isn't registered any more", text::display(name), text::display(parent)))?;
+    if entry.parent_id != Some(workspace::identity(main)?) {
+        return Err("cannot verify the original parent of this experiment".to_string());
+    }
     Ok((entry.clone(), main.clone()))
 }
 
@@ -133,7 +136,13 @@ pub fn survey(entry: &Workspace, filters: &[Vec<u8>], name: &[u8], load: bool) -
                     (&base[i - 1].path, base[i - 1].state, now[j - 1].state, if now[j - 1].reason.is_some() { &now[j - 1].reason } else { &base[i - 1].reason })
                 }
             };
-            if !cli_restore::within(path, filters) {
+            if amber_core::ignore::git_metadata(path) || !cli_restore::within(path, filters) {
+                continue;
+            }
+            // A file omitted from a fresh checkpoint might have become ignored.
+            // Never import a deletion from that omission alone.
+            if is == State::Absent && crate::view::current_state(&entry.backing, path).0 != State::Absent {
+                survey.unheld.push((path.clone(), "not in the current capture set".to_string()));
                 continue;
             }
             if was == State::Unknown || is == State::Unknown {
@@ -240,7 +249,7 @@ fn has_entries(path: &[u8]) -> Result<bool, i32> {
 
 /// Whether a path from a checkpoint is one that stays below the directory it is written in.
 fn stays_below(path: &[u8]) -> bool {
-    !path.is_empty() && path.split(|byte| *byte == b'/').all(|part| !part.is_empty() && part != b"." && part != b"..")
+    !amber_core::ignore::git_metadata(path) && !path.is_empty() && path.split(|byte| *byte == b'/').all(|part| !part.is_empty() && part != b"." && part != b"..")
 }
 
 /// Writes a new file. Nothing may be at `path`.
@@ -291,10 +300,22 @@ fn overlay_in(dir: u32, name: &[u8], bytes: &[u8], mode: u32) -> Result<(), i32>
         Err(sys::ENOENT) => mode,
         Err(errno) => return Err(errno),
     };
-    let mut staged = b".amber-overlay-".to_vec();
-    staged.extend_from_slice(name);
-    let _ = sys::unlink_at(dir, &staged, false);
-    let fd = sys::open_beneath(dir, &staged, sys::O_WRONLY | sys::O_CREAT | sys::O_EXCL | sys::O_NOFOLLOW, 0o600)?;
+    // Never unlink to make room. Keep the name independent of the destination's length.
+    let mut random = [0u8; 16];
+    sys::random(&mut random)?;
+    let mut attempt = 0;
+    let (staged, fd) = loop {
+        let staged = format!(".amber-overlay-{}-{}.tmp", String::from_utf8_lossy(&text::hex(&random)), attempt).into_bytes();
+        attempt += 1;
+        if staged == name {
+            continue;
+        }
+        match sys::open_beneath(dir, &staged, sys::O_WRONLY | sys::O_CREAT | sys::O_EXCL | sys::O_NOFOLLOW, 0o600) {
+            Ok(fd) => break (staged, fd),
+            Err(sys::EEXIST) if attempt < 32 => continue,
+            Err(errno) => return Err(errno),
+        }
+    };
     let mut written = 0;
     let mut result = Ok(());
     while written < bytes.len() && result.is_ok() {
@@ -306,8 +327,16 @@ fn overlay_in(dir: u32, name: &[u8], bytes: &[u8], mode: u32) -> Result<(), i32>
         }
     }
     let result = result.and_then(|()| sys::fchmod(fd, mode));
+    let ours = match (sys::fstat(fd), sys::stat_at(dir, &staged)) {
+        (Ok(a), Ok(b)) => a.ino == b.ino && a.dev == b.dev,
+        _ => false,
+    };
+    if !ours {
+        sys::close(fd);
+        return Err(sys::EBUSY);
+    }
+    let result = result.and_then(|()| sys::fsync(fd, false)).and_then(|()| sys::rename_at(dir, &staged, dir, name, false));
     sys::close(fd);
-    let result = result.and_then(|()| sys::rename_at(dir, &staged, dir, name, false));
     if result.is_err() {
         let _ = sys::unlink_at(dir, &staged, false);
     }
@@ -450,12 +479,19 @@ fn new(args: &Args) -> Result<u8, Problem> {
     if !whole {
         println!("  it is incomplete: `amber checkpoint show c{}` lists the files that it couldn't hold", start);
     }
-    if !filled {
-        workspace::make_dirs(&dir, 0o700).map_err(|errno| format!("can't make {}: {}", text::display(&dir), crate::describe(errno)))?;
-    }
-    // Without the directory that this made, a refusal leaves nothing behind.
+    let parent_id = workspace::identity(&main_entry)?;
+    let created = if !filled {
+        workspace::make_dirs(&workspace::parent_of(&dir), 0o700).map_err(|errno| format!("can't make parent: {}", crate::describe(errno)))?;
+        match sys::mkdir_at(sys::AT_FDCWD, &dir, 0o700) {
+            Ok(()) => true,
+            Err(sys::EEXIST) => false,
+            Err(errno) => return failed(format!("can't make {}: {}", text::display(&dir), crate::describe(errno))),
+        }
+    } else {
+        false
+    };
     let give_up = |message: String| -> Result<u8, Problem> {
-        if !filled {
+        if created {
             let _ = sys::unlink_at(sys::AT_FDCWD, &dir, true);
         }
         failed(message)
@@ -484,10 +520,10 @@ fn new(args: &Args) -> Result<u8, Problem> {
         automount: false,
         hide_history: main_entry.hide_history,
         git_exclude: false,
-        parent: Some(main_entry.name.clone()),
+        parent: Some((main_entry.name.clone(), parent_id.clone())),
     });
     if code != 0 {
-        if !filled {
+        if created {
             let _ = sys::unlink_at(sys::AT_FDCWD, &dir, true);
         }
         return Ok(code);
@@ -612,7 +648,7 @@ fn new(args: &Args) -> Result<u8, Problem> {
         }
     };
     let mut registry = workspace::lock_registry()?;
-    let written = match registry.workspaces.iter_mut().find(|it| it.name == name) {
+    let written = match registry.workspaces.iter_mut().find(|it| it.name == name && it.backing == resolved && it.parent_id.as_ref() == Some(&parent_id)) {
         Some(it) => {
             it.baseline = Some(baseline);
             registry.write()
@@ -761,7 +797,13 @@ pub fn import_plan(entry: &Workspace, main: &Workspace, filters: &[Vec<u8>]) -> 
     for (path, reason) in &survey.unheld {
         facts.push(format!("not compared: {} ({})", text::display(path), reason));
     }
+    let identity = workspace::identity(main)?;
+    if entry.parent_id.as_ref() != Some(&identity) {
+        return Err("the experiment parent has changed".to_string());
+    }
     let plan = Plan {
+        identity,
+        imported: Some(workspace::identity(entry)?),
         kind: records::RESTORE_IMPORT,
         command: "experiment import".to_string(),
         source: String::from_utf8_lossy(&entry.name).to_string(),
@@ -866,7 +908,7 @@ fn discard(args: &Args) -> Result<u8, Problem> {
             _ => return failed(message),
         },
     };
-    let code = workspace::remove(&entry.name);
+    let code = workspace::discard(&entry.name, args.value(b"--workspace"));
     if code == 0 {
         println!("  nothing was deleted: remove {} yourself when you no longer want its files", text::display(&entry.backing));
     }

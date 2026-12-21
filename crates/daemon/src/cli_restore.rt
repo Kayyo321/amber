@@ -41,8 +41,8 @@ pub const USAGE: &str = "  amber review REF                       what a session
   amber restore REF [PATH]... [--apply TOKEN] [--all] [--select PATH]... [--keep PATH]...
                                          preview restoring a checkpoint (cN) or a revision (vN)
   amber restore vN --hunks               the changes from the file now to that revision, numbered
-  amber restore vN --hunk N... [--apply TOKEN] [--select PATH]
-                                         preview taking only those of them
+  amber restore vN --hunk N... [--base TOKEN] [--apply TOKEN] [--select PATH]
+                                         preview with --base from --hunks, apply with the preview token
   amber restores                         the restorations that were applied
   amber experiment new NAME [--dir DIR] [--mountpoint DIR] [--from cN] [--overlay] [--application LABEL]
                                          a workspace of its own for one attempt, from a checkpoint of this one
@@ -52,7 +52,7 @@ pub const USAGE: &str = "  amber review REF                       what a session
   amber coverage                         what Amber sees, and doesn't, of each place that can change the files
   amber privacy                          what history holds, who can read it, and the settings below
   amber privacy task-text on|off         whether text that integrations send with their tasks is stored
-  amber forget PATH [--yes]              remove a file's history; without --yes, say what would go";
+  amber forget PATH [--yes TOKEN]        remove a file's history; without --yes, say what would go";
 
 /// Runs `command` if it is one of this family's, and returns its exit status.
 pub fn run(command: &[u8], args: &[Vec<u8>]) -> Option<u8> {
@@ -116,6 +116,8 @@ pub struct Planned {
 }
 
 pub struct Plan {
+    pub identity: Vec<u8>,
+    pub imported: Option<Vec<u8>>,
     pub kind: i64,
     /// The command that previews and applies it, such as `undo`.
     pub command: String,
@@ -148,9 +150,16 @@ pub fn judge(
     coverage_complete: bool,
     outside: bool,
 ) -> Planned {
-    let (current, current_bytes) = view::current_state(root, path);
+    judge_observed(view::current_state(root, path), path, earlier, earlier_bytes, later, later_bytes, confidence, coverage_complete, outside)
+}
+
+fn judge_observed(
+    observed: (State, Option<Vec<u8>>), path: &[u8], earlier: State, earlier_bytes: Option<Vec<u8>>,
+    later: State, later_bytes: &dyn Fn() -> Option<Vec<u8>>, confidence: Confidence, coverage_complete: bool, outside: bool,
+) -> Planned {
+    let (current, current_bytes) = observed;
     // The earlier bytes have to be at hand, or there is nothing to put back.
-    let known = earlier != State::Unknown && later != State::Unknown && current != State::Unknown && (earlier == State::Absent || earlier_bytes.is_some());
+    let known = !amber_core::ignore::git_metadata(path) && earlier != State::Unknown && later != State::Unknown && current != State::Unknown && (earlier == State::Absent || earlier_bytes.is_some());
     let related = if known {
         planner::relate(&activity::state_bytes(current), &activity::state_bytes(earlier), &activity::state_bytes(later))
     } else {
@@ -242,6 +251,9 @@ pub fn root_of(target: &Target, live: Option<&Live>, view: &View) -> Result<Vec<
         return Ok(live.mountpoint.clone());
     }
     if let Some(backing) = &target.backing {
+        if !crate::workspace::is_tree(view.store.backing().ok().flatten(), backing) {
+            return Err("the backing directory no longer matches this history".to_string());
+        }
         return Ok(backing.clone());
     }
     match view.store.backing() {
@@ -260,15 +272,15 @@ fn plan_undo(view: &View, root: &[u8], subject: &Subject, apart: bool, now_ns: i
     let complete = matches!(selection.coverage, Coverage::Complete);
     let mut files = Vec::new();
     for file in activity::files(&view.changes, &selection.members) {
-        if file.is_unchanged() {
+        if file.is_unchanged() && !file.interleaved {
             continue;
         }
         // A change found outside the mount after these began says that this file's history
         // has a hole in it.
         let first = file.members[0];
         let outside = file.interleaved || view.changes[first..].iter().any(|it| it.external && it.path == file.path);
-        let after = file.after;
-        files.push(judge(root, &file.path, file.before, view.bytes(file.before), after, &|| view.bytes(after), selection.confidence, complete, outside));
+        let runs = chain_of(view, &file.members);
+        files.push(judge_chain(view, root, &file.path, &runs, selection.confidence, complete, outside));
     }
     let who = if selection.who.is_empty() { String::new() } else { format!(" · {}", text::display(&selection.who)) };
     let mut facts = vec![format!(
@@ -278,6 +290,8 @@ fn plan_undo(view: &View, root: &[u8], subject: &Subject, apart: bool, now_ns: i
     )];
     facts.extend(selection.notes.iter().map(|note| format!("  {}", note)));
     Ok(Plan {
+        identity: view.store.identity()?,
+        imported: None,
         kind: records::RESTORE_UNDO,
         command: "undo".to_string(),
         source: view::subject_name(subject),
@@ -322,7 +336,7 @@ fn judge_chain(view: &View, root: &[u8], path: &[u8], runs: &[(State, State)], c
     let later = runs[runs.len() - 1].1;
     let earlier_bytes = view.bytes(earlier);
     let (current, current_bytes) = view::current_state(root, path);
-    let known = current != State::Unknown
+    let known = !amber_core::ignore::git_metadata(path) && current != State::Unknown
         && runs.iter().all(|(before, after)| *before != State::Unknown && *after != State::Unknown && view.holds(*before) && view.holds(*after))
         && (earlier == State::Absent || earlier_bytes.is_some());
     let mut state = current;
@@ -463,6 +477,8 @@ pub fn plan_undo_revisions(view: &View, root: &[u8], ids: &[u64], apart: bool, n
     let names: Vec<String> = indexes.iter().map(|&index| format!("v{}", view.changes[index].id)).collect();
     let count = files.len();
     Ok(Plan {
+        identity: view.store.identity()?,
+        imported: None,
         kind: records::RESTORE_UNDO,
         command: "undo".to_string(),
         source: names.join(" "),
@@ -491,6 +507,8 @@ fn plan_restoration(view: &View, root: &[u8], id: u64) -> Result<Plan, String> {
         files.push(judge(root, &step.path, step.expected, view.bytes(step.expected), target, &|| view.bytes(target), Confidence::Confirmed, true, false));
     }
     Ok(Plan {
+        identity: view.store.identity()?,
+        imported: None,
         kind: records::RESTORE_UNDO,
         command: "undo".to_string(),
         source: format!("r{}", id),
@@ -515,44 +533,57 @@ fn plan_checkpoint(view: &View, root: &[u8], id: u64, filters: &[Vec<u8>]) -> Re
     let checkpoint = view.checkpoint(id).ok_or(format!("no checkpoint c{} in this workspace", id))?;
     let held = view.store.checkpoint_files(id).map_err(|errno| format!("can't read the checkpoint: {}", crate::describe(errno)))?;
     let mut files = Vec::new();
-    for file in held.iter().filter(|file| within(&file.path, filters)) {
+    for file in held.iter().filter(|file| !amber_core::ignore::git_metadata(&file.path) && within(&file.path, filters)) {
         if file.state == State::Unknown {
             let mut planned = judge(root, &file.path, State::Unknown, None, State::Unknown, &|| None, Confidence::Observed, false, false);
             planned.note = format!("the checkpoint doesn't hold it: {}", text::display(file.reason.as_deref().unwrap_or(b"unknown")));
             files.push(planned);
             continue;
         }
-        let (current, _) = view::current_state(root, &file.path);
+        let (current, bytes) = view::current_state(root, &file.path);
         if current == file.state {
             continue;
         }
-        let mut planned = judge(root, &file.path, file.state, view.bytes(file.state), current, &|| None, Confidence::Observed, false, false);
+        let mut planned = judge_observed((current, bytes), &file.path, file.state, view.bytes(file.state), current, &|| None, Confidence::Observed, false, false);
         if matches!(planned.decision, Decision::Review) {
             planned.note = "replaces what it holds now".to_string();
         }
         files.push(planned);
     }
-    if !checkpoint.scoped {
-        // What the index holds as present now and the checkpoint doesn't list was made since.
-        let mut latest: Vec<(&[u8], State)> = Vec::new();
+    if !checkpoint.scoped && checkpoint.complete {
+        // Omission alone is insufficient. Track observed creates after the checkpoint.
+        let mut latest: Vec<(&[u8], State, bool)> = Vec::new();
         let mut order: Vec<usize> = (0..view.changes.len()).collect();
         order.sort_by(|x, y| view.changes[*x].path.cmp(&view.changes[*y].path).then(x.cmp(y)));
         for index in order {
             let change = &view.changes[index];
             match latest.last_mut() {
-                Some(last) if last.0 == change.path.as_slice() => last.1 = activity::after(change),
-                _ => latest.push((&change.path, activity::after(change))),
+                Some(last) if last.0 == change.path.as_slice() => {
+                    if change.id <= checkpoint.watermark {
+                        last.2 = activity::after(change) == State::Absent;
+                    }
+                    last.1 = activity::after(change);
+                }
+                _ => latest.push((&change.path, activity::after(change), if change.id > checkpoint.watermark {
+                    activity::before(change) == State::Absent
+                } else {
+                    activity::after(change) == State::Absent
+                })),
             }
         }
-        for (path, state) in latest {
-            if state == State::Absent || !within(path, filters) || held.binary_search_by(|file| file.path.as_slice().cmp(path)).is_ok() {
+        for (path, state, created) in latest {
+            // An omitted, ignored or previously unobserved file has no evidence of creation.
+            if !created {
                 continue;
             }
-            let (current, _) = view::current_state(root, path);
+            if state == State::Absent || amber_core::ignore::git_metadata(path) || !within(path, filters) || held.binary_search_by(|file| file.path.as_slice().cmp(path)).is_ok() {
+                continue;
+            }
+            let (current, bytes) = view::current_state(root, path);
             if current == State::Absent {
                 continue;
             }
-            let mut planned = judge(root, path, State::Absent, Some(Vec::new()), current, &|| None, Confidence::Observed, false, false);
+            let mut planned = judge_observed((current, bytes), path, State::Absent, Some(Vec::new()), current, &|| None, Confidence::Observed, false, false);
             if matches!(planned.decision, Decision::Review) {
                 planned.note = "made since the checkpoint; restoring removes it".to_string();
             }
@@ -568,6 +599,8 @@ fn plan_checkpoint(view: &View, root: &[u8], id: u64, filters: &[Vec<u8>]) -> Re
         facts.push("it holds only the files that a restoration was about to change".to_string());
     }
     Ok(Plan {
+        identity: view.store.identity()?,
+        imported: None,
         kind: records::RESTORE_CHECKPOINT,
         command: "restore".to_string(),
         source: format!("c{}", id),
@@ -581,16 +614,18 @@ fn plan_checkpoint(view: &View, root: &[u8], id: u64, filters: &[Vec<u8>]) -> Re
 fn plan_revision(view: &View, root: &[u8], id: u64) -> Result<Plan, String> {
     let change = view.changes.iter().find(|it| it.id == id).ok_or(format!("no revision v{} in this workspace", id))?;
     let wanted = activity::after(change);
-    let (current, _) = view::current_state(root, &change.path);
+    let (current, bytes) = view::current_state(root, &change.path);
     let mut files = Vec::new();
     if current != wanted {
-        let mut planned = judge(root, &change.path, wanted, view.bytes(wanted), current, &|| None, Confidence::Observed, false, false);
+        let mut planned = judge_observed((current, bytes), &change.path, wanted, view.bytes(wanted), current, &|| None, Confidence::Observed, false, false);
         if matches!(planned.decision, Decision::Review) {
             planned.note = "replaces what it holds now".to_string();
         }
         files.push(planned);
     }
     Ok(Plan {
+        identity: view.store.identity()?,
+        imported: None,
         kind: records::RESTORE_FILE,
         command: "restore".to_string(),
         source: format!("v{}", id),
@@ -603,27 +638,20 @@ fn plan_revision(view: &View, root: &[u8], id: u64) -> Result<Plan, String> {
 /// The changes from what a file holds now to what revision `id` left, numbered from 0 in file
 /// order: the file's path, its bytes now, the revision's bytes, and the changes. Both have to be
 /// text that is there.
-pub fn revision_hunks(view: &View, root: &[u8], id: u64) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<diff::Hunk>), String> {
-    let change = view.changes.iter().find(|it| it.id == id).ok_or(format!("no revision v{} in this workspace", id))?;
-    let wanted = activity::after(change);
-    let (current, current_bytes) = view::current_state(root, &change.path);
-    let wanted_bytes = view.bytes(wanted);
-    if wanted == State::Absent || current == State::Absent || !is_plain_text(&wanted_bytes) || !is_plain_text(&current_bytes) {
-        return Err(format!(
-            "{} can't be taken in parts: the file now and the revision both have to be text that is there",
-            text::display(&change.path)
-        ));
+pub fn revision_hunks(plan: &Plan) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<diff::Hunk>), String> {
+    let file = plan.files.first().ok_or("there are no changes to take".to_string())?;
+    if file.earlier == State::Absent || file.current == State::Absent || !is_plain_text(&file.earlier_bytes) || !is_plain_text(&file.current_bytes) {
+        return Err(format!("{} can't be taken in parts: the file now and the revision both have to be text that is there", text::display(&file.path)));
     }
-    let (now, then) = (current_bytes.unwrap_or_default(), wanted_bytes.unwrap_or_default());
+    let now = file.current_bytes.clone().unwrap_or_default();
+    let then = file.earlier_bytes.clone().unwrap_or_default();
     let hunks = diff::hunks(&diff::lines(&now), &diff::lines(&then));
-    Ok((change.path.clone(), now, then, hunks))
+    Ok((file.path.clone(), now, then, hunks))
 }
 
-/// The plan that takes only some of the changes from a file as it is now to what revision `id`
-/// left: the file now, with those changes made. It needs the user's choice, as any restore of a
-/// revision does; taking every change is the whole restore.
-pub fn plan_revision_hunks(view: &View, root: &[u8], id: u64, chosen: &[usize]) -> Result<Plan, String> {
-    let (path, now, then, hunks) = revision_hunks(view, root, id)?;
+/// Derive a partial plan solely from the buffers of the reviewed whole-file plan.
+pub fn plan_revision_hunks(mut plan: Plan, id: u64, chosen: &[usize]) -> Result<Plan, String> {
+    let (path, now, then, hunks) = revision_hunks(&plan)?;
     let mut chosen = chosen.to_vec();
     chosen.sort();
     chosen.dedup();
@@ -634,7 +662,7 @@ pub fn plan_revision_hunks(view: &View, root: &[u8], id: u64, chosen: &[usize]) 
         return Err(format!("v{} has {} changes from the file now, numbered from 0; there is no {}", id, hunks.len(), bad));
     }
     if chosen.len() == hunks.len() {
-        return plan_revision(view, root, id);
+        return Ok(plan);
     }
     let a = diff::lines(&now);
     let b = diff::lines(&then);
@@ -655,23 +683,18 @@ pub fn plan_revision_hunks(view: &View, root: &[u8], id: u64, chosen: &[usize]) 
     for line in &a[at..] {
         result.extend_from_slice(line);
     }
-    let (current, _) = view::current_state(root, &path);
+    let current = State::Present(amber_blake3::hash(&now));
     let target = State::Present(amber_blake3::hash(&result));
-    let mut planned = judge(root, &path, target, Some(result), current, &|| None, Confidence::Observed, false, false);
+    let mut planned = judge_observed((current, Some(now)), &path, target, Some(result), current, &|| None, Confidence::Observed, false, false);
     if matches!(planned.decision, Decision::Review) {
         planned.note = format!("takes {} of its {} changes", chosen.len(), hunks.len());
     }
     let numbers: Vec<String> = chosen.iter().map(|it| it.to_string()).collect();
     let flags: Vec<String> = chosen.iter().map(|it| format!("--hunk {}", it)).collect();
-    let change = view.changes.iter().find(|it| it.id == id).ok_or(format!("no revision v{} in this workspace", id))?;
-    Ok(Plan {
-        kind: records::RESTORE_FILE,
-        command: "restore".to_string(),
-        source: format!("v{} {}", id, flags.join(" ")),
-        title: format!("Restore part of {} to revision v{}: changes {} of {}", text::display(&path), id, numbers.join(", "), hunks.len()),
-        facts: vec![format!("recorded {} UTC", View::stamp(change.time_ns, 0))],
-        files: if current == target { Vec::new() } else { vec![planned] },
-    })
+    plan.source = format!("v{} {}", id, flags.join(" "));
+    plan.title = format!("Restore part of {} to revision v{}: changes {} of {}", text::display(&path), id, numbers.join(", "), hunks.len());
+    plan.files = if current == target { Vec::new() } else { vec![planned] };
+    Ok(plan)
 }
 
 fn decision_number(decision: Decision) -> u8 {
@@ -690,6 +713,12 @@ fn decision_number(decision: Decision) -> u8 {
 /// and what Amber offers. A file that changes after the preview changes the token.
 pub fn token(plan: &Plan) -> String {
     let mut bytes = Vec::new();
+    bytes.extend_from_slice(&plan.identity);
+    bytes.push(0);
+    if let Some(imported) = &plan.imported {
+        bytes.extend_from_slice(imported);
+    }
+    bytes.push(0);
     bytes.extend_from_slice(plan.source.as_bytes());
     bytes.push(0);
     bytes.push(plan.kind as u8);
@@ -701,6 +730,7 @@ pub fn token(plan: &Plan) -> String {
             bytes.push(0);
         }
         bytes.push(decision_number(file.decision));
+        bytes.extend_from_slice(&file.mode.unwrap_or(0o644).to_le_bytes());
         match &file.merged {
             Some(merged) => bytes.extend_from_slice(&amber_blake3::hash(merged)),
             None => bytes.push(0),
@@ -826,10 +856,10 @@ pub fn plan_for(view: &View, root: &[u8], target: &Target, subject: &Subject, fi
 /// The directory that `path` lies in, below the workspace's root, and the file's name in it. No
 /// symlink is followed on the way: a directory that became a symlink since the plan was made
 /// leads nowhere. With `make`, the directories that are missing are made, through the mount.
-fn parent_of<'a>(root: &[u8], path: &'a [u8], make: bool) -> Result<(u32, &'a [u8]), i32> {
+fn parent_of<'a>(root: u32, path: &'a [u8], make: bool) -> Result<(u32, &'a [u8]), i32> {
     let parts: Vec<&[u8]> = path.split(|byte| *byte == b'/').collect();
     let name = parts[parts.len() - 1];
-    let mut at = sys::open_absolute(root, sys::O_RDONLY | sys::O_DIRECTORY, 0)?;
+    let mut at = sys::open_beneath(root, b".", sys::O_RDONLY | sys::O_DIRECTORY, 0)?;
     for part in &parts[..parts.len() - 1] {
         let flags = sys::O_RDONLY | sys::O_DIRECTORY | sys::O_NOFOLLOW;
         let next = match sys::open_beneath(at, part, flags, 0) {
@@ -847,7 +877,7 @@ fn parent_of<'a>(root: &[u8], path: &'a [u8], make: bool) -> Result<(u32, &'a [u
 
 /// Removes the file, through the mount. The daemon lets it through only if the file still holds
 /// what the plan saw.
-fn take_away(root: &[u8], path: &[u8]) -> Result<(), i32> {
+fn take_away(root: u32, path: &[u8]) -> Result<(), i32> {
     let (dir, name) = parent_of(root, path, false)?;
     let result = sys::unlink_at(dir, name, false);
     sys::close(dir);
@@ -857,7 +887,7 @@ fn take_away(root: &[u8], path: &[u8]) -> Result<(), i32> {
 /// Writes `bytes` under the step's staging name and renames that onto the file. The daemon lets
 /// the rename through only if these are the plan's bytes and the file still holds what the plan
 /// saw. A file that exists keeps its mode.
-fn put(root: &[u8], path: &[u8], staged: &[u8], bytes: &[u8], creates: bool, new_mode: Option<u32>) -> Result<(), i32> {
+fn put(root: u32, path: &[u8], staged: &[u8], bytes: &[u8], creates: bool, new_mode: Option<u32>) -> Result<(), i32> {
     let (dir, name) = parent_of(root, path, creates)?;
     // The staging name is in the file's own directory.
     let staged = staged.rsplit(|byte| *byte == b'/').next().unwrap_or(staged);
@@ -871,7 +901,6 @@ fn put_in(dir: u32, name: &[u8], staged: &[u8], bytes: &[u8], creates: bool, new
         Ok(stat) => stat.mode & 0o7777,
         Err(_) => new_mode.unwrap_or(0o644) & 0o777,
     };
-    let _ = sys::unlink_at(dir, staged, false);
     let fd = sys::open_beneath(dir, staged, sys::O_WRONLY | sys::O_CREAT | sys::O_EXCL | sys::O_NOFOLLOW, 0o600)?;
     let mut written = 0;
     let mut result = Ok(());
@@ -885,11 +914,8 @@ fn put_in(dir: u32, name: &[u8], staged: &[u8], bytes: &[u8], creates: bool, new
     }
     let result = result.and_then(|()| sys::fchmod(fd, mode)).and_then(|()| sys::fsync(fd, false));
     sys::close(fd);
-    let result = result.and_then(|()| sys::rename_at(dir, staged, dir, name, creates));
-    if result.is_err() {
-        let _ = sys::unlink_at(dir, staged, false);
-    }
-    result
+    // Only the daemon can verify ownership for cleanup.
+    result.and_then(|()| sys::rename_at(dir, staged, dir, name, creates))
 }
 
 /// One step that the user's choices call for.
@@ -1028,7 +1054,15 @@ pub fn apply_choices(target: &Target, live: Option<&Live>, plan: &Plan, choices:
         records::RESTORE_FILE => b"file",
         _ => b"import",
     };
-    let mut begin = Command::new(b"restore-begin", &[kind, plan.source.as_bytes()]);
+    // Hold the mount across every step, including parent creation. Re-resolving the
+    // pathname after a detach could otherwise write into the empty mountpoint.
+    let root = crate::fs::Fd::<crate::backend::LinuxBacking>::new(
+        sys::open_absolute(&live.mountpoint, sys::O_RDONLY | sys::O_DIRECTORY, 0)
+            .map_err(|_| "cannot pin the workspace mount".to_string())?);
+    if crate::state_of_mount(&live.mountpoint).as_ref() != Some(&target.state) {
+        return Ok(Applying::Stale);
+    }
+    let mut begin = Command::new(b"restore-begin", &[kind, plan.source.as_bytes(), &plan.identity]);
     for step in &steps {
         begin.lines.push(vec![step.file.path.clone(), protocol::state_word(step.file.current), protocol::state_word(step.target)]);
     }
@@ -1042,6 +1076,7 @@ pub fn apply_choices(target: &Target, live: Option<&Live>, plan: &Plan, choices:
         Some(id) => id,
         None => return Err(Problem::Failed("the daemon didn't name the restoration".to_string())),
     };
+    let nonce = protocol::value_of(&lines, b"stage").ok_or("the daemon did not allocate staging names".to_string())?;
     let mut refused: Vec<(Vec<u8>, String)> = Vec::new();
     for (index, step) in steps.iter().enumerate() {
         // The daemon recorded what these files held before it armed anything.
@@ -1050,8 +1085,8 @@ pub fn apply_choices(target: &Target, live: Option<&Live>, plan: &Plan, choices:
         }
         let path = &step.file.path;
         let result = match (step.target, step.bytes) {
-            (State::Absent, _) => take_away(&live.mountpoint, path),
-            (_, Some(bytes)) => put(&live.mountpoint, path, &ops::staged_name(id, index, path), bytes, step.file.current == State::Absent, step.file.mode),
+            (State::Absent, _) => take_away(root.0, path),
+            (_, Some(bytes)) => put(root.0, path, &ops::staged_name(nonce, index, path), bytes, step.file.current == State::Absent, step.file.mode),
             _ => Err(sys::EINVAL),
         };
         if let Err(errno) = result {
@@ -1153,7 +1188,7 @@ fn subject_of(args: &Args) -> Result<Subject, Problem> {
 /// `amber undo REF`, `amber undo vN [vM]...` and `amber restore REF [PATH]...`: the preview, or
 /// with `--apply TOKEN` the change.
 fn change(args: &[Vec<u8>], undo: bool) -> Result<u8, Problem> {
-    let args = Args::parse(args, &[b"--apply", b"--select", b"--earlier", b"--keep", b"--hunk"], &[b"--all", b"--hunks"])?;
+    let args = Args::parse(args, &[b"--apply", b"--select", b"--earlier", b"--keep", b"--hunk", b"--base"], &[b"--all", b"--hunks"])?;
     let subject = subject_of(&args)?;
     let mut chosen: Vec<usize> = Vec::new();
     for word in args.values(b"--hunk") {
@@ -1192,7 +1227,13 @@ fn change(args: &[Vec<u8>], undo: bool) -> Result<u8, Problem> {
     let root = root_of(&target, live.as_ref(), &view)?;
     if args.has(b"--hunks") {
         if let Subject::Revision(id) = subject {
-            let (path, now, then, hunks) = revision_hunks(&view, &root, id)?;
+            let plan = plan_revision(&view, &root, id)?;
+            if plan.files.is_empty() {
+                println!("There is nothing to change.");
+                return Ok(0);
+            }
+            let (path, now, then, hunks) = revision_hunks(&plan)?;
+            println!("Base token: {}", token(&plan));
             let (a, b) = (diff::lines(&now), diff::lines(&then));
             println!("The changes from {} now to revision v{}, for --hunk N:", text::display(&path), id);
             for (number, hunk) in hunks.iter().enumerate() {
@@ -1207,7 +1248,14 @@ fn change(args: &[Vec<u8>], undo: bool) -> Result<u8, Problem> {
     }
     let plan = if !chosen.is_empty() {
         match subject {
-            Subject::Revision(id) => plan_revision_hunks(&view, &root, id, &chosen)?,
+            Subject::Revision(id) => {
+                let whole = plan_revision(&view, &root, id)?;
+                if args.value(b"--apply").is_none() && args.value(b"--base") != Some(token(&whole).as_bytes()) {
+                    eprintln!("amber: list the changes again with --hunks and provide --base TOKEN");
+                    return Ok(ops::STALE);
+                }
+                plan_revision_hunks(whole, id, &chosen)?
+            }
             _ => return usage("--hunk goes with the restore of one revision"),
         }
     } else if revisions.is_empty() {
@@ -1437,10 +1485,10 @@ fn relative_to(target: &Target, path: &[u8]) -> Vec<u8> {
     path.strip_prefix(b"./").unwrap_or(path).to_vec()
 }
 
-/// `amber forget PATH [--yes]`: removes a file's history. A file that is still there keeps the
+/// `amber forget PATH [--yes TOKEN]`: removes a file's history. A file that is still there keeps the
 /// one revision that records what it holds now; its bytes are in the workspace anyway.
 fn forget(args: &[Vec<u8>]) -> Result<u8, Problem> {
-    let args = Args::parse(args, &[], &[b"--yes"])?;
+    let args = Args::parse(args, &[b"--yes"], &[])?;
     let path = match args.positional.as_slice() {
         [path] => path.clone(),
         _ => return usage("forget takes one PATH"),
@@ -1448,22 +1496,20 @@ fn forget(args: &[Vec<u8>]) -> Result<u8, Problem> {
     let target = client::resolve(&args, None)?;
     let path = relative_to(&target, &path);
     let shown = text::display(&path);
-    let view = View::load(&target)?;
-    let (revisions, held) = view.store.forgettable(&path).map_err(|errno| format!("can't read amber.db: {}", crate::describe(errno)))?;
-    let known = view.changes.iter().any(|it| it.path == path);
-    drop(view);
-    if !known {
-        return Err(Problem::Failed(format!("history holds nothing of {}", shown)));
-    }
-    if !args.has(b"--yes") {
-        println!("This would remove {} of {} from history, and its versions from {}.", plural(revisions.len() as u64, "revision"), shown, plural(held, "checkpoint"));
-        println!("Sessions and restorations that touched it will say that its history is gone. This can't be undone.");
-        println!("A file that is still in the workspace keeps its current content, and one revision that records it.");
-        println!("Bytes that another file's history also holds stay, for that file.");
-        println!("To remove it: amber forget {} --yes", shown);
+    let verb = match args.value(b"--yes") {
+        Some(token) => Command::new(b"forget", &[&path, token]),
+        None => Command::new(b"forget-preview", &[&path]),
+    };
+    let (lines, code) = client::send(&target, &verb)?;
+    if code == 0 && args.value(b"--yes").is_none() {
+        let revisions = protocol::value_of(&lines, b"revisions").and_then(text::number).unwrap_or(0);
+        let held = protocol::value_of(&lines, b"checkpoints").and_then(text::number).unwrap_or(0);
+        let token = protocol::value_of(&lines, b"token").ok_or("missing forget token".to_string())?;
+        println!("This would remove {} of {} from history, and its versions from {}.", plural(revisions, "revision"), shown, plural(held, "checkpoint"));
+        println!("This cannot be undone. The current revision and objects held by other files stay.");
+        println!("To remove it: amber forget {} --yes {}", shown, String::from_utf8_lossy(token));
         return Ok(0);
     }
-    let (lines, code) = client::send(&target, &Command::new(b"forget", &[&path]))?;
     client::print_reply(&lines);
     Ok(code)
 }

@@ -44,10 +44,10 @@ const DT_DIR: u32 = 4;
 const DT_REG: u32 = 8;
 
 /// A descriptor that is closed when it goes out of scope.
-struct Fd<B: Backing>(u32, PhantomData<B>);
+pub struct Fd<B: Backing>(pub u32, PhantomData<B>);
 
 impl<B: Backing> Fd<B> {
-    fn new(fd: u32) -> Fd<B> {
+    pub fn new(fd: u32) -> Fd<B> {
         Fd(fd, PhantomData)
     }
 }
@@ -927,6 +927,15 @@ impl<B: Backing> Fs<B> {
             Err(sys::ENOENT) => false,
             Err(errno) => return Err(errno),
         };
+        let stage = match &self.restoring {
+            Some(r) => match r.guards.iter().find(|g| g.staged == path) {
+                Some(g) if !existed && !g.settled && g.target != State::Absent && h.pid == r.owner.0
+                    && create.flags & sys::O_EXCL != 0 => Some((r.id, g.step)),
+                Some(_) => return Err(sys::EBUSY),
+                None => None,
+            },
+            None => None,
+        };
         let truncating = existed && writable && create.flags & sys::O_TRUNC != 0;
         if tracked {
             self.capture.check_open()?;
@@ -972,6 +981,13 @@ impl<B: Backing> Fs<B> {
                 return Err(errno);
             }
         };
+        if let Some((restore, step)) = stage {
+            if let Err(errno) = self.capture.store.own_stage(restore, step, &path, &stat) {
+                B::close(fd);
+                let _ = B::unlink_at(dir.0, name, false);
+                return Err(errno);
+            }
+        }
         if !existed && tracked && B::fsync(dir.0, false).is_err() {
             B::close(fd);
             self.capture.fail_after_mutation(operation, OperationKind::Write, &[&path], "couldn't sync the new directory entry");
@@ -1188,7 +1204,7 @@ impl<B: Backing> Fs<B> {
             }
             None => return,
         };
-        if self.capture.store.settle_step(id, step, outcome).is_err() {
+        if outcome != records::STEP_APPLIED && self.capture.store.settle_step(id, step, outcome).is_err() {
             self.capture.suspended = true;
         }
     }
@@ -1227,7 +1243,12 @@ impl<B: Backing> Fs<B> {
         let mut restore = None;
         if let (Some(index), Some(restoring)) = (guard, &self.restoring) {
             let guard = &restoring.guards[index];
-            if !planner::may_swap(guard.staged == from, guard.target == State::Present(moved.digest), guard.expected == before) {
+            let staged = Fd::<B>::new(B::open_beneath(self.root_fd, from, sys::O_PATH | sys::O_NOFOLLOW, 0)?);
+            let owned = match (self.capture.store.stage(restoring.id, guard.step), B::fstat(staged.0)) {
+                (Some((path, dev, ino)), Ok(stat)) => path == from && dev == stat.dev && ino == stat.ino,
+                _ => false,
+            };
+            if !planner::may_swap(owned && guard.staged == from, guard.target == State::Present(moved.digest), guard.expected == before) {
                 return Err(REFUSED);
             }
             restore = Some(restoring.id);

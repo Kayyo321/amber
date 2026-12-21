@@ -89,9 +89,9 @@ Mounting is not a method: Amber can't start a process. The client starts `amber 
 
 | Method | Params | Result |
 |---|---|---|
-| `preview` | `{"kind": "undo"|"restore"|"import", "ref", "paths"?: [PATH], "hunks"?: [N]}` | `PREVIEW` |
-| `preview.file` | `{"kind", "ref", "paths"?, "hunks"?, "path"}` | `DETAIL` |
-| `apply` | `{"kind", "ref", "paths"?, "hunks"?, "token", "select"?: [PATH], "earlier"?: [PATH], "theirs"?: [PATH], "keep"?: [PATH], "edited"?: {PATH: TEXT}}` | `APPLIED`, or error `stale` |
+| `preview` | `{"kind": "undo"|"restore"|"import", "ref", "paths"?: [PATH], "hunks"?: [N], "base_token"?: TEXT}` | `PREVIEW` |
+| `preview.file` | `{"kind", "ref", "paths"?, "hunks"?, "base_token"?, "token", "path"}` | `DETAIL` |
+| `apply` | `{"kind", "ref", "paths"?, "hunks"?, "base_token"?, "token", "select"?: [PATH], "earlier"?: [PATH], "theirs"?: [PATH], "keep"?: [PATH], "edited"?: {PATH: TEXT}}` | `APPLIED`, or error `stale` |
 | `restores.list` | | `{"restorations": [{"ref": "r<N>", "time": TIME, "kind": TEXT, "source": TEXT, "state": TEXT, "applied": N, "steps": N, "checkpoint": REF|null}]}` |
 
 For `import`, `ref` is an experiment's name and `workspace` is its parent. `undo` takes `s`, `g`, `r` and `v` refs; `restore` takes `c` and `v` refs. Undoing a revision reverses that revision's own change and merges it around what came later; restoring a revision puts the file back as that revision left it. Only a checkpoint's `restore` and an import take `paths`.
@@ -104,7 +104,7 @@ For `import`, `ref` is an experiment's name and `workspace` is its parent. `undo
 - `choices` lists what `may_apply` could accept for the file. `default` is `"apply"` only for `exact`; otherwise `"keep"`.
 - A preview changes nothing. `mounted: false` means `apply` would fail with `unmounted`.
 
-The restore of a `v` ref can take part of the change. Its `PLANNED` has `"hunks": [HUNK]`: the changes from the file now to that revision, numbered from 0. `preview` again with `"hunks": [N]` plans only those, with a token of its own, and `apply` sends the same `hunks`.
+The restore of a `v` ref can take part of the change. Its `PLANNED` has `"hunks": [HUNK]`: the changes from the file now to that revision, numbered from 0. To select hunks, send `preview` with `hunks` and the whole-file preview token as `base_token`. The result has its own `token`. Include the same `hunks` and `base_token` in partial `preview.file` and `apply` requests. All `preview.file` requests also require the displayed plan’s `token`. A stale token requires a fresh preview and fresh choices.
 
 `DETAIL` is `{"path", "decision", "note", "before": SIDE, "after": SIDE, "current": SIDE, "proposed": SIDE|null, "marked": TEXT|null, "conflicts": N}`: the three versions that the plan weighs for one of its files, and what it would write. For an undo, `before` is the file before the changes being undone and `after` what they left; for an import, `before` is the experiment's baseline and `after` the experiment's version; `current` is the file now. `proposed` is the planned result, null for a conflict. `marked` is the merge as text with each overlap between `<<<<<<<`, `=======` and `>>>>>>>` lines (the file now first, the restored side second), null when a version isn't text: it is where a user starts an edit.
 
@@ -140,6 +140,8 @@ Undoing a restoration (`preview` and `apply` with `kind: "undo"` and an `r` ref)
 
 `EXPERIMENT` is `{"name", "dir", "mountpoint", "mounted": bool, "protection", "application": TEXT|null, "started": TIME|null, "changed": N|null, "results": [RESULT]}`.
 
+`experiments.discard` requires the matching parent workspace. It drops the registration and retains both files and history.
+
 An experiment starts from the workspace's files as they are, uncommitted changes included, or with `from` from a checkpoint. `dir` may be a directory that already holds files, such as a Git worktree that the client made with `git worktree add`; it is then registered as it is. With `overlay`, the starting checkpoint's files are also written over such a directory, which must be a Git worktree of the workspace's repository; files there that the checkpoint doesn't have are left, and `lines` names them. `application` is the label of the application the user means to open it in. An experiment's own timeline and review are the ordinary methods with `workspace` set to the experiment's name. `subject` and `diff` with `"ref": "experiment"` on the experiment describe everything it changed since its baseline.
 
 ### Coverage and privacy
@@ -149,9 +151,11 @@ An experiment starts from the workspace's files as they are, uncommitted changes
 | `coverage` | | `{"places": [{"place": TEXT, "sight": "protected"|"partially observed"|"unregistered"|"unobserved", "notes": [TEXT]}]}`, as `amber coverage` prints them |
 | `privacy` | | `{"revisions": N, "objects": N, "bytes": N, "state": PATH, "history_hidden": bool|null, "task_text": bool, "lines": [TEXT]}` |
 | `privacy.set` | `{"task_text": bool}` | `{}` |
-| `forget.preview` | `{"path"}` | `{"revisions": N, "checkpoints": N, "lines": [TEXT]}` |
-| `forget` | `{"path"}` | `{"revisions": N, "objects": N, "bytes": N}` |
+| `forget.preview` | `{"path"}` | `{"token": TEXT, "revisions": N, "checkpoints": N, "lines": [TEXT]}` |
+| `forget` | `{"path", "token"}` | `{"revisions": N, "objects": N, "bytes": N}` |
 | `integrations.list` | | `{"integrations": [{"id": N, "name": TEXT, "capabilities": [TEXT], "connected": bool, "verified": bool}], "participants": [PARTICIPANT]}` |
+
+`forget` requires the token from `forget.preview`. If the file or its history changed, review again before confirming.
 
 `PARTICIPANT` is `{"id": TEXT, "label": TEXT, "kind": TEXT, "method": TEXT, "confidence": CONFIDENCE, "processes": [TEXT], "first_seen": TIME, "last_seen": TIME, "sessions": [REF], "revisions": N, "notes": [TEXT]}`. `label` is a profile's name, an integration's name or a process name, never an identity. `kind` is the type that an application profile gives, and empty when no profile names the participant. `method` is `registered integration`, `observed process name`, `dedicated workspace`, `time window named by the user` or `none`.
 

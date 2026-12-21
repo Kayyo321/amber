@@ -539,6 +539,18 @@ pub fn poll_two(first: u32, second: u32) -> Result<(bool, bool), i32> {
     Ok((ready(0), ready(8)))
 }
 
+/// Wait at most five seconds for POLLOUT. Timeout and error events are not writable.
+#[unconfined]
+pub fn wait_writable(fd: u32, millis: u32) -> Result<bool, i32> {
+    if millis > 5000 {
+        return Err(EINVAL);
+    }
+    let a = fd.to_le_bytes();
+    let mut fds = [a[0], a[1], a[2], a[3], 4, 0, 0, 0];
+    answer(linux::poll(&mut fds, 1, millis))?;
+    Ok(fds[6] == 4 && fds[7] == 0)
+}
+
 /// Makes the symlink `name` in the directory `dir`, pointing at `target`.
 #[unconfined]
 pub fn symlink_at(target: &[u8], dir: u32, name: &[u8]) -> Result<(), i32> {

@@ -23,6 +23,8 @@ Run the proof and test targets on x86-64 Linux. The integration suites need a di
 ```sh
 bazel build //:amber                  # the command, with every crate's proofs
 bazel test //crates/...               # each crate's #[test] functions
+bazel test //tests:regression_test    # unprivileged offline checks with Git and Python 3
+bazel test //tests:restore_faults     # isolated Linux guest with FUSE and Python 3
 bazel test //tests:mount_test         # a real kernel mount (Linux, root, /dev/fuse)
 bazel test //tests:release_gates      # the release gates it doesn't cover, including a killed daemon
 bazel test //tests:workspace_test //tests:status_test //tests:review_test //tests:mcp_test //tests:client_test

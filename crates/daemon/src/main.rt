@@ -516,7 +516,7 @@ fn serve_site(site: Site, mountpoint: &[u8], hide_history: bool, baseline: bool)
                     Ok(all) if all.iter().any(|it| it.kind == records::CHECKPOINT_BASELINE) => {}
                     Ok(_) => {
                         if let Err(errno) =
-                            capture.store.create_checkpoint(records::CHECKPOINT_BASELINE, Some(b"baseline"), report.uncovered.is_empty(), None, &report.uncovered)
+                            capture.store.create_checkpoint(records::CHECKPOINT_BASELINE, Some(b"baseline"), report.uncovered.is_empty(), false, &report.held, &report.uncovered)
                         {
                             return fail(&format!("can't record the baseline checkpoint: {}", describe(errno)));
                         }
@@ -525,7 +525,7 @@ fn serve_site(site: Site, mountpoint: &[u8], hide_history: bool, baseline: bool)
                 }
             }
         }
-        Err(errno) => return fail(&format!("can't compare the backing directory with the index: {}", describe(errno))),
+        Err((errno, _)) => return fail(&format!("can't compare the backing directory with the index: {}", describe(errno))),
     }
     let store = &capture.store;
     let mut history = history::History::new();
@@ -568,8 +568,8 @@ fn serve_site(site: Site, mountpoint: &[u8], hide_history: bool, baseline: bool)
     // A restoration that the unmount cut short ends here, and what it staged goes with it: after
     // an unmount the backing directory holds nothing of Amber's.
     if let Some(restoring) = fs.restoring.take() {
-        let _ = fs.capture.store.end_restore(restoring.id, records::RESTORE_INTERRUPTED);
         ops::sweep_staged::<backend::LinuxBacking>(&fs.capture.store, root_fd, restoring.id);
+        let _ = fs.capture.store.end_restore(restoring.id, records::RESTORE_INTERRUPTED);
     }
     // No integration is connected to a mount that is gone, and no process is tied to a session.
     if let Err(message) = ops::settle_offline(&mut fs.capture.store) {

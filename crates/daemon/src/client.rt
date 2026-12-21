@@ -277,7 +277,7 @@ pub fn send(target: &Target, command: &Command) -> Result<(Vec<Vec<u8>>, u8), St
         }
     }
     let lines = |reply: ops::Reply| (reply.0.into_iter().map(|line| line.into_bytes()).collect(), reply.1);
-    let needs_tree = matches!(command.verb.as_slice(), b"check" | b"checkpoint");
+    let needs_tree = matches!(command.verb.as_slice(), b"check" | b"checkpoint" | b"forget-preview" | b"forget");
     let needs_mount =
         matches!(command.verb.as_slice(), b"adapter-register" | b"adapter-disconnect" | b"session-register" | b"restore-begin" | b"restore-end");
     if needs_mount {

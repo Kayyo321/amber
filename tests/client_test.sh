@@ -486,17 +486,19 @@ bad = c.call('preview', {'workspace': 'main', 'kind': 'undo', 'ref': 's1', 'path
 check('an undo takes no paths', code(bad) == 'usage', bad)
 
 # One file of the plan, in detail.
-de = c.ok('preview.file', {'workspace': 'main', 'kind': 'undo', 'ref': 's1', 'path': 'e.txt'})
+bad = c.call('preview.file', {'token': 'old', 'workspace': 'main', 'kind': 'undo', 'ref': 's1', 'path': 'e.txt'})
+check('details require their reviewed plan', code(bad) == 'stale', bad)
+de = c.ok('preview.file', {'token': p['token'], 'workspace': 'main', 'kind': 'undo', 'ref': 's1', 'path': 'e.txt'})
 shaped('preview.file gives a DETAIL', de, DETAIL)
 check('an exact file\'s detail has its three versions', (de['before']['text'], de['after']['text'], de['current']['text']) == ('e before\n', 'e by agent\n', 'e by agent\n'), de)
 check('an exact file proposes the earlier version', de['decision'] == 'exact' and de['proposed']['text'] == 'e before\n' and de['marked'] == 'e before\n', de)
-dm = c.ok('preview.file', {'workspace': 'main', 'kind': 'undo', 'ref': 's1', 'path': 'm.txt'})
+dm = c.ok('preview.file', {'token': p['token'], 'workspace': 'main', 'kind': 'undo', 'ref': 's1', 'path': 'm.txt'})
 check('a merged file proposes the merge', dm['decision'] == 'merged' and dm['proposed']['text'] == lines(8, {8: 'mine 8'}).decode() and dm['marked'] == dm['proposed']['text'], dm)
-dc = c.ok('preview.file', {'workspace': 'main', 'kind': 'undo', 'ref': 's1', 'path': 'c.txt'})
+dc = c.ok('preview.file', {'token': p['token'], 'workspace': 'main', 'kind': 'undo', 'ref': 's1', 'path': 'c.txt'})
 check('a conflict proposes nothing', dc['decision'] == 'conflict' and dc['proposed'] is None and dc['conflicts'] == 1, dc)
 check('a conflict is marked, the file now first', dc['marked'] is not None and dc['marked'].index('mine 2') < dc['marked'].index('=======') < dc['marked'].index('line 2')
       and '<<<<<<<' in dc['marked'] and '>>>>>>>' in dc['marked'], dc['marked'])
-bad = c.call('preview.file', {'workspace': 'main', 'kind': 'undo', 'ref': 's1', 'path': 'nothere.txt'})
+bad = c.call('preview.file', {'token': p['token'], 'workspace': 'main', 'kind': 'undo', 'ref': 's1', 'path': 'nothere.txt'})
 check('preview.file of a file that isn\'t planned is a usage error', code(bad) == 'usage', bad)
 check('preview.file changes nothing', c.ok('preview', {'workspace': 'main', 'kind': 'undo', 'ref': 's1'})['token'] == p['token'])
 
@@ -643,10 +645,10 @@ check('task text is off', c.ok('privacy', {'workspace': 'main'})['task_text'] is
 write(mnt + '/a.txt', b'one\ntwo\nthree\nfour\n')
 until(lambda: len(c.ok('history', {'workspace': 'main', 'path': 'a.txt'})['revisions']) >= 2)
 fp = c.ok('forget.preview', {'workspace': 'main', 'path': 'a.txt'})
-shaped('forget.preview has its shape', fp, {'revisions': INT, 'checkpoints': INT, 'lines': [TEXT]})
+shaped('forget.preview has its shape', fp, {'token': TEXT, 'revisions': INT, 'checkpoints': INT, 'lines': [TEXT]})
 check('forget.preview counts revisions and checkpoints', fp['revisions'] >= 1 and fp['checkpoints'] >= 1, fp)
 check('forget.preview changes nothing', c.ok('history', {'workspace': 'main', 'path': 'a.txt'})['revisions'])
-gone = c.ok('forget', {'workspace': 'main', 'path': 'a.txt'})
+gone = c.ok('forget', {'token': fp['token'], 'workspace': 'main', 'path': 'a.txt'})
 shaped('forget has its shape', gone, {'revisions': INT, 'objects': INT, 'bytes': INT})
 check('forget removes history', gone['revisions'] >= 1, gone)
 bad = c.call('forget.preview', {'workspace': 'main', 'path': 'never.txt'})
@@ -835,23 +837,26 @@ parts = p['files'][0]['hunks'] if p['files'] else []
 check('it has the two changes from the file now', len(parts) == 2 and [l['text'] for l in parts[0]['lines'] if l['kind'] == '-'] == ['two'], parts)
 listing = amber('restore', h_first, '--hunks', '--workspace', 'main')
 check('`amber restore vN --hunks` numbers the same changes', listing.returncode == 0 and b'change 0:' in listing.stdout and b'change 1:' in listing.stdout and b'-two' in listing.stdout, listing)
-p0 = c.ok('preview', {'workspace': 'main', 'kind': 'restore', 'ref': h_first, 'hunks': [0]})
+whole_token = p['token']
+bad = c.call('preview', {'workspace': 'main', 'kind': 'restore', 'ref': h_first, 'hunks': [0], 'base_token': 'old'})
+check('hunk indexes require their reviewed file', code(bad) == 'stale', bad)
+p0 = c.ok('preview', {'workspace': 'main', 'kind': 'restore', 'ref': h_first, 'hunks': [0], 'base_token': whole_token})
 check('a part of a revision has a token of its own, and needs review', p0['token'] != p['token'] and [f['decision'] for f in p0['files']] == ['review'], p0)
 check('its preview text applies the same part', '--hunk 0' in p0['text'], p0['text'])
-done = c.ok('apply', {'workspace': 'main', 'kind': 'restore', 'ref': h_first, 'hunks': [0], 'token': p0['token'], 'select': ['h.txt']})
+done = c.ok('apply', {'workspace': 'main', 'kind': 'restore', 'ref': h_first, 'hunks': [0], 'base_token': whole_token, 'token': p0['token'], 'select': ['h.txt']})
 check('applying one change takes only that one', read(mnt + '/h.txt') == lines(12, {11: 'eleven'}), read(mnt + '/h.txt'))
 p = c.ok('preview', {'workspace': 'main', 'kind': 'undo', 'ref': done['restoration']})
 c.ok('apply', {'workspace': 'main', 'kind': 'undo', 'ref': done['restoration'], 'token': p['token']})
 check('undoing that restoration puts both changes back', read(mnt + '/h.txt') == lines(12, {2: 'two', 11: 'eleven'}), read(mnt + '/h.txt'))
-both = c.ok('preview', {'workspace': 'main', 'kind': 'restore', 'ref': h_first, 'hunks': [1, 0]})
+both = c.ok('preview', {'workspace': 'main', 'kind': 'restore', 'ref': h_first, 'hunks': [1, 0], 'base_token': whole_token})
 whole_plan = c.ok('preview', {'workspace': 'main', 'kind': 'restore', 'ref': h_first})
 check('taking every change is the whole restore', both['token'] == whole_plan['token'], (both['title'], whole_plan['title']))
 for wrong in [[5], [-1], 'all']:
-    bad = c.call('preview', {'workspace': 'main', 'kind': 'restore', 'ref': h_first, 'hunks': wrong})
+    bad = c.call('preview', {'workspace': 'main', 'kind': 'restore', 'ref': h_first, 'hunks': wrong, 'base_token': whole_token})
     check('hunks that aren\'t the revision\'s are refused: %r' % (wrong,), code(bad) in ('usage', 'refused'), bad)
 bad = c.call('preview', {'workspace': 'main', 'kind': 'undo', 'ref': 's1', 'hunks': [0]})
 check('only the restore of a revision takes hunks', code(bad) == 'usage', bad)
-cli = amber('restore', h_first, '--hunk', '1', '--workspace', 'main')
+cli = amber('restore', h_first, '--hunk', '1', '--base', whole_token, '--workspace', 'main')
 check('`amber restore vN --hunk N` previews that part', cli.returncode == 0 and b'--hunk 1 --apply' in cli.stdout, cli)
 
 # The user's own text for a conflict and for a merge.
@@ -867,7 +872,7 @@ em_rev = c.ok('history', {'workspace': 'main', 'path': 'em.txt'})['revisions'][1
 p = c.ok('preview', {'workspace': 'main', 'kind': 'undo', 'ref': ed_rev})
 check('undoing a change that a later one overlaps is a conflict that can be edited',
       [(f['decision'], f['choices']) for f in p['files']] == [('conflict', ['keep', 'earlier', 'edited'])], p['files'])
-detail = c.ok('preview.file', {'workspace': 'main', 'kind': 'undo', 'ref': ed_rev, 'path': 'ed.txt'})
+detail = c.ok('preview.file', {'token': p['token'], 'workspace': 'main', 'kind': 'undo', 'ref': ed_rev, 'path': 'ed.txt'})
 check('the conflict\'s marked text is where an edit starts', '<<<<<<<' in (detail['marked'] or '') and 'TWO again' in detail['marked'], detail)
 mine = lines(8, {2: 'my own two'}).decode()
 done = c.call('apply', {'workspace': 'main', 'kind': 'undo', 'ref': ed_rev, 'token': p['token'], 'edited': {'ed.txt': mine}})
@@ -919,6 +924,38 @@ reply = json.loads(open(WORK + '/agent_reply').read()) if os.path.exists(WORK + 
 check('a process in a registered session can\'t apply edited text', code(reply) == 'refused' and 'registered session' in reply['error']['message'], reply)
 check('and the file is left as it is', read(mnt + '/ag.txt') == lines(8, {3: 'THREE'}), read(mnt + '/ag.txt'))
 
+# A registered writer changes lines 1 and 20. A second process changes line 10 in between.
+path = mnt + '/interleaved.txt'
+write(path, lines(20))
+worker = """
+import os, subprocess, sys
+binary, token, path = sys.argv[1:]
+answer = subprocess.check_output([binary, 'notify', 'task-started', '--workspace', 'main',
+                                  '--token', token, '--name', 'interleaved', '--pid', str(os.getpid())])
+def edit(before, after):
+    with open(path, 'rb') as f:
+        content = f.read()
+    with open(path, 'wb') as f:
+        f.write(content.replace(before, after))
+edit(b'line 1\\n', b'first\\n')
+print(answer.decode().split('session: ')[1].split()[0], flush=True)
+input()
+edit(b'line 20\\n', b'last\\n')
+"""
+writer = subprocess.Popen(['python3','-c',worker,AMBER,token,path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+session = writer.stdout.readline().strip()
+write(path, lines(20, {1:'first',10:'human'}))
+writer.communicate(input='continue\n',timeout=10)
+assert writer.returncode == 0
+amber('notify','task-completed','--workspace','main','--token',token,'--session',session)
+req = {'workspace':'main','kind':'undo','ref':session}
+inter = c.ok('preview', req)
+check('session undo merges around a different writer', [f['decision'] for f in inter['files']] == ['merged'], inter)
+detail = c.ok('preview.file', dict(req, token=inter['token'], path='interleaved.txt'))
+check('an interleaved undo preview preserves the human edit', detail['proposed']['text'] == lines(20,{10:'human'}).decode(), detail)
+done = amber('undo',session,'--workspace','main','--all','--apply',inter['token'])
+check('undo --all keeps the human line', done.returncode == 0 and read(path) == lines(20,{10:'human'}), done)
+
 # Experiments.
 emnt = WORK + '/exp-mnt'
 made = c.call('experiments.new', {'workspace': 'main', 'name': 'exp1', 'mountpoint': emnt})
@@ -955,7 +992,7 @@ p = c.ok('preview', {'workspace': 'main', 'kind': 'import', 'ref': 'exp1'})
 iplanned = {it['path']: it for it in p['files']}
 check('a file made only in the experiment is imported exactly', iplanned.get('new.txt', {}).get('decision') == 'exact', iplanned)
 check('a file changed on both sides merges, or takes theirs', iplanned.get('m.txt', {}).get('decision') == 'merged' and 'theirs' in iplanned['m.txt']['choices'], iplanned)
-di = c.ok('preview.file', {'workspace': 'main', 'kind': 'import', 'ref': 'exp1', 'path': 'm.txt'})
+di = c.ok('preview.file', {'token': p['token'], 'workspace': 'main', 'kind': 'import', 'ref': 'exp1', 'path': 'm.txt'})
 check('an import\'s detail runs from the baseline to the experiment, beside the file now',
       di['after']['text'] == read(emnt + '/m.txt').decode() and di['current']['text'] == read(mnt + '/m.txt').decode()
       and di['before']['text'] == read(emnt + '/m.txt').decode().replace('exp line\n', '') and di['proposed'] is not None, di)

@@ -495,12 +495,25 @@ impl Store {
                 eprintln!("amber: upgraded the state directory from format 1 to format 2");
             }
         }
+        // Additive format 2 journal. Old unfinished steps have no proof of stage ownership.
+        store.db.exec("CREATE TABLE IF NOT EXISTS restore_stages (
+            restore INTEGER NOT NULL, step INTEGER NOT NULL, path BLOB NOT NULL, dev INTEGER NOT NULL, ino INTEGER NOT NULL,
+            PRIMARY KEY (restore, step), FOREIGN KEY (restore, step) REFERENCES restore_steps(restore, step) ON DELETE CASCADE
+        )").map_err(|_| "can't open the staging journal")?;
         match sys::mkdir_at(state_fd, b"objects", 0o700) {
             Ok(()) | Err(sys::EEXIST) => {}
             Err(_) => return Err("can't make the objects directory".to_string()),
         }
         sync_dir(state_fd, b".").map_err(|_| "can't sync the state directory")?;
         Ok(store)
+    }
+
+    /// Both directories identify the workspace. Moving a directory preserves its identity.
+    pub fn identity(&self) -> Result<Vec<u8>, String> {
+        let (fsid, ino, _) = self.backing().ok().flatten().ok_or("missing backing identity".to_string())?;
+        let state = sys::fstat(self.state_fd).map_err(|_| "missing state directory".to_string())?;
+        let device = sys::fstatfs(self.state_fd).map_err(|_| "missing state filesystem".to_string())?;
+        Ok(format!("{}-{}-{}-{}", fsid, ino, device.fsid, state.ino).into_bytes())
     }
 
     /// The backing tree that this state directory records history for, if a mount recorded one: its
@@ -542,7 +555,7 @@ impl Store {
     pub fn keeps_task_text(&self) -> bool {
         match self.db.query("SELECT value FROM meta WHERE key = ?1", &[Value::Blob(b"task_text".to_vec())], 1) {
             Ok(rows) => rows.first().map(|row| int_at(row, 0) != 0).unwrap_or(true),
-            Err(_) => true,
+            Err(_) => false,
         }
     }
 
@@ -578,6 +591,46 @@ impl Store {
         Ok((rows.iter().map(|row| int_at(row, 0) as u64).collect(), held.first().map(|row| int_at(row, 0) as u64).unwrap_or(0)))
     }
 
+    /// Bind the exact rows reviewed, including the retained revision and all checkpoint IDs.
+    pub fn forget_plan(&self, path: &[u8], live: State) -> Result<(usize, usize, Vec<u8>), String> {
+        let error = |_| "cannot read the history to forget".to_string();
+        let arg = [Value::Blob(path.to_vec())];
+        let rows = self.db.query(
+            "SELECT r.id, r.object, coalesce(l.present, 0) FROM revisions r
+             LEFT JOIN live_paths l ON l.path = r.path AND l.revision = r.id WHERE r.path = ?1 ORDER BY r.id",
+            &arg, 3).map_err(error)?;
+        if rows.is_empty() {
+            return Err("history holds nothing of this path".to_string());
+        }
+        let mut bytes = self.identity()?;
+        bytes.push(0);
+        bytes.extend_from_slice(&(path.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(path);
+        let mut retained = State::Absent;
+        let mut removed = 0;
+        for row in &rows {
+            bytes.extend_from_slice(&int_at(row, 0).to_le_bytes());
+            if int_at(row, 2) == 1 {
+                retained = state_from(2, blob_at(row, 1));
+                bytes.push(1);
+            } else {
+                removed += 1;
+                bytes.push(0);
+            }
+        }
+        if live == State::Unknown || retained != live {
+            return Err("the current file differs from history; run amber check --full and preview again".to_string());
+        }
+        bytes.extend_from_slice(&amber_review::protocol::state_word(live));
+        let held = self.db.query("SELECT checkpoint, object FROM checkpoint_files WHERE path = ?1 AND object IS NOT NULL ORDER BY checkpoint",
+            &arg, 2).map_err(error)?;
+        for row in &held {
+            bytes.extend_from_slice(&int_at(row, 0).to_le_bytes());
+            bytes.extend_from_slice(&blob_at(row, 1).unwrap_or_default());
+        }
+        Ok((removed, held.len(), hex(&amber_blake3::hash(&bytes))))
+    }
+
     /// Removes a path's history at the user's request: its revisions, and the versions that
     /// checkpoints hold of it, which they then list as not held. A file that is there keeps the one
     /// revision that says what it holds now. Objects that nothing else references are queued for
@@ -586,7 +639,7 @@ impl Store {
     pub fn forget_path(&mut self, path: &[u8], roots: &[Digest]) -> Result<(Vec<u64>, u64, u64), i32> {
         let (revisions, _) = self.forgettable(path)?;
         let owned = path.to_vec();
-        self.transaction(|store| {
+        let (objects, bytes) = self.transaction(|store| {
             store
                 .db
                 .execute(
@@ -603,9 +656,8 @@ impl Store {
                 .map_err(db_error)?;
             // The revision that stays, if one does, no longer says what the file held before it.
             store.db.execute("UPDATE revisions SET prior_state = 0, prior = NULL WHERE path = ?1", &[Value::Blob(owned.clone())]).map_err(db_error)?;
-            Ok(())
+            store.queue_in_transaction(&revisions, roots)
         })?;
-        let (objects, bytes) = self.drop_and_queue(&revisions, roots)?;
         Ok((revisions, objects, bytes))
     }
 
@@ -928,6 +980,17 @@ impl Store {
                     )
                     .map_err(db_error)?;
                 let id = store.db.last_id();
+                // Only the live transition settles the step. A replacement can also have a
+                // preimage row, which carries the same restoration ID.
+                if let (Some(restore), Some(_)) = (revision.restore, revision.live) {
+                    let changed = store.db.execute(
+                        "UPDATE restore_steps SET outcome = ?3 WHERE restore = ?1 AND path = ?2 AND outcome = 0",
+                        &[Value::Int(restore as i64), Value::Blob(revision.path.clone()), Value::Int(crate::records::STEP_APPLIED)],
+                    ).map_err(db_error)?;
+                    if changed != 1 {
+                        return Err(sys::EIO);
+                    }
+                }
                 let first_record = revision.kind == Kind::Capture
                     && revision.prior == State::Unknown
                     && revision.comm.is_none()
@@ -1196,29 +1259,30 @@ impl Store {
     /// Drops revisions and queues the objects that nothing references any more, in one transaction.
     /// `roots` are the objects that something outside the index pins, such as an open handle.
     pub fn drop_and_queue(&mut self, revisions: &[u64], roots: &[Digest]) -> Result<(u64, u64), i32> {
-        let roots = roots.to_vec();
-        self.transaction(|store| {
-            for id in revisions {
-                store.db.execute("DELETE FROM revisions WHERE id = ?1", &[Value::Int(*id as i64)]).map_err(db_error)?;
-            }
-            let mut referenced = store
-                .db
-                .query(REFERENCES, &[], 1)
-                .map_err(db_error)?
-                .iter()
-                .filter_map(|row| blob_at(row, 0).and_then(|bytes| digest_of(&bytes)))
-                .collect::<Vec<Digest>>();
-            referenced.extend_from_slice(&roots);
-            let objects = store.objects()?;
-            let unreferenced = amber_core::gc::unreferenced(&objects, &referenced);
-            let mut bytes = 0;
-            for digest in &unreferenced {
-                bytes += objects.iter().find(|it| it.digest == *digest).map(|it| it.stored_bytes).unwrap_or(0);
-                store.db.execute("INSERT OR IGNORE INTO deletion_queue (digest) VALUES (?1)", &[Value::Blob(digest.to_vec())]).map_err(db_error)?;
-                store.db.execute("DELETE FROM objects WHERE digest = ?1", &[Value::Blob(digest.to_vec())]).map_err(db_error)?;
-            }
-            Ok((unreferenced.len() as u64, bytes))
-        })
+        self.transaction(|store| store.queue_in_transaction(revisions, roots))
+    }
+
+    fn queue_in_transaction(&mut self, revisions: &[u64], roots: &[Digest]) -> Result<(u64, u64), i32> {
+        for id in revisions {
+            self.db.execute("DELETE FROM revisions WHERE id = ?1", &[Value::Int(*id as i64)]).map_err(db_error)?;
+        }
+        let mut referenced = self
+            .db
+            .query(REFERENCES, &[], 1)
+            .map_err(db_error)?
+            .iter()
+            .filter_map(|row| blob_at(row, 0).and_then(|bytes| digest_of(&bytes)))
+            .collect::<Vec<Digest>>();
+        referenced.extend_from_slice(roots);
+        let objects = self.objects()?;
+        let unreferenced = amber_core::gc::unreferenced(&objects, &referenced);
+        let mut bytes = 0;
+        for digest in &unreferenced {
+            bytes += objects.iter().find(|it| it.digest == *digest).map(|it| it.stored_bytes).unwrap_or(0);
+            self.db.execute("INSERT OR IGNORE INTO deletion_queue (digest) VALUES (?1)", &[Value::Blob(digest.to_vec())]).map_err(db_error)?;
+            self.db.execute("DELETE FROM objects WHERE digest = ?1", &[Value::Blob(digest.to_vec())]).map_err(db_error)?;
+        }
+        Ok((unreferenced.len() as u64, bytes))
     }
 
     /// Checks that every referenced object is on disk and intact. Returns the digests that aren't.

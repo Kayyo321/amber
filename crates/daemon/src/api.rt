@@ -1044,13 +1044,10 @@ fn plan_of(params: &Params) -> Result<Planning, Fail> {
             let apart = target.entry.as_ref().map(|it| it.parent.is_some()).unwrap_or(false);
             cli_restore::plan_undo_revisions(&index, &root, &[*id], apart, client::now_ns()).map_err(refusing)?
         }
-        ("restore", Subject::Revision(id)) if chosen.is_some() => {
-            cli_restore::plan_revision_hunks(&index, &root, *id, chosen.as_deref().unwrap_or(&[])).map_err(refusing)?
-        }
         _ => cli_restore::plan_for(&index, &root, &target, &subject, &paths).map_err(refusing)?,
     };
     let hunks = match subject {
-        Subject::Revision(id) if restores_revision => match cli_restore::revision_hunks(&index, &root, id) {
+        Subject::Revision(id) if restores_revision => match cli_restore::revision_hunks(&plan) {
             Ok((path, now, then, hunks)) => {
                 let (a, b) = (diff::lines(&now), diff::lines(&then));
                 Some((path, hunks.iter().map(|hunk| hunk_json(&a, &b, hunk)).collect()))
@@ -1058,6 +1055,15 @@ fn plan_of(params: &Params) -> Result<Planning, Fail> {
             Err(_) => index.changes.iter().find(|it| it.id == id).map(|it| (it.path.clone(), Vec::new())),
         },
         _ => None,
+    };
+    let plan = match (chosen, subject) {
+        (Some(chosen), Subject::Revision(id)) => {
+            if params.need_word("base_token")? != cli_restore::token(&plan) {
+                return Err(failing("stale", "The file changed. Review the new list of changes.".to_string()));
+            }
+            cli_restore::plan_revision_hunks(plan, id, &chosen).map_err(refusing)?
+        }
+        _ => plan,
     };
     drop(index);
     Ok(Planning { plan, target, live, experiment: None, hunks })
@@ -2503,7 +2509,14 @@ impl ApiServer {
     /// The three versions that a plan weighs for one file, and what it would write.
     fn preview_file(&mut self, params: &Params) -> Answer {
         let path = params.need_path("path")?;
+        let token = params.need_word("token")?;
         let planning = plan_of(params)?;
+        if token != cli_restore::token(&planning.plan) {
+            if let Some((experiment, snapshot)) = &planning.experiment {
+                experiment::forget_checkpoint(experiment, *snapshot);
+            }
+            return Err(failing("stale", "This file changed. Preview again to see its details.".to_string()));
+        }
         let import = planning.plan.kind == records::RESTORE_IMPORT;
         let file = match planning.plan.files.iter().find(|it| it.path == path) {
             Some(file) => file,
@@ -2806,9 +2819,9 @@ impl ApiServer {
     }
 
     fn experiments_discard(&mut self, params: &Params) -> Answer {
-        let _ = workspace_of(params)?;
+        let (_, parent) = workspace_of(params)?;
         let name = params.need_word("name")?;
-        let done = command(b"experiment", vec![b"discard".to_vec(), name.into_bytes()])?;
+        let done = command(b"experiment", vec![b"discard".to_vec(), name.into_bytes(), b"--workspace".to_vec(), parent.name])?;
         if done.code != 0 {
             return Err(refusing(done.reason()));
         }
@@ -2861,27 +2874,21 @@ impl ApiServer {
     }
 
     fn forget_preview(&mut self, params: &Params) -> Answer {
-        let (target, entry) = workspace_of(params)?;
+        let (target, _) = workspace_of(params)?;
         let path = params.need_path("path")?;
-        let index = load(&target)?;
-        let (revisions, held) = index.store.forgettable(&path).map_err(|errno| broke(format!("can't read amber.db: {}", crate::describe(errno))))?;
-        let known = index.changes.iter().any(|it| it.path == path);
-        drop(index);
-        if !known {
-            return Err(refusing(format!("history holds nothing of {}", path_text(&path))));
-        }
-        let done = command(b"forget", vec![b"--workspace".to_vec(), entry.name.clone(), b"--".to_vec(), path])?;
-        Ok(json::map(vec![("revisions", Json::Int(revisions.len() as i64)), ("checkpoints", whole(held)), ("lines", texts(&done.out))]))
+        let lines = send(&target, b"forget-preview", &[&path])?;
+        let value = |key: &[u8]| whole(protocol::value_of(&lines, key).and_then(text::number).unwrap_or(0));
+        let token = protocol::value_of(&lines, b"token").ok_or(broke("missing forget token".to_string()))?;
+        let notes = vec!["The current revision and objects held by other files stay. This cannot be undone.".to_string()];
+        Ok(json::map(vec![("revisions", value(b"revisions")), ("checkpoints", value(b"checkpoints")),
+            ("token", Json::Text(text::display(token))), ("lines", texts(&notes))]))
     }
 
     fn forget(&mut self, params: &Params) -> Answer {
         let (target, _) = workspace_of(params)?;
         let path = params.need_path("path")?;
-        let known = load(&target)?.changes.iter().any(|it| it.path == path);
-        if !known {
-            return Err(refusing(format!("history holds nothing of {}", path_text(&path))));
-        }
-        let lines = send(&target, b"forget", &[path.as_slice()])?;
+        let token = params.need_word("token")?;
+        let lines = send(&target, b"forget", &[path.as_slice(), token.as_bytes()])?;
         let value = |key: &[u8]| whole(protocol::value_of(&lines, key).and_then(text::number).unwrap_or(0));
         Ok(json::map(vec![("revisions", value(b"revisions removed")), ("objects", value(b"objects removed")), ("bytes", value(b"bytes removed"))]))
     }

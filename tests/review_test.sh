@@ -132,13 +132,16 @@ elif mode == "begin":
     print(out, end="", flush=True)
     if "restore: " not in out:
         sys.exit(1)
+    nonce = out.split("stage: ")[1].split()[0]
     rid = int(out.split("restore: ")[1].split()[0])
     def staged(index, path):
         head = os.path.dirname(path)
-        return os.path.join(mnt, head, ".amber-restore-%d-%d.tmp" % (rid, index))
+        return os.path.join(mnt, head, ".amber-restore-%s-%d.tmp" % (nonce, index))
     if what == "stage":
-        open(staged(0, wanted[0][0]), "w").write("staged\n")
-    elif what == "wait":
+        open(staged(0, wanted[0][0]), "x").write("staged\n")
+    elif what in ("wait", "hold-stage"):
+        if what == "hold-stage":
+            open(staged(len(wanted)-1, wanted[-1][0]), "x").write("staged\n")
         time.sleep(float(os.environ.get("HOLD", "3")))
         print(ask("restore-end %d" % rid), end="")
 PY
@@ -148,7 +151,7 @@ raw() {
 
 echo "# format upgrade"
 mkdir -p "$work/v1" "$work/v1/backing"
-tar -xf "$fixtures/state-v1.tar" -C "$work/v1"
+tar --no-same-owner -xf "$fixtures/state-v1.tar" -C "$work/v1"
 v1=$work/v1/state
 check "reads a format 1 state without changing it" says "revisions: 10" "$amber" status --state "$v1"
 check "a format 1 state has no restorations to show" says "Nothing has been restored" "$amber" restores --state "$v1"
@@ -282,12 +285,11 @@ check "the abandoned restoration is recorded as interrupted" says "interrupted" 
 # The daemon dies between two steps.
 echo three > "$g/mnt/three.txt"
 echo four > "$g/mnt/four.txt"
-HOLD=30 raw "$g/state" begin "$g/mnt" wait "three.txt=absent" "four.txt=$(printf '%064d' 4)" > "$g/held2" 2>&1 &
+HOLD=30 raw "$g/state" begin "$g/mnt" hold-stage "three.txt=absent" "four.txt=$(printf '%064d' 4)" > "$g/held2" 2>&1 &
 holder=$!
 sleep 1
 rm "$g/mnt/three.txt"
 # The second step got as far as staging its bytes.
-echo staged > "$g/mnt/.amber-restore-$(sed -n 's/^restore: //p' "$g/held2")-1.tmp"
 check "the second step's bytes are staged in the backing directory" bash -c "ls -A '$g/backing' | grep -q amber-restore"
 kill -9 "${daemons[$g/mnt]}"
 wait "${daemons[$g/mnt]}" 2> /dev/null || true
@@ -308,10 +310,9 @@ check "the applied step is taken back" exits 0 "$amber" undo "$last" --state "$g
 check "the file is back" holds "$g/backing/three.txt" three
 
 echo "# an unmount during a restoration"
-HOLD=30 raw "$g/state" begin "$g/mnt" wait "four.txt=$(printf '%064d' 4)" > "$g/held3" 2>&1 &
+HOLD=30 raw "$g/state" begin "$g/mnt" hold-stage "four.txt=$(printf '%064d' 4)" > "$g/held3" 2>&1 &
 holder=$!
 sleep 1
-echo staged > "$g/mnt/.amber-restore-$(sed -n 's/^restore: //p' "$g/held3")-0.tmp"
 stop "$g/mnt"
 kill "$holder" 2> /dev/null || true
 wait "$holder" 2> /dev/null || true
@@ -449,6 +450,11 @@ check "deleting a checkpoint is refused for a missing one" exits 1 "$amber" chec
 stop "$c/mnt"
 check "after unmount the tree is ordinary" test "$(ls -A "$c/backing" | grep -c amber)" = 0
 
+forget_reviewed() {
+    local token
+    token=$("$amber" forget "$@" | sed -n 's/^.*--yes //p') || return 1
+    "$amber" forget "$@" --yes "$token"
+}
 echo "# privacy"
 f=$work/forget
 mkdir -p "$f/backing"
@@ -466,8 +472,8 @@ before=$(objects)
 check "the privacy summary says it is no access control" says "None of this is access control" "$amber" privacy --state "$f/state"
 check "forget without --yes removes nothing" says "This would remove 3 revisions" "$amber" forget .env --state "$f/state"
 check "nothing was removed yet" test "$(objects)" = "$before"
-check "forget refuses a path with no history" exits 1 "$amber" forget nope --state "$f/state" --yes
-check "forget removes the file's history" says "revisions removed: 3" "$amber" forget .env --state "$f/state" --yes
+check "forget refuses a path with no history" exits 1 forget_reviewed nope --state "$f/state"
+check "forget removes the file's history" says "revisions removed: 3" forget_reviewed .env --state "$f/state"
 check "forget deletes the objects" test "$(objects)" = "$((before - 2))"
 check "the history has nothing of it" exits 1 "$amber" history .env --state "$f/state"
 check "the mount's history has nothing of it" test -z "$(ls -A "$f/mnt/.amber/deleted" 2> /dev/null)"
@@ -475,7 +481,7 @@ check "the checkpoint says that it no longer holds the file" says "removed on re
 check "the checkpoint keeps its other files" says "keep.txt" "$amber" checkpoint show c1 --state "$f/state"
 check "collection finds nothing broken afterwards" exits 0 "$amber" gc --state "$f/state" --grace 0
 stop "$f/mnt"
-check "forget works without a mount" says "objects removed: 1" "$amber" forget keep.txt --state "$f/state" --yes
+check "forget works without a mount" says "objects removed: 1" forget_reviewed keep.txt --state "$f/state"
 check "a present file keeps the revision of what it holds" says "revisions: 1" "$amber" status --state "$f/state"
 check "the present file is untouched" holds "$f/backing/keep.txt" two
 
@@ -492,7 +498,7 @@ check "a version of the file is listed in the mount" test -n "$hist"
 exec 7< "${hist:-/dev/null}"
 exec 8>> "$f2/mnt/keep.txt"
 echo more >&8
-check "forget runs while a version is open and another file is being written" says "revisions removed" "$amber" forget tok.txt --state "$f2/state" --yes
+check "forget runs while a version is open and another file is being written" says "revisions removed" forget_reviewed tok.txt --state "$f2/state"
 check "the open version can still be read" test -n "$(cat <&7)"
 exec 8>&-
 check "the write that was in flight is recorded" holds "$f2/backing/keep.txt" "steady
@@ -584,7 +590,7 @@ python3 -c "open('$r/mnt/y.txt', 'w').write('by agent child\n')"
 t=\$("$amber" undo s1 --state "$r/state" | grep -o 'apply [0-9a-f]\{16\}' | cut -d' ' -f2)
 "$amber" undo s1 --state "$r/state" --apply "\$t" > "$r/self" 2>&1
 echo "exit \$?" >> "$r/self"
-"$amber" forget x.txt --state "$r/state" --yes > "$r/forget" 2>&1
+"$amber" forget x.txt --state "$r/state" --yes invalid > "$r/forget" 2>&1
 "$amber" session delete s1 --state "$r/state" > "$r/delete" 2>&1
 "$amber" session end s1 --state "$r/state" > "$r/end" 2>&1
 "$amber" notify task-completed --token "$tok" --session s1 --state "$r/state"
@@ -619,7 +625,9 @@ check "task text can be turned off" exits 0 "$amber" privacy task-text off --sta
 bash -c "'$amber' notify task-started --token '$tok' --name 'classified plan' --task 'classified task' --state '$r/state' --pid \$\$" > "$r/quiet"
 quiet=$(sed -n 's/^session: //p' "$r/quiet")
 check "the quiet session is registered" test -n "$quiet"
-"$amber" notify test-result --token "$tok" --pass --summary "classified summary" --session "$quiet" --state "$r/state" > /dev/null
+"$amber" notify test-result --token "$tok" --pass --name "classified suite" --summary "classified summary" --session "$quiet" --state "$r/state" > /dev/null
+"$amber" notify checkpoint --token "$tok" "classified checkpoint" --state "$r/state" > /dev/null
+"$amber" notify benchmark-result --token "$tok" --name "classified benchmark" --value 100 --summary "classified performance" --state "$r/state" > /dev/null
 "$amber" notify propose-restore --token "$tok" "$quiet" --note "classified note" --state "$r/state" > /dev/null
 check "the session is shown without its name or task" lacks "classified" "$amber" session show "$quiet" --state "$r/state"
 check "the proposal is listed without its note" lacks "classified" "$amber" proposals --state "$r/state"
@@ -690,7 +698,7 @@ if command -v git > /dev/null; then
     # Forgetting a file's history leaves its one current revision, with its branch.
     echo "g" > "$br/mnt/g.txt"
     echo "g2" >> "$br/mnt/g.txt"
-    check "a branch-tagged history is forgotten" exits 0 "$amber" forget g.txt --state "$br/state" --yes
+    check "a branch-tagged history is forgotten" exits 0 forget_reviewed g.txt --state "$br/state"
     check "forgetting keeps one revision with its branch" test "$("$amber" history g.txt --state "$br/state" | grep -c ' found$')" = 1
     check "forgetting drops the other revisions' rows" test "$(python3 -c "import sqlite3,sys; print(sqlite3.connect('file:' + sys.argv[1] + '/amber.db?mode=ro', uri=True).execute(\"select count(*) from revisions where path = cast('g.txt' as blob)\").fetchone()[0])" "$br/state")" = 1
     check "collection keeps every object that history names" exits 0 "$amber" gc --state "$br/state" --grace 0

@@ -55,7 +55,6 @@ impl Server {
         // The daemon serves one client at a time, between filesystem requests. A client sends its
         // whole request at once, so one that is slower than this is stalled, and it is dropped.
         let deadline = Instant::try_now().ok()?.checked_add(Duration::from_secs(REQUEST_SECONDS))?;
-        stream.set_write_timeout(Some(Duration::from_secs(REPLY_SECONDS))).ok()?;
         Some(Connection { stream, buffered: Vec::new(), deadline })
     }
 
@@ -136,7 +135,28 @@ impl Connection {
             out.push(b'\n');
         }
         out.extend_from_slice(&control::encode_end(code));
-        let _ = self.stream.write_all(&out);
+        let _ = self.write_reply(&out);
+    }
+
+    fn write_reply(&mut self, mut bytes: &[u8]) -> Option<()> {
+        let deadline = Instant::try_now().ok()?.checked_add(Duration::from_secs(REPLY_SECONDS))?;
+        // A blocking send can itself keep making progress. Bound each wait by the
+        // remaining time, then recheck the deadline before sending any more.
+        self.stream.set_nonblocking(true).ok()?;
+        while !bytes.is_empty() {
+            let left = deadline.checked_duration_since(Instant::try_now().ok()?).filter(|left| !left.is_zero())?;
+            match self.stream.write(bytes) {
+                Ok(0) => return None,
+                Ok(count) => bytes = &bytes[count..],
+                Err(error) if error.raw_os_error() == Some(sys::EAGAIN) => {
+                    if !sys::wait_writable(self.stream.as_raw_fd() as u32, left.as_millis() as u32).ok()? {
+                        return None;
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+        Some(())
     }
 }
 

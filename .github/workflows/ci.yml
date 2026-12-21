@@ -88,9 +88,9 @@ jobs:
       - name: Run the unit tests
         run: bazel test //crates/...
       - name: Run the mount test and the release gates
-        run: bazel test //tests:mount_test //tests:release_gates --run_under=sudo
+        run: bazel test //tests:mount_test //tests:release_gates //tests:restore_faults --run_under=sudo
       - name: Run the workspace, status, restoration and integration tests
-        run: bazel test //tests:workspace_test //tests:status_test //tests:review_test //tests:mcp_test //tests:client_test
+        run: bazel test //tests:regression_test //tests:workspace_test //tests:status_test //tests:review_test //tests:mcp_test //tests:client_test
       - name: Run the acceptance scenario through the graphical client
         run: |
           command -v cargo

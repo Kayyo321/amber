@@ -32,6 +32,8 @@ load("@rules_shell//shell:sh_test.bzl", "sh_test")
         ("release_gates", []),
         ("workspace_test", []),
         ("status_test", []),
+        ("regression_test", []),
+        ("restore_faults", []),
         ("review_test", ["fixtures/state-v1.tar"]),
         ("mcp_test", []),
         ("client_test", []),

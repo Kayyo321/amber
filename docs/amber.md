@@ -185,6 +185,7 @@ Format 2 adds the records below. A writable open upgrades format 1 in one transa
 | Session | A registered session (integration, process, start time) or a window that the user named. Name, optional task text, note, outcome, pin. |
 | Checkpoint | Kind, name, time, the newest revision then, whether it is scoped to some paths, whether it is complete, the Git branch (below). One row per file: present with an object, absent, or not held with the reason. Its objects are GC references. |
 | Restoration | Kind, source, state (prepared, applied, interrupted, failed), its pre-restore checkpoint, and one step per file: the expected current state, the target state, and whether it was applied. |
+| Restore stage | A writable open adds `restore_stages` to format 2 if absent. Each exclusive stage creation records the restoration and step, random relative name, device and inode. A missing record never authorizes removal. |
 | Result | A test or benchmark outcome, with its session, integration and checkpoint if any. |
 | Proposal | A restoration that an integration or a tool proposed, and whether the user dismissed or applied it. |
 | Participant | A never-reused number and the key it is kept under: a session, a process instance (name, PID and start time), changes with no observed writer, or changes found outside the mount. The daemon numbers a participant when it records its first change or its session; everything else about it is derived (section 11). |
@@ -250,7 +251,7 @@ Amber reads `<backing>/.amberignore` if present. Syntax is gitignore-style globs
 
 Built-in defaults, applied even without a file:
 
-- `.git/`
+- `.git` as a file or directory at any depth. User rules cannot override this exclusion, which also applies to historical experiment copies, overlays and restorations.
 - `node_modules/`
 - `target/`
 - `bazel-*`
@@ -286,7 +287,7 @@ A workspace is a backing directory with a name, a mountpoint and a state directo
 
 ## 10. Changes outside the mount
 
-A reconcile walk compares the backing tree with the index. It runs when a mount begins, on `amber check`, and before every checkpoint. A file whose size and modification time match its last record is skipped unless `--full` is given.
+A reconcile walk compares the backing tree with the index. It runs when a mount begins, on `amber check`, and before every checkpoint. A normal check may skip matching size and modification time. Baselines, checkpoints and `check --full` always read the content. A directory or stat failure aborts the walk. The virtual views keep every batch already committed, including when a later batch fails.
 
 - A tracked file whose content differs from the index, or that is gone, is recorded as an external change: the new content, the content that the index held before, no writer. The states in between and the time of the change aren't known.
 - Once every tracked file has been recorded (a registered workspace's first mount, or any checkpoint), a tracked file that the index has never seen is also an external change, with an unknown earlier state. Before that, such files are counted as unrecorded and left alone.
@@ -314,9 +315,9 @@ Amber records history without any application's cooperation. Everything else in 
 
 ## 12. Checkpoints and guarded restoration
 
-A checkpoint records which object each tracked file held at one moment, after a reconcile walk. `amber checkpoint create` makes one of the whole workspace; a restoration makes one scoped to the files it will change; an experiment and a baseline make their own kinds. A file that couldn't be read, is larger than the capture limit, or isn't a single-link regular file is listed as not held, and the checkpoint is then incomplete. A checkpoint's objects are GC references until it is deleted.
+A whole-workspace checkpoint holds the files read successfully by its own walk. It excludes stale live rows for ignored paths. A file with an open writer or a change of identity, size or timestamps during the read is recorded as unheld. The walk samples files individually. An incomplete checkpoint cannot imply deletions. Even for a complete checkpoint a deletion requires evidence of absence at the checkpoint or creation afterwards. `amber checkpoint create` makes one of the whole workspace; a restoration makes one scoped to the files it will change; an experiment and a baseline make their own kinds. A file that couldn't be read, is larger than the capture limit, or isn't a single-link regular file is listed as not held, and the checkpoint is then incomplete. A checkpoint's objects are GC references until it is deleted.
 
-`amber undo REF` reverses a session, a group or an earlier restoration. `amber undo vN [vM]...` reverses exactly those revisions, each from its recorded earlier state to the content it recorded, and keeps later changes to the same files: revisions of a file that follow each other are reversed together, and runs apart are reversed one at a time, newest first, each merged onto the result; `--earlier PATH` takes what the file held before the oldest. A revision without a recorded earlier state is missing history, and each file is as confident as its revisions together (a registered session's, else observed or no writer). `amber restore cN` returns files to a checkpoint; `amber restore vN` returns one file to a revision. Each starts as a preview and changes nothing. Per file, the preview compares the live file, by content and without following a symlink, with the transition to reverse:
+`amber undo REF` reverses a session, a group or an earlier restoration. Session and group undo reverse separate runs newest first so the intervening work of other writers survives a clean merge. `amber undo vN [vM]...` reverses exactly those revisions, each from its recorded earlier state to the content it recorded, and keeps later changes to the same files: revisions of a file that follow each other are reversed together, and runs apart are reversed one at a time, newest first, each merged onto the result; `--earlier PATH` takes what the file held before the oldest. A revision without a recorded earlier state is missing history, and each file is as confident as its revisions together (a registered session's, else observed or no writer). `amber restore cN` returns files to a checkpoint; `amber restore vN` returns one file to a revision. Each starts as a preview and changes nothing. Per file, the preview compares the live file, by content and without following a symlink, with the transition to reverse:
 
 | Decision | When | To apply |
 |---|---|---|
@@ -327,29 +328,29 @@ A checkpoint records which object each tracked file held at one moment, after a 
 | Already restored | The file already holds the earlier state | Nothing |
 | Missing history | The earlier state isn't recorded, or its object is gone | Nothing; never guessed |
 
-`amber restore vN --hunks` numbers the changes between the file now and that revision; `amber restore vN --hunk N...` plans only those, and the result is the file now with those changes taken from the revision. It needs review, has a token of its own, and is a restoration like any other, undone with `amber undo rN`. Taking every change is the whole restore. A part of a revision is never exact, because the file it leaves was never recorded.
+`amber restore vN --hunks` prints a base token and numbers the changes between the file now and that revision; `amber restore vN --base TOKEN --hunk N...` plans only those, and the result is the file now with those changes taken from the revision. It needs review, has a token of its own, and is a restoration like any other, undone with `amber undo rN`. Taking every change is the whole restore. A part of a revision is never exact, because the file it leaves was never recorded.
 
 A merged or conflicting file whose three versions are text can instead take text that the user edited from the merge, through a client (`apply` with `edited`, [client protocol](client-protocol.md)); `may_apply` accepts that choice (`TakeEdited`) for those two decisions only. The edited text is written like every other step: under the plan's token, which covers the versions it was made against, behind the same `restore-begin` that refuses a process of a registered session, after the pre-restore checkpoint, and through `may_swap`, so a file changed since the preview is stale or left as it is.
 
-The preview ends with a plan token: a hash of the source and, per file, its states, decision and merged content. `--apply TOKEN` recomputes the plan and refuses a token that no longer matches (exit 5), printing the new preview. Applying needs the workspace mounted (exit 6 otherwise). Undoing a restoration (`amber undo rN`) reverses exactly the steps it applied, and is how a restoration is redone or taken back.
+The preview ends with a plan token: a hash of the backing and state directory identities of the destination and any import source, the source reference and each file’s states, decision, mode and merged content. The client pins one mount descriptor for the duration of application. The daemon checks the destination identity before arming the restoration. `--apply TOKEN` recomputes the plan and refuses a token that no longer matches (exit 5), printing the new preview. Applying needs the workspace mounted (exit 6 otherwise). Undoing a restoration (`amber undo rN`) reverses exactly the steps it applied, and is how a restoration is redone or taken back.
 
 Applying goes through the mount, so the restoration's writes are themselves recorded:
 
 1. `restore-begin` re-reads every file's current content, checks each step with `may_target`, takes the scoped pre-restore checkpoint, journals the restoration and its steps, and arms a guard per path. One restoration runs at a time. A process tied to a registered session is refused.
-2. The command writes each new content to a staged name in the file's directory, syncs it, and renames it over the file. The daemon lets a rename or unlink of a guarded path through only if `may_swap` holds: the staged file is the plan's and holds the plan's target, and the live file still holds what the plan expected. Anything else gets `EBUSY`, and that file is left as it is.
-3. `restore-end` records which steps were applied, removes staged files that remain, and disarms the guards.
+2. The command exclusively creates a random staging file and writes the new content to it in the file's directory, syncs it, and renames it over the file. The daemon lets a rename or unlink of a guarded path through only if `may_swap` holds: the staged file is the plan's and holds the plan's target, and the live file still holds what the plan expected. Anything else gets `EBUSY`, and that file is left as it is.
+3. `restore-end` reports the outcomes and disarms the guards. The live revision and applied step commit in one transaction. A failed commit after a backing change leaves a gap and the pre-restore checkpoint for recovery.
 
-A restoration never touches the Git index, `HEAD` or branches: `.git/` is ignored by default, and Amber writes only the files in the plan.
+A restoration never touches the Git index, `HEAD` or branches: `.git/` is always excluded, including a linked worktree’s pointer file.
 
-If the command dies, the next `restore-begin`, unmount or mount ends the restoration as interrupted, with its applied steps recorded, and removes its staged files. If the daemon dies, a staged `.amber-restore-*.tmp` file can remain in the backing directory until the next mount removes it. In both cases every file holds either its content from before the restoration or the plan's target, and the pre-restore checkpoint holds the former. A restoration is not atomic across files.
+If the command dies, the next `restore-begin`, unmount or mount ends the restoration as interrupted, with its applied steps recorded, and removes its staged files. After a crash, Amber removes a stage only when its journaled name, device and inode still match. A crash before ownership was recorded can leave a temporary file for manual inspection. Older unfinished restorations without ownership records receive the same treatment. In both cases every file holds either its content from before the restoration or the plan's target, and the pre-restore checkpoint holds the former. A restoration is not atomic across files.
 
 ## 13. Experiments
 
-`amber experiment new NAME` gives one attempt a workspace of its own: it checkpoints the parent, copies that checkpoint's files (with the parent's modes) into a new directory outside the parent's trees, registers it as a workspace with the parent's name, and takes its baseline checkpoint. It has its own mountpoint, state and history. Amber can't start a process, so opening the experiment in an application, or making it a Git worktree, is the user's step.
+`amber experiment new NAME` gives one attempt a workspace of its own: it checkpoints the parent, copies that checkpoint's files (with the parent's modes) into a new directory outside the parent's trees, registers it with the parent's name and the filesystem and inode identities of its backing and state directories, and takes its baseline checkpoint. It has its own mountpoint, state and history. Amber can't start a process, so opening the experiment in an application, or making it a Git worktree, is the user's step.
 
 `--from cN` starts it from that checkpoint of the parent instead of taking a new one; a checkpoint scoped to a restoration is refused. `--dir DIR` may name a directory that already holds files, which is registered as it is. With `--overlay`, the starting checkpoint's files are written over such a directory, which has to be one of the other Git worktrees of the parent's repository; each file goes to a staged name and is renamed over the one there, nothing is deleted, and the files there that the checkpoint doesn't have are named. `--application LABEL` records the application the user means to open it in.
 
-`review`, `diff` and `compare` describe what the experiment changed against its baseline; `compare` puts several experiments side by side with their recorded test and benchmark results, and reports none that weren't recorded. They take a checkpoint of the experiment to read it and delete it afterwards, so they aren't read-only on the experiment's state. `import` is a guarded restoration into the parent: a three-way merge per file with the baseline as base, the same decisions, token and guards as section 12, and `--theirs PATH` to take the experiment's version over a conflict. The parent's independent changes are never overwritten unasked. `discard` removes the registration and the experiment's state, and leaves its directory.
+`review`, `diff` and `compare` describe what the experiment changed against its baseline; `compare` puts several experiments side by side with their recorded test and benchmark results, and reports none that weren't recorded. They take a checkpoint of the experiment to read it and delete it afterwards, so they aren't read-only on the experiment's state. `import` is a guarded restoration into the parent: a three-way merge per file with the baseline as base, the same decisions, token and guards as section 12, and `--theirs PATH` to take the experiment's version over a conflict. The parent's independent changes are never overwritten unasked. Amber refuses to remove a parent with registered experiments or import an experiment whose original parent cannot be verified, including a legacy registration without a parent identity. `discard` removes only the registration. It reports the retained history location and preserves the backing files and mountpoint. Re-registering the same directory with the same state can reuse its history. A legacy experiment can still be unregistered by name from the CLI.
 
 ## 14. Integrations and MCP
 
@@ -367,7 +368,7 @@ History holds earlier versions of tracked files, including deleted ones, in a st
 
 - `.amber/` is read-only, and readable: an application that indexes the mounted folder can read history there. Mount with `--hide-history` (a workspace option) for a view without `.amber/`; `--git-exclude` keeps it out of Git only.
 - `.amberignore` and the built-in rules keep paths out of capture. A rule added later removes nothing already stored.
-- `amber forget PATH` removes a path's revisions and the versions that checkpoints hold of it, and deletes the objects that nothing else references. A file that still exists keeps the one revision that records its current content. Without `--yes` it only says what would go.
+- `amber forget PATH` removes a path's revisions and the versions that checkpoints hold of it, and deletes the objects that nothing else references. A file that still exists keeps the one revision that records its current content. Preview first, then use `--yes TOKEN` with the returned token. The token binds the workspace, path, live state, revision set and checkpoint references. A writer or stale live state blocks removal. Run `amber check --full` after an offline edit and preview again. Reference removal and deletion queue publication commit together.
 - `amber privacy task-text off` stops storing the names, task descriptions, summaries and notes that integrations send. A session is then kept without them.
 - The MCP server serves one workspace's history and nothing else.
 
@@ -427,7 +428,7 @@ amber undo REF [--apply TOKEN] [--all] [--select PATH]... [--earlier PATH]... [-
 amber undo vN [vM]... [--apply TOKEN] [--all] [--select PATH]... [--earlier PATH]... [--keep PATH]...
 amber restore REF [PATH]... [--apply TOKEN] [--all] [--select PATH]... [--keep PATH]...
 amber restore vN --hunks
-amber restore vN --hunk N... [--apply TOKEN] [--select PATH]
+amber restore vN --base TOKEN --hunk N... [--apply TOKEN] [--select PATH]
 amber restores
 amber proposals
 amber proposal dismiss N
@@ -441,7 +442,7 @@ amber profile list | remove NAME
 amber profile add NAME --type TYPE [--executable NAME]... [--integration NAME] [--no-grouping] [--title TEXT] [--color WORD]
 
 amber privacy [task-text on|off]
-amber forget PATH [--yes]
+amber forget PATH [--yes TOKEN]
 
 amber adapter register NAME [--capabilities LIST] | list | disconnect --token T
 amber notify task-started --token T --name NAME [--task TEXT] [--pid PID]
@@ -488,7 +489,7 @@ Format 2, protocol 2, the planner crate with its proofs, workspace registration 
 - FUSE integration: reserved namespace, both operands, real `.amber` collision, unsupported entry types, closed/reused handles, and small-buffer directory enumeration.
 - Capture: untouched preexisting files, truncate, overwrite, same-content rename, close after sync, sync failure, and a second writer or destructive operation against an open writer.
 - Persistence: interrupt every transition between intent, backing mutation, object publication, SQLite commit, and deletion queue replay. Assert live backing bytes remain accessible and history exposes incomplete coverage instead of inventing entries.
-- Review and restoration: a format 1 state upgrades; a stale token, a changed file, a symlink in a path and a second restoration are refused; a restoration whose command or daemon dies leaves each file at one of its two states and no staged file after the next mount; a stalled control client doesn't stall the mount; a registered session's process can't apply a restoration or remove history; the Git index, `HEAD` and branch are unchanged by a restoration; after unmount the backing directory holds the user's files.
+- Review and restoration: a format 1 state upgrades; a stale token, a changed file, a symlink in a path and a second restoration are refused; a restoration whose command or daemon dies leaves each file at one of its two states and no still-identifiable journaled stage after the next mount; a stalled control client doesn't stall the mount; a registered session's process can't apply a restoration or remove history; the Git index, `HEAD` and branch are unchanged by a restoration; after unmount the backing directory holds the user's files.
 - Retention and browsing: pinned objects, deletion preimages, concurrent collection and reuse, retention clock rollback, equal timestamps, non-UTF-8 names, and a file replaced by a directory. Exercise real kernel/FUSE mounts and filesystem sync behavior; pure planner proofs and SQLite tests do not substitute for these.
 
 ## 18. Cross-platform strategy

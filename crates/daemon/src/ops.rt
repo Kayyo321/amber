@@ -125,16 +125,6 @@ pub fn on_store(store: &mut Store, command: &Command) -> Option<Reply> {
             None => refuse("checkpoint-delete needs a checkpoint"),
         },
         b"proposal" => proposal(store, command),
-        // `forget PATH`: removes the path's history, as the user asked. With a daemon, the daemon
-        // runs it, so that what an open handle reads stays.
-        b"forget" => match command.word(0) {
-            Some(path) if !path.is_empty() => {
-                let forgotten = store.forget_path(path, &[]);
-                let _ = store.replay_deletions();
-                forgot(forgotten)
-            }
-            _ => refuse("forget needs a path"),
-        },
         // `setting task-text on|off`: whether the text that integrations send is stored.
         b"setting" => match (command.word(0), command.word(1)) {
             (Some(b"task-text"), Some(value)) if value == b"on" || value == b"off" => match store.set_task_text(value == b"on") {
@@ -327,14 +317,15 @@ fn result(store: &mut Store, command: &Command) -> Reply {
         },
         None => None,
     };
+    let keep = adapter.is_none() || store.keeps_task_text();
     let outcome = Outcome {
         id: 0,
         kind,
         time_ns: 0,
         passed,
-        name: optional(command.word(2)),
+        name: optional(command.word(2)).filter(|_| keep),
         value: optional(command.word(3)),
-        summary: optional(command.word(4)).filter(|_| adapter.is_none() || store.keeps_task_text()),
+        summary: optional(command.word(4)).filter(|_| keep),
         session,
         adapter,
         checkpoint,
@@ -366,17 +357,66 @@ fn proposal(store: &mut Store, command: &Command) -> Reply {
     }
 }
 
+/// Validate under the same coordinator that removes the rows. Preview never publishes an object.
+fn check_forget<B: Backing>(capture: &Capture, root: u32, busy: &[Vec<u8>], command: &Command) -> Result<Vec<u8>, Reply> {
+    let path = command.word(0).unwrap_or(b"");
+    if shape_of(path) != (true, false) {
+        return Err(refuse("forget needs a relative file path"));
+    }
+    if busy.iter().any(|it| it == path) || capture.check_open().is_err() {
+        return Err(refuse("a writer is open or capture is suspended"));
+    }
+    let live = match B::open_beneath(root, path, sys::O_RDONLY | sys::O_NOFOLLOW | sys::O_NONBLOCK, 0) {
+        Err(sys::ENOENT) | Err(sys::ENOTDIR) => State::Absent,
+        Err(_) => State::Unknown,
+        Ok(fd) => {
+            let handle = crate::fs::Fd::<B>::new(fd);
+            match B::fstat(handle.0) {
+                Ok(stat) if stat.mode & sys::S_IFMT == sys::S_IFREG && stat.nlink == 1 => {
+                    let bytes = B::read_all(fd, store::MAX_CAPTURE).map_err(|errno| failed("read the current file", errno))?;
+                    let after = B::fstat(fd).map_err(|errno| failed("check the current file", errno))?;
+                    if !reconcile::stable(&stat, &after) {
+                        return Err(refuse("file changed while reading it"));
+                    }
+                    State::Present(amber_blake3::hash(&bytes))
+                }
+                _ => State::Unknown,
+            }
+        }
+    };
+    let (revisions, checkpoints, token) = capture.store.forget_plan(path, live).map_err(|message| refuse(&message))?;
+    if command.verb == b"forget-preview" {
+        return Err(done(vec![format!("revisions: {}", revisions), format!("checkpoints: {}", checkpoints),
+            format!("token: {}", String::from_utf8_lossy(&token))]));
+    }
+    if command.word(1) != Some(token.as_slice()) {
+        return Err((vec!["amber: history changed; preview forget again".to_string()], STALE));
+    }
+    Ok(path.to_vec())
+}
+
 /// Commands that read the backing tree below `root_fd`. `busy` lists the files that a writer has
 /// open through the mount. Returns the revisions that the command committed, for the history views.
 pub fn on_site<B: Backing>(capture: &mut Capture, root_fd: u32, busy: &[Vec<u8>], command: &Command) -> Option<(Reply, Vec<Revision>)> {
     let is_busy = |path: &[u8]| busy.iter().any(|it| it.as_slice() == path);
     match command.verb.as_slice() {
+        b"forget-preview" | b"forget" => {
+            let answer = match check_forget::<B>(capture, root_fd, busy, command) {
+                Err(reply) => reply,
+                Ok(path) => {
+                    let forgotten = capture.store.forget_path(&path, &[]);
+                    let _ = capture.store.replay_deletions();
+                    forgot(forgotten)
+                }
+            };
+            Some((answer, Vec::new()))
+        }
         // `check MODE`: MODE is `full` to read every file, whatever its size and time say.
         b"check" => {
             let full = command.word(0) == Some(b"full");
             Some(match reconcile::run::<B>(capture, root_fd, full, false, &is_busy) {
                 Ok((report, committed)) => (done(report.lines()), committed),
-                Err(errno) => (failed("compare the backing directory with the index", errno), Vec::new()),
+                Err((errno, committed)) => (failed("compare the backing directory with the index", errno), committed),
             })
         }
         // `checkpoint KIND NAME TOKEN`: KIND is `manual`, `baseline`, `tests` or `requested`.
@@ -393,24 +433,22 @@ pub fn on_site<B: Backing>(capture: &mut Capture, root_fd: u32, busy: &[Vec<u8>]
                     return Some((reply, Vec::new()));
                 }
             }
-            let name = optional(command.word(1));
+            let name = optional(command.word(1)).filter(|_| optional(command.word(2)).is_none() || capture.store.keeps_task_text());
             if name.as_ref().map(|it| it.len() > 200).unwrap_or(false) {
                 return Some((refuse("a checkpoint's name is at most 200 bytes"), Vec::new()));
             }
             let (report, committed) = match reconcile::run::<B>(capture, root_fd, false, true, &is_busy) {
                 Ok(it) => it,
-                Err(errno) => return Some((failed("record the files for the checkpoint", errno), Vec::new())),
+                Err((errno, committed)) => return Some((failed("record the files for the checkpoint", errno), committed)),
             };
-            // A file that a writer holds open is in the checkpoint as it was last recorded, which
-            // may be behind what the writer has written since.
             let complete = report.open == 0 && report.uncovered.is_empty();
-            let id = match capture.store.create_checkpoint(kind, name.as_deref(), complete, None, &report.uncovered) {
+            let id = match capture.store.create_checkpoint(kind, name.as_deref(), complete, false, &report.held, &report.uncovered) {
                 Ok(id) => id,
                 Err(errno) => return Some((failed("record the checkpoint", errno), committed)),
             };
             let mut lines = vec![format!("checkpoint: {}", id), format!("complete: {}", if complete { "yes" } else { "no" })];
             if report.open > 0 {
-                lines.push(format!("  {} files are open for writing, and are held as last recorded", report.open));
+                lines.push(format!("  {} files are open for writing, and are not held", report.open));
             }
             lines.extend(report.lines());
             Some((done(lines), committed))
@@ -440,9 +478,9 @@ fn directory_of(path: &[u8]) -> &[u8] {
 
 /// The name that step `index` of restoration `id` stages its bytes under, next to `path`. The
 /// name ends in `.tmp`, which is never tracked, so the rename onto `path` is an atomic save.
-pub fn staged_name(id: u64, index: usize, path: &[u8]) -> Vec<u8> {
+pub fn staged_name(nonce: &[u8], index: usize, path: &[u8]) -> Vec<u8> {
     let mut name = directory_of(path).to_vec();
-    name.extend_from_slice(format!(".amber-restore-{}-{}.tmp", id, index).as_bytes());
+    name.extend_from_slice(format!(".amber-restore-{}-{}.tmp", String::from_utf8_lossy(nonce), index).as_bytes());
     name
 }
 
@@ -454,13 +492,20 @@ pub fn sweep_staged<B: Backing>(store: &Store, root_fd: u32, id: u64) {
         Err(_) => return,
     };
     for step in steps.iter().filter(|step| step.outcome != records::STEP_APPLIED && step.target != State::Absent) {
-        let staged = staged_name(id, step.step as usize, &step.path);
+        let (staged, dev, ino) = match store.stage(id, step.step) {
+            Some(it) => it,
+            None => continue,
+        };
         let (dir, name): (&[u8], &[u8]) = match staged.iter().rposition(|byte| *byte == b'/') {
             Some(at) => (&staged[..at], &staged[at + 1..]),
             None => (b".", &staged),
         };
         if let Ok(fd) = B::open_beneath(root_fd, dir, sys::O_PATH | sys::O_DIRECTORY, 0) {
-            let _ = B::unlink_at(fd, name, false);
+            if let Ok(stat) = B::stat_at(fd, name) {
+                if stat.dev == dev && stat.ino == ino && stat.nlink == 1 && stat.mode & sys::S_IFMT == sys::S_IFREG {
+                    let _ = B::unlink_at(fd, name, false);
+                }
+            }
             B::close(fd);
         }
     }
@@ -507,9 +552,9 @@ pub fn on_mount<B: Backing>(fs: &mut Fs<B>, command: &Command, peer: Option<Peer
         b"session-end" if matches!(peer, Some(Peer { session: Some(_), .. })) && optional(command.word(2)).is_none() => {
             refuse("a process in a registered session ends a session with its integration's token")
         }
-        b"forget" => match command.word(0) {
-            Some(path) if !path.is_empty() => forgot(fs.forget_history(path)),
-            _ => refuse("forget needs a path"),
+        b"forget" => match check_forget::<B>(&fs.capture, fs.root_fd, &fs.writer_paths(), command) {
+            Ok(path) => forgot(fs.forget_history(&path)),
+            Err(reply) => reply,
         },
         // After `amber unmount` detached the mount: end, unless something still has a file open
         // through a copy of the mount in another mount namespace.
@@ -598,7 +643,7 @@ fn adapter_register<B: Backing>(fs: &mut Fs<B>, command: &Command, peer: Option<
     let token = text::hex(&random);
     let adapter = Adapter {
         id: 0,
-        name,
+        name: if fs.capture.store.keeps_task_text() { name } else { b"integration".to_vec() },
         capabilities: declared.join(&b","[..]),
         token: token.clone(),
         pid: peer.map(|it| it.pid),
@@ -709,6 +754,11 @@ fn restore_begin<B: Backing>(fs: &mut Fs<B>, command: &Command, peer: Option<Pee
         Some(b"import") => records::RESTORE_IMPORT,
         _ => return refuse("a restoration is an undo, a checkpoint, a file or an import"),
     };
+    if let Some(expected) = command.word(2) {
+        if fs.capture.store.identity().ok().as_deref() != Some(expected) {
+            return (vec!["amber: the workspace changed since preview".to_string()], 5);
+        }
+    }
     let source = command.word(1).unwrap_or(b"").to_vec();
     if let Some(restoring) = &fs.restoring {
         if is_alive(restoring.owner.0, restoring.owner.1) {
@@ -716,9 +766,9 @@ fn restore_begin<B: Backing>(fs: &mut Fs<B>, command: &Command, peer: Option<Pee
         }
         // Its command is gone. Each of its steps ran whole or didn't.
         let id = restoring.id;
+        sweep_staged::<B>(&fs.capture.store, fs.root_fd, id);
         let _ = fs.capture.store.end_restore(id, records::RESTORE_INTERRUPTED);
         fs.restoring = None;
-        sweep_staged::<B>(&fs.capture.store, fs.root_fd, id);
     }
     if fs.capture.check_open().is_err() {
         return refuse("capture is suspended until the next mount, so nothing can be restored now");
@@ -781,17 +831,22 @@ fn restore_begin<B: Backing>(fs: &mut Fs<B>, command: &Command, peer: Option<Pee
         return (stale, STALE);
     }
     let held: Vec<(Vec<u8>, State)> = steps.iter().map(|step| (step.0.clone(), step.1)).collect();
-    let checkpoint = match fs.capture.store.create_checkpoint(records::CHECKPOINT_BEFORE_RESTORE, Some(&source), true, Some(&held), &[]) {
+    let checkpoint = match fs.capture.store.create_checkpoint(records::CHECKPOINT_BEFORE_RESTORE, Some(&source), true, true, &held, &[]) {
         Ok(id) => id,
         Err(errno) => return failed("record the checkpoint before the restoration", errno),
     };
+    let mut random = [0u8; 16];
+    if let Err(errno) = sys::random(&mut random) {
+        return failed("allocate a staging name", errno);
+    }
+    let nonce = text::hex(&random);
     let id = match fs.capture.store.begin_restore(kind, &source, checkpoint, &steps) {
         Ok(id) => id,
         Err(errno) => return failed("journal the restoration", errno),
     };
     let mut guards = Vec::new();
     for (index, (path, expected, target)) in steps.into_iter().enumerate() {
-        let staged = staged_name(id, index, &path);
+        let staged = staged_name(&nonce, index, &path);
         if fs.capture.is_tracked(&staged, false) {
             let _ = fs.capture.store.end_restore(id, records::RESTORE_INTERRUPTED);
             return refuse("the ignore rules track the names that a restoration stages under");
@@ -799,7 +854,7 @@ fn restore_begin<B: Backing>(fs: &mut Fs<B>, command: &Command, peer: Option<Pee
         guards.push(Guard { step: index as u64, path, staged, expected, target, settled: false });
     }
     fs.restoring = Some(Restoring { id, guards, owner: (peer.map(|it| it.pid).unwrap_or(0), peer.and_then(|it| it.start)) });
-    done(vec![format!("restore: {}", id), format!("checkpoint: {}", checkpoint)])
+    done(vec![format!("restore: {}", id), format!("checkpoint: {}", checkpoint), format!("stage: {}", String::from_utf8_lossy(&nonce))])
 }
 
 /// `restore-end ID`: disarms the restoration and says how each step ended.
@@ -808,11 +863,11 @@ fn restore_end<B: Backing>(fs: &mut Fs<B>, command: &Command) -> Reply {
         (Some(restoring), Some(id)) if restoring.id == id => id,
         _ => return refuse("that restoration isn't in progress"),
     };
+    sweep_staged::<B>(&fs.capture.store, fs.root_fd, id);
     fs.restoring = None;
     if let Err(errno) = fs.capture.store.end_restore(id, records::RESTORE_FINISHED) {
         return failed("record the restoration's end", errno);
     }
-    sweep_staged::<B>(&fs.capture.store, fs.root_fd, id);
     let steps = match fs.capture.store.restore_steps(id) {
         Ok(steps) => steps,
         Err(errno) => return failed("read the restoration's steps", errno),

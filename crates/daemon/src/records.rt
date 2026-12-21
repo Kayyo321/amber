@@ -415,15 +415,14 @@ impl Store {
 
     // Checkpoints.
 
-    /// Records a checkpoint. With `files`, it holds those and is scoped to them. Without, it holds
-    /// what every live path's latest revision holds, so the caller first records whatever the index
-    /// doesn't know. `uncovered` lists files that it can't hold, with why.
+    /// Records exactly the files held by this walk or by a scoped pre-restore check.
     pub fn create_checkpoint(
         &mut self,
         kind: i64,
         name: Option<&[u8]>,
         complete: bool,
-        files: Option<&[(Vec<u8>, State)]>,
+        scoped: bool,
+        files: &[(Vec<u8>, State)],
         uncovered: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<u64, i32> {
         let name = name.map(|it| it.to_vec());
@@ -439,41 +438,25 @@ impl Store {
                         Value::Int(kind),
                         blob_or_null(&name),
                         Value::Int(now_ns()),
-                        Value::Int(if files.is_some() { 1 } else { 0 }),
+                        Value::Int(if scoped { 1 } else { 0 }),
                         Value::Int(if complete && uncovered.is_empty() { 1 } else { 0 }),
                         blob_or_null(&branch),
                     ],
                 )
                 .map_err(db_error)?;
             let id = store.db.last_id();
-            match files {
-                Some(files) => {
-                    for (path, state) in files {
-                        let (number, object) = state_values(*state);
-                        if let State::Unknown = state {
-                            return Err(sys::EINVAL);
-                        }
-                        store
-                            .db
-                            .execute(
-                                "INSERT INTO checkpoint_files (checkpoint, path, state, object) VALUES (?1, ?2, ?3, ?4)",
-                                &[Value::Int(id), Value::Blob(path.clone()), number, object],
-                            )
-                            .map_err(db_error)?;
-                    }
+            for (path, state) in files {
+                let (number, object) = state_values(*state);
+                if let State::Unknown = state {
+                    return Err(sys::EINVAL);
                 }
-                None => {
-                    store
-                        .db
-                        .execute(
-                            "INSERT INTO checkpoint_files (checkpoint, path, state, object)
-                             SELECT ?1, live_paths.path, 2, revisions.object FROM live_paths
-                             JOIN revisions ON revisions.id = live_paths.revision
-                             WHERE live_paths.present = 1 AND revisions.object IS NOT NULL",
-                            &[Value::Int(id)],
-                        )
-                        .map_err(db_error)?;
-                }
+                store
+                    .db
+                    .execute(
+                        "INSERT INTO checkpoint_files (checkpoint, path, state, object) VALUES (?1, ?2, ?3, ?4)",
+                        &[Value::Int(id), Value::Blob(path.clone()), number, object],
+                    )
+                    .map_err(db_error)?;
             }
             for (path, reason) in uncovered {
                 store
@@ -588,6 +571,22 @@ impl Store {
             }
             Ok(id as u64)
         })
+    }
+
+    pub fn own_stage(&mut self, restore: u64, step: u64, path: &[u8], stat: &sys::Stat) -> Result<(), i32> {
+        self.db.execute(
+            "INSERT INTO restore_stages (restore, step, path, dev, ino) VALUES (?1, ?2, ?3, ?4, ?5)",
+            &[Value::Int(restore as i64), Value::Int(step as i64), Value::Blob(path.to_vec()),
+              Value::Int(stat.dev as i64), Value::Int(stat.ino as i64)],
+        ).map_err(db_error)?;
+        Ok(())
+    }
+
+    pub fn stage(&self, restore: u64, step: u64) -> Option<(Vec<u8>, u64, u64)> {
+        let rows = self.db.query("SELECT path, dev, ino FROM restore_stages WHERE restore = ?1 AND step = ?2",
+            &[Value::Int(restore as i64), Value::Int(step as i64)], 3).ok()?;
+        let row = rows.first()?;
+        Some((blob_at(row, 0)?, int_at(row, 1) as u64, int_at(row, 2) as u64))
     }
 
     pub fn settle_step(&mut self, restore: u64, step: u64, outcome: i64) -> Result<(), i32> {

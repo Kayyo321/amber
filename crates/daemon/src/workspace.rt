@@ -88,7 +88,7 @@ fn unit_dir() -> Option<Vec<u8>> {
 }
 
 /// The directory that holds `path`.
-fn parent_of(path: &[u8]) -> Vec<u8> {
+pub fn parent_of(path: &[u8]) -> Vec<u8> {
     let mut end = path.len();
     while end > 0 && path[end - 1] != b'/' {
         end -= 1;
@@ -673,7 +673,7 @@ pub struct NewWorkspace {
     pub hide_history: bool,
     pub git_exclude: bool,
     /// For an experiment, the workspace that it was made from.
-    pub parent: Option<Vec<u8>>,
+    pub parent: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 /// Checks a new workspace and registers it. A refusal changes nothing.
@@ -715,6 +715,17 @@ pub fn enroll(new: NewWorkspace) -> u8 {
         Ok(it) => it,
         Err(message) => return fail(&message),
     };
+    let (parent, parent_id) = match parent {
+        Some((name, id)) => {
+            let current = registry::find(&registry.workspaces, &name).and_then(|it| identity(it).ok());
+            if current.as_ref() != Some(&id) {
+                registry.close();
+                return fail("the parent workspace changed while creating the experiment");
+            }
+            (Some(name), Some(id))
+        }
+        None => (None, None),
+    };
     let refusal = match plan(&registry, &backing, &name, named, mountpoint, state) {
         Ok((mountpoint, state)) => {
             let excluding = if git_exclude { exclusion(&backing) } else { Ok(None) };
@@ -728,6 +739,7 @@ pub fn enroll(new: NewWorkspace) -> u8 {
                         automount,
                         hide_history,
                         parent,
+                        parent_id,
                         baseline: None,
                         application,
                     };
@@ -1198,7 +1210,40 @@ pub fn remove(name: &[u8]) -> u8 {
     code
 }
 
+pub fn identity(entry: &Workspace) -> Result<Vec<u8>, String> {
+    let dir = sys::open_absolute(&entry.state, sys::O_PATH | sys::O_DIRECTORY, 0)
+        .map_err(|_| "the workspace history is missing".to_string())?;
+    let handle = crate::fs::Fd::<crate::backend::LinuxBacking>::new(dir);
+    let store = store::Store::open(handle.0, &entry.state, false, true)?;
+    if !is_tree(store.backing().ok().flatten(), &entry.backing) {
+        return Err("the backing directory no longer matches this history".to_string());
+    }
+    store.identity()
+}
+
+/// Check the experiment relationship and remove the entry under the same registry lock.
+pub fn discard(name: &[u8], parent: Option<&[u8]>) -> u8 {
+    let mut registry = match lock_registry() {
+        Ok(it) => it,
+        Err(message) => return fail(&message),
+    };
+    let valid = match registry::find(&registry.workspaces, name) {
+        Some(entry) if entry.parent.is_some() => match parent {
+            Some(parent) => entry.parent.as_deref() == Some(parent) && entry.parent_id.is_some()
+                && registry::find(&registry.workspaces, parent).and_then(|it| identity(it).ok()) == entry.parent_id,
+            None => true,
+        },
+        _ => false,
+    };
+    let code = if valid { drop_workspace(&mut registry, name) } else { fail("not an experiment of this workspace") };
+    registry.close();
+    code
+}
+
 fn drop_workspace(registry: &mut Registry, name: &[u8]) -> u8 {
+    if registry.workspaces.iter().any(|entry| entry.parent.as_deref() == Some(name)) {
+        return fail("this workspace still has experiments; discard their registrations first");
+    }
     let workspace = match registry::find(&registry.workspaces, name) {
         Some(it) => it.clone(),
         None => return fail(&unknown(name)),
