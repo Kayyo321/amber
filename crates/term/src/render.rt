@@ -1,0 +1,1659 @@
+//! Amber's terminal views, as text: the status box, a list of files, and a plain table.
+//!
+//! A workspace's name, a branch, a tool's name and a title all come from files and from other
+//! programs. Each goes through `amber_review::text::display` before it is measured or printed, so a
+//! control character, an escape sequence, a bidirectional override or a byte that isn't UTF-8 is
+//! shown as an escape and never reaches the terminal. The only ESC bytes that this module writes are
+//! its own colour codes, and only when the style asks for colour.
+
+#![dialect(Rust)]
+
+use amber_plan::coverage::Protection;
+use amber_review::text;
+use amber_review::when;
+
+/// The narrowest box that `status` draws. A narrower `Style::width` gets this.
+pub const MIN_WIDTH: usize = 40;
+
+const DAY_NS: i64 = 86_400_000_000_000;
+
+/// The furthest offset from UTC that a view names. `status` brings any other to this.
+const MAX_OFFSET: i64 = 86_399;
+
+/// How a view is drawn.
+#[derive(Clone, Copy)]
+pub struct Style {
+    /// The terminal's width in columns.
+    pub width: usize,
+    /// Whether to write colour codes.
+    pub color: bool,
+    /// Whether the terminal shows more than ASCII. If not, every character written is in
+    /// `0x20..=0x7e`.
+    pub unicode: bool,
+}
+
+/// The top of the status box.
+#[derive(Clone)]
+pub struct Header {
+    /// The workspace's name.
+    pub workspace: Vec<u8>,
+    /// The Git branch or a short commit.
+    pub branch: Option<Vec<u8>>,
+    pub protection: Protection,
+    /// One line each: why the workspace isn't protected, and other notes on its status.
+    pub notes: Vec<String>,
+}
+
+/// What kind of entry a line of the status view is.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Mark {
+    Work,
+    TestsPassed,
+    TestsFailed,
+    Saved,
+    Restored,
+    Outside,
+    Gap,
+}
+
+/// An action that an entry offers.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Button {
+    Review,
+    Compare,
+    Undo,
+    Restore,
+}
+
+/// One entry of the status view.
+#[derive(Clone)]
+pub struct Entry {
+    /// When, in UTC nanoseconds.
+    pub time_ns: i64,
+    pub mark: Mark,
+    /// What a command calls it, such as `s4` or `c182`. May be empty.
+    pub reference: String,
+    /// The tool or agent, such as `codex`. May be empty.
+    pub who: Vec<u8>,
+    /// May be empty.
+    pub title: Vec<u8>,
+    /// Lines of detail, such as `24 files changed · 112 revisions`.
+    pub lines: Vec<String>,
+    pub buttons: Vec<Button>,
+}
+
+/// One file of a list.
+#[derive(Clone)]
+pub struct FileRow {
+    pub path: Vec<u8>,
+    /// A short word for what happened to it, such as `modified`.
+    pub tag: String,
+    pub added: Option<usize>,
+    pub removed: Option<usize>,
+    pub note: String,
+}
+
+#[derive(Clone, Copy)]
+enum Paint {
+    Plain,
+    Bold,
+    Dim,
+    Red,
+    Green,
+    Yellow,
+    Cyan,
+}
+
+const RESET: &str = "\x1b[0m";
+
+fn sgr(paint: Paint) -> &'static str {
+    match paint {
+        Paint::Plain => "",
+        Paint::Bold => "\x1b[1m",
+        Paint::Dim => "\x1b[2m",
+        Paint::Red => "\x1b[31m",
+        Paint::Green => "\x1b[32m",
+        Paint::Yellow => "\x1b[33m",
+        Paint::Cyan => "\x1b[36m",
+    }
+}
+
+/// Whether a character that `text::display` lets through still shouldn't reach a terminal as it
+/// is: the marks that set a direction without being overrides, the two separators that some
+/// terminals take for a line break, and characters that are counted as a column and take none.
+fn is_hidden(code: u32) -> bool {
+    code == 0xad
+        || code == 0x61c
+        || code == 0x180e
+        || code == 0x200e
+        || code == 0x200f
+        || code == 0x2028
+        || code == 0x2029
+        || (code >= 0x2060 && code <= 0x2064)
+        || (code >= 0x206a && code <= 0x206f)
+        || code == 0xfeff
+        || (code >= 0xfff9 && code <= 0xfffb)
+        || (code >= 0xe_0000 && code <= 0xe_007f)
+}
+
+/// `bytes` as a view prints them: escaped by `text::display`, then the few characters above, and
+/// for a terminal without Unicode everything past ASCII too. There, the punctuation that Amber's
+/// own lines use gets an ASCII twin, and any other character is written as `\u{..}`.
+fn shown(bytes: &[u8], style: &Style) -> String {
+    let mut out = String::new();
+    for c in text::display(bytes).chars() {
+        let code = c as u32;
+        if is_hidden(code) {
+            out.push_str(&format!("\\u{{{:x}}}", code));
+        } else if style.unicode || (code >= 0x20 && code <= 0x7e) {
+            out.push(c);
+        } else {
+            match c {
+                '\u{b7}' | '\u{2022}' => out.push('|'),
+                '\u{2013}' | '\u{2014}' => out.push('-'),
+                '\u{2026}' => out.push_str("..."),
+                _ => out.push_str(&format!("\\u{{{:x}}}", code)),
+            }
+        }
+    }
+    out
+}
+
+/// `text` cut to at most `width` columns. What was cut ends with `…`, or with `...` in ASCII.
+fn cut(text: &str, width: usize, style: &Style) -> String {
+    if text::columns(text) <= width {
+        return text.to_string();
+    }
+    if style.unicode {
+        return text::fit(text, width);
+    }
+    if width < 3 {
+        let mut out = String::new();
+        spaces_or(&mut out, width, '.');
+        return out;
+    }
+    let mut out = String::new();
+    for c in text::fit(text, width - 2).chars() {
+        if c != '\u{2026}' {
+            out.push(c);
+        }
+    }
+    out.push_str("...");
+    out
+}
+
+fn spaces_or(out: &mut String, count: usize, fill: char) {
+    let mut done = 0;
+    while done < count {
+        out.push(fill);
+        done += 1;
+    }
+}
+
+fn spaces(out: &mut String, count: usize) {
+    spaces_or(out, count, ' ');
+}
+
+/// The one way that text reaches the output. Everything given to it is already escaped, and it
+/// still writes `?` for a control character, and in ASCII for anything else, so a mistake above
+/// shows as a wrong character and not as a terminal that was told what to do.
+fn put(out: &mut String, text: &str, paint: Paint, style: &Style) {
+    let painted = style.color && !text.is_empty() && !matches!(paint, Paint::Plain);
+    if painted {
+        out.push_str(sgr(paint));
+    }
+    for c in text.chars() {
+        let code = c as u32;
+        if code < 0x20 || (code >= 0x7f && code <= 0x9f) || (!style.unicode && code > 0x7e) {
+            out.push('?');
+        } else {
+            out.push(c);
+        }
+    }
+    if painted {
+        out.push_str(RESET);
+    }
+}
+
+/// A run of text in one colour.
+struct Span {
+    text: String,
+    paint: Paint,
+}
+
+fn span(text: &str, paint: Paint) -> Span {
+    Span { text: text.to_string(), paint }
+}
+
+/// One line inside the box: what starts at its left edge, and what ends at its right.
+struct Row {
+    left: Vec<Span>,
+    right: Vec<Span>,
+}
+
+fn row(left: Vec<Span>) -> Row {
+    Row { left, right: Vec::new() }
+}
+
+fn width_of(spans: &[Span]) -> usize {
+    let mut width = 0;
+    for it in spans {
+        width += text::columns(&it.text);
+    }
+    width
+}
+
+#[derive(Clone, Copy)]
+enum Edge {
+    Top,
+    Middle,
+    Bottom,
+}
+
+/// A horizontal line of the box, `width` columns wide.
+fn rule(out: &mut String, edge: Edge, width: usize, style: &Style) {
+    let (left, fill, right) = if style.unicode {
+        match edge {
+            Edge::Top => ('\u{250c}', '\u{2500}', '\u{2510}'),
+            Edge::Middle => ('\u{251c}', '\u{2500}', '\u{2524}'),
+            Edge::Bottom => ('\u{2514}', '\u{2500}', '\u{2518}'),
+        }
+    } else {
+        ('+', '-', '+')
+    };
+    out.push(left);
+    spaces_or(out, width.saturating_sub(2), fill);
+    out.push(right);
+    out.push('\n');
+}
+
+/// A line of the box with `row` in it, `inner + 4` columns wide whatever the row holds. A row that
+/// is too wide loses its colours and its end.
+fn boxed(out: &mut String, row: &Row, inner: usize, style: &Style) {
+    let bar = if style.unicode { '\u{2502}' } else { '|' };
+    out.push(bar);
+    out.push(' ');
+    let left = width_of(&row.left);
+    let right = width_of(&row.right);
+    let gap = if left > 0 && right > 0 { 1 } else { 0 };
+    if left + gap + right <= inner {
+        for it in &row.left {
+            put(out, &it.text, it.paint, style);
+        }
+        spaces(out, inner - left - right);
+        for it in &row.right {
+            put(out, &it.text, it.paint, style);
+        }
+    } else {
+        let mut plain = String::new();
+        for it in &row.left {
+            plain.push_str(&it.text);
+        }
+        if gap > 0 {
+            plain.push(' ');
+        }
+        for it in &row.right {
+            plain.push_str(&it.text);
+        }
+        let short = cut(&plain, inner, style);
+        put(out, &short, Paint::Plain, style);
+        spaces(out, inner.saturating_sub(text::columns(&short)));
+    }
+    out.push(' ');
+    out.push(bar);
+    out.push('\n');
+}
+
+fn blank(out: &mut String, inner: usize, style: &Style) {
+    boxed(out, &row(Vec::new()), inner, style);
+}
+
+/// `text` as lines of at most `width` columns, broken at its spaces. A word that is wider is cut.
+fn wrap(text: &str, width: usize, style: &Style) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut used = 0;
+    for word in text.split(' ') {
+        if word.is_empty() {
+            continue;
+        }
+        let word = cut(word, width, style);
+        let wide = text::columns(&word);
+        if used > 0 && used + 1 + wide > width {
+            lines.push(line);
+            line = String::new();
+            used = 0;
+        }
+        if used > 0 {
+            line.push(' ');
+            used += 1;
+        }
+        line.push_str(&word);
+        used += wide;
+    }
+    if used > 0 || lines.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+/// Rows of `labels` after `indent` spaces, as many to a row as fit, with a space between two.
+fn flow(out: &mut String, labels: &[String], indent: usize, paint: Paint, inner: usize, style: &Style) {
+    let room = inner.saturating_sub(indent);
+    let mut spans: Vec<Span> = Vec::new();
+    let mut used = 0;
+    for label in labels {
+        let label = cut(label, room, style);
+        let wide = text::columns(&label);
+        if used > 0 && used + 1 + wide > room {
+            boxed(out, &row(spans), inner, style);
+            spans = Vec::new();
+            used = 0;
+        }
+        if used == 0 {
+            let mut margin = String::new();
+            spaces(&mut margin, indent);
+            spans.push(span(&margin, Paint::Plain));
+        } else {
+            spans.push(span(" ", Paint::Plain));
+            used += 1;
+        }
+        spans.push(span(&label, paint));
+        used += wide;
+    }
+    if used > 0 {
+        boxed(out, &row(spans), inner, style);
+    }
+}
+
+/// Lines under the box that say which command each button stands for: `items` after one space and
+/// three apart, as many to a line as fit in `width`.
+fn legend(out: &mut String, items: &[&str], width: usize, style: &Style) {
+    let mut line = String::new();
+    let mut used = 0;
+    for item in items {
+        let wide = text::columns(item);
+        if used > 0 && used + 3 + wide > width {
+            put(out, &line, Paint::Dim, style);
+            out.push('\n');
+            line = String::new();
+            used = 0;
+        }
+        if used == 0 {
+            line.push(' ');
+            used = 1;
+        } else {
+            line.push_str("   ");
+            used += 3;
+        }
+        line.push_str(item);
+        used += wide;
+    }
+    if used > 0 {
+        put(out, &line, Paint::Dim, style);
+        out.push('\n');
+    }
+}
+
+/// The bullet, the words and the colour of the status line. This is the only place that writes
+/// that a workspace is protected, and it does so for `Protection::Protected` alone.
+fn standing(protection: Protection, style: &Style) -> (&'static str, &'static str, Paint) {
+    match protection {
+        Protection::Protected => (if style.unicode { "\u{25cf}" } else { "*" }, "Working directory protected", Paint::Green),
+        Protection::Degraded => (if style.unicode { "\u{25d0}" } else { "~" }, "Protection degraded", Paint::Yellow),
+        Protection::Inactive => {
+            (if style.unicode { "\u{25cb}" } else { "o" }, "Not protected: changes are not being recorded", Paint::Red)
+        }
+    }
+}
+
+/// The sign in front of an entry's title, and its colour.
+fn glyph(mark: Mark, style: &Style) -> (&'static str, Paint) {
+    match mark {
+        Mark::Work => ("", Paint::Plain),
+        Mark::TestsPassed => (if style.unicode { "\u{2713}" } else { "ok" }, Paint::Green),
+        Mark::TestsFailed => (if style.unicode { "\u{2717}" } else { "FAILED" }, Paint::Red),
+        Mark::Saved => (if style.unicode { "\u{25c6}" } else { "#" }, Paint::Cyan),
+        Mark::Restored => (if style.unicode { "\u{21ba}" } else { "<-" }, Paint::Cyan),
+        Mark::Outside => ("!", Paint::Yellow),
+        Mark::Gap => ("?", Paint::Yellow),
+    }
+}
+
+fn button_label(button: Button) -> &'static str {
+    match button {
+        Button::Review => "[Review]",
+        Button::Compare => "[Compare]",
+        Button::Undo => "[Undo eligible changes]",
+        Button::Restore => "[Restore]",
+    }
+}
+
+fn button_command(button: Button) -> &'static str {
+    match button {
+        Button::Review => "Review: amber review REF",
+        Button::Compare => "Compare: amber diff REF",
+        Button::Undo => "Undo: amber undo REF",
+        Button::Restore => "Restore: amber restore REF",
+    }
+}
+
+const BUTTONS: [Button; 4] = [Button::Review, Button::Compare, Button::Undo, Button::Restore];
+
+/// How far an entry's detail is indented: the width of `HH:MM` and two spaces.
+const INDENT: usize = 7;
+
+fn header_row(header: &Header, inner: usize, style: &Style) -> Row {
+    let name = "AMBER";
+    let branch = match &header.branch {
+        Some(branch) => shown(branch, style),
+        None => String::new(),
+    };
+    // The workspace gets what is left after the name and a short branch, and the branch what is
+    // left after that.
+    let branch_least = if branch.is_empty() { 0 } else { 3 + text::columns(&branch).min(10) };
+    let workspace = cut(&shown(&header.workspace, style), inner.saturating_sub(name.len() + 2 + branch_least), style);
+    let taken = if workspace.is_empty() { 0 } else { text::columns(&workspace) + 2 };
+    let branch = cut(&branch, inner.saturating_sub(name.len() + 3 + taken), style);
+    let mut left = vec![span(name, Paint::Bold)];
+    if !branch.is_empty() {
+        left.push(span("   ", Paint::Plain));
+        left.push(span(&branch, Paint::Plain));
+    }
+    Row { left, right: vec![span(&workspace, Paint::Bold)] }
+}
+
+fn entry_rows(out: &mut String, entry: &Entry, offset: i64, inner: usize, style: &Style) {
+    let mut left = vec![span(&when::clock(entry.time_ns, offset), Paint::Dim), span("  ", Paint::Plain)];
+    let mut used = INDENT;
+    let (sign, sign_paint) = glyph(entry.mark, style);
+    if !sign.is_empty() {
+        left.push(span(sign, sign_paint));
+        left.push(span(" ", Paint::Plain));
+        used += text::columns(sign) + 1;
+    }
+
+    // The reference keeps its brackets, and at most a third of the line.
+    let mut right = Vec::new();
+    if !entry.reference.is_empty() {
+        let most = (inner / 3).max(8);
+        let mut reference = String::from("[");
+        reference.push_str(&cut(&shown(entry.reference.as_bytes(), style), most - 2, style));
+        reference.push(']');
+        used += text::columns(&reference) + 1;
+        right.push(span(&reference, Paint::Cyan));
+    }
+
+    let who = shown(&entry.who, style);
+    let title = shown(&entry.title, style);
+    let mut label = who;
+    if !label.is_empty() && !title.is_empty() {
+        label.push_str(if style.unicode { " \u{2014} " } else { " - " });
+    }
+    label.push_str(&title);
+    left.push(span(&cut(&label, inner.saturating_sub(used), style), Paint::Plain));
+    boxed(out, &Row { left, right }, inner, style);
+
+    let mut margin = String::new();
+    spaces(&mut margin, INDENT);
+    for line in &entry.lines {
+        let line = cut(&shown(line.as_bytes(), style), inner.saturating_sub(INDENT), style);
+        boxed(out, &row(vec![span(&margin, Paint::Plain), span(&line, Paint::Plain)]), inner, style);
+    }
+
+    let mut labels = Vec::new();
+    for button in BUTTONS {
+        if entry.buttons.contains(&button) {
+            labels.push(button_label(button).to_string());
+        }
+    }
+    flow(out, &labels, INDENT, Paint::Cyan, inner, style);
+}
+
+/// The status view: a box `style.width` columns wide, or `MIN_WIDTH` if that is more, and under it
+/// the commands that its buttons stand for.
+///
+/// The entries may come in any order. They are shown newest first, under a heading for each day in
+/// the zone that is `offset` seconds from UTC, which the heading names. `now_ns` decides which day
+/// is today.
+///
+/// Only `Protection::Protected` gets the line that says the working directory is protected. The
+/// notes, names and titles are the caller's, and are shown as they are given, escaped.
+pub fn status(header: &Header, entries: &[Entry], now_ns: i64, offset: i64, style: &Style) -> String {
+    let width = style.width.max(MIN_WIDTH);
+    let inner = width - 4;
+    let offset = offset.max(-MAX_OFFSET).min(MAX_OFFSET);
+    let mut out = String::new();
+
+    rule(&mut out, Edge::Top, width, style);
+    boxed(&mut out, &header_row(header, inner, style), inner, style);
+    rule(&mut out, Edge::Middle, width, style);
+
+    let (bullet, words, paint) = standing(header.protection, style);
+    for (i, line) in wrap(words, inner - 2, style).iter().enumerate() {
+        let lead = if i == 0 { bullet } else { " " };
+        boxed(&mut out, &row(vec![span(lead, paint), span(" ", Paint::Plain), span(line, paint)]), inner, style);
+    }
+    for note in &header.notes {
+        for (i, line) in wrap(&shown(note.as_bytes(), style), inner - 4, style).iter().enumerate() {
+            let margin = if i == 0 { "  " } else { "    " };
+            boxed(&mut out, &row(vec![span(margin, Paint::Plain), span(line, Paint::Plain)]), inner, style);
+        }
+    }
+    blank(&mut out, inner, style);
+
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by(|x, y| entries[*y].time_ns.cmp(&entries[*x].time_ns).then(x.cmp(y)));
+    let zone = when::zone(offset);
+    let today = when::date(now_ns, offset);
+    let yesterday = when::date(now_ns.saturating_sub(DAY_NS), offset);
+    let mut last_day: Option<String> = None;
+    for at in order {
+        let entry = &entries[at];
+        let day = when::date(entry.time_ns, offset);
+        if last_day.as_ref() != Some(&day) {
+            if last_day.is_some() {
+                blank(&mut out, inner, style);
+            }
+            let name = if day == today {
+                "Today"
+            } else if day == yesterday {
+                "Yesterday"
+            } else {
+                day.as_str()
+            };
+            let heading = cut(&format!("{} ({})", name, zone), inner, style);
+            boxed(&mut out, &row(vec![span(&heading, Paint::Bold)]), inner, style);
+            last_day = Some(day);
+        }
+        blank(&mut out, inner, style);
+        entry_rows(&mut out, entry, offset, inner, style);
+    }
+    if entries.is_empty() {
+        boxed(&mut out, &row(vec![span("No recorded activity yet.", Paint::Dim)]), inner, style);
+    }
+
+    rule(&mut out, Edge::Middle, width, style);
+    flow(&mut out, &["[+ New AI experiment]".to_string(), "[Create checkpoint]".to_string()], 0, Paint::Cyan, inner, style);
+    rule(&mut out, Edge::Bottom, width, style);
+
+    let mut commands = Vec::new();
+    for button in BUTTONS {
+        if entries.iter().any(|entry| entry.buttons.contains(&button)) {
+            commands.push(button_command(button));
+        }
+    }
+    legend(&mut out, &commands, width, style);
+    legend(&mut out, &["New AI experiment: amber experiment new NAME", "Create checkpoint: amber checkpoint create"], width, style);
+    out
+}
+
+/// A list of files, one to a line: the tag, the lines added and removed where they are known, the
+/// path, and the note. The tags and the counts are padded so that the paths line up. A path is
+/// never cut, so a line may be longer than `style.width`.
+pub fn files(rows: &[FileRow], style: &Style) -> String {
+    let mut tags = Vec::new();
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    for it in rows {
+        tags.push(cut(&shown(it.tag.as_bytes(), style), 16, style));
+        added.push(match it.added {
+            Some(count) => format!("+{}", count),
+            None => String::new(),
+        });
+        removed.push(match it.removed {
+            Some(count) => format!("-{}", count),
+            None => String::new(),
+        });
+    }
+    let widest = |cells: &Vec<String>| cells.iter().map(|cell| text::columns(cell)).max().unwrap_or(0);
+    let (tag_width, added_width, removed_width) = (widest(&tags), widest(&added), widest(&removed));
+
+    let mut out = String::new();
+    for (i, it) in rows.iter().enumerate() {
+        if tag_width > 0 {
+            put(&mut out, &tags[i], Paint::Bold, style);
+            spaces(&mut out, tag_width - text::columns(&tags[i]) + 2);
+        }
+        if added_width > 0 {
+            spaces(&mut out, added_width - text::columns(&added[i]));
+            put(&mut out, &added[i], Paint::Green, style);
+            out.push(' ');
+        }
+        if removed_width > 0 {
+            spaces(&mut out, removed_width - text::columns(&removed[i]));
+            put(&mut out, &removed[i], Paint::Red, style);
+            out.push(' ');
+        }
+        if added_width > 0 || removed_width > 0 {
+            out.push(' ');
+        }
+        put(&mut out, &shown(&it.path, style), Paint::Plain, style);
+        let note = shown(it.note.as_bytes(), style);
+        if !note.is_empty() {
+            out.push_str("  ");
+            put(&mut out, &note, Paint::Dim, style);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// A plain table: the headers, then the rows, each column as wide as its widest cell and two
+/// spaces from the next. A row may have fewer cells than another. No line ends with a space, and a
+/// cell is never cut, so a line may be longer than `style.width`.
+pub fn table(headers: &[&str], rows: &[Vec<String>], style: &Style) -> String {
+    // A cell's own spaces at its end would only move the next column, or end a line.
+    let cell = |text: &str| shown(text.trim_end_matches(' ').as_bytes(), style);
+    let mut lines: Vec<Vec<String>> = Vec::new();
+    if !headers.is_empty() {
+        lines.push(headers.iter().map(|it| cell(it)).collect());
+    }
+    for row in rows {
+        lines.push(row.iter().map(|it| cell(it.as_str())).collect());
+    }
+    let mut widths: Vec<usize> = Vec::new();
+    for line in &lines {
+        for (i, cell) in line.iter().enumerate() {
+            let wide = text::columns(cell);
+            if i == widths.len() {
+                widths.push(wide);
+            } else if wide > widths[i] {
+                widths[i] = wide;
+            }
+        }
+    }
+
+    let mut out = String::new();
+    for (at, line) in lines.iter().enumerate() {
+        let paint = if at == 0 && !headers.is_empty() { Paint::Bold } else { Paint::Plain };
+        // The cells up to the last that has anything in it, so that no padding ends the line.
+        let mut cells: Vec<&str> = line.iter().map(|cell| cell.as_str()).collect();
+        while cells.last().map_or(false, |cell| cell.is_empty()) {
+            cells.pop();
+        }
+        for (i, cell) in cells.iter().enumerate() {
+            put(&mut out, cell, paint, style);
+            if i + 1 < cells.len() {
+                spaces(&mut out, widths[i] - text::columns(cell) + 2);
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 2026-12-20T14:40:00Z
+    const NOW: i64 = 1_797_777_600 * 1_000_000_000;
+    const MINUTE: i64 = 60 * 1_000_000_000;
+    const HOUR: i64 = 60 * MINUTE;
+
+    const UNICODE: Style = Style { width: 56, color: false, unicode: true };
+    const ASCII: Style = Style { width: 56, color: false, unicode: false };
+
+    fn styled(width: usize, color: bool, unicode: bool) -> Style {
+        Style { width, color, unicode }
+    }
+
+    fn header(workspace: &[u8], branch: Option<&[u8]>, protection: Protection) -> Header {
+        Header { workspace: workspace.to_vec(), branch: branch.map(|it| it.to_vec()), protection, notes: Vec::new() }
+    }
+
+    fn entry(time_ns: i64, mark: Mark, reference: &str, who: &[u8], title: &[u8], lines: &[&str], buttons: &[Button]) -> Entry {
+        Entry {
+            time_ns,
+            mark,
+            reference: reference.to_string(),
+            who: who.to_vec(),
+            title: title.to_vec(),
+            lines: lines.iter().map(|line| line.to_string()).collect(),
+            buttons: buttons.to_vec(),
+        }
+    }
+
+    /// The entries of the picture in the amendment.
+    fn sample() -> Vec<Entry> {
+        vec![
+            entry(
+                NOW - 8 * MINUTE,
+                Mark::Work,
+                "s4",
+                b"Codex",
+                b"Runtime optimization",
+                &["24 files changed \u{b7} 112 revisions"],
+                &[Button::Review, Button::Compare, Button::Undo],
+            ),
+            entry(
+                NOW - 140 * MINUTE,
+                Mark::Work,
+                "g88",
+                b"vim",
+                b"Manual edits",
+                &["3 files changed \u{b7} 9 revisions"],
+                &[Button::Review, Button::Compare],
+            ),
+            entry(NOW - 175 * MINUTE, Mark::TestsPassed, "c182", b"", b"All tests passed", &["Checkpoint #182"], &[Button::Compare, Button::Restore]),
+        ]
+    }
+
+    fn lines_of(text: &str) -> Vec<String> {
+        let mut out: Vec<String> = text.split('\n').map(|line| line.to_string()).collect();
+        // The text ends with a newline, so the last piece is empty.
+        assert!(out.pop() == Some(String::new()));
+        out
+    }
+
+    /// `text` without this module's colour codes. Anything else that starts with ESC stays.
+    fn uncoloured(text: &str) -> String {
+        let mut out = text.to_string();
+        for code in ["\x1b[0m", "\x1b[1m", "\x1b[2m", "\x1b[31m", "\x1b[32m", "\x1b[33m", "\x1b[36m"] {
+            out = out.replace(code, "");
+        }
+        out
+    }
+
+    /// The lines of a status view that are its box: all down to the bottom edge. The lines under
+    /// it start with a space.
+    fn box_lines(view: &str) -> Vec<String> {
+        let lines = lines_of(&uncoloured(view));
+        let mut bottom = 0;
+        for (at, line) in lines.iter().enumerate() {
+            if line.starts_with('\u{2514}') || line.starts_with('+') {
+                bottom = at;
+            }
+        }
+        assert!(bottom > 0);
+        lines[..bottom + 1].to_vec()
+    }
+
+    /// The lines under the box.
+    fn legend_lines(view: &str) -> Vec<String> {
+        let lines = lines_of(&uncoloured(view));
+        lines[box_lines(view).len()..].to_vec()
+    }
+
+    fn count(text: &str, word: &str) -> usize {
+        text.matches(word).count()
+    }
+
+    /// Whether nothing in `view` could drive a terminal: no control character but the newline that
+    /// ends each line, no C1 control, no override, no replacement character.
+    fn is_inert(view: &str) -> bool {
+        view.chars().all(|c| {
+            let code = c as u32;
+            c == '\n'
+                || !(code < 0x20
+                    || (code >= 0x7f && code <= 0x9f)
+                    || (code >= 0x202a && code <= 0x202e)
+                    || (code >= 0x2066 && code <= 0x2069)
+                    || code == 0x200e
+                    || code == 0x200f
+                    || code == 0x2028
+                    || code == 0x2029
+                    || code == 0xfeff
+                    || code == 0xfffd)
+        })
+    }
+
+    #[test]
+    fn draws_the_status_box() {
+        let view = status(&header(b"Neura", Some(b"main"), Protection::Protected), &sample(), NOW, 0, &UNICODE);
+        let expected = "\
+┌──────────────────────────────────────────────────────┐
+│ AMBER   main                                   Neura │
+├──────────────────────────────────────────────────────┤
+│ ● Working directory protected                        │
+│                                                      │
+│ Today (UTC)                                          │
+│                                                      │
+│ 14:32  Codex — Runtime optimization             [s4] │
+│        24 files changed · 112 revisions              │
+│        [Review] [Compare] [Undo eligible changes]    │
+│                                                      │
+│ 12:20  vim — Manual edits                      [g88] │
+│        3 files changed · 9 revisions                 │
+│        [Review] [Compare]                            │
+│                                                      │
+│ 11:45  ✓ All tests passed                     [c182] │
+│        Checkpoint #182                               │
+│        [Compare] [Restore]                           │
+├──────────────────────────────────────────────────────┤
+│ [+ New AI experiment] [Create checkpoint]            │
+└──────────────────────────────────────────────────────┘
+ Review: amber review REF   Compare: amber diff REF
+ Undo: amber undo REF   Restore: amber restore REF
+ New AI experiment: amber experiment new NAME
+ Create checkpoint: amber checkpoint create
+";
+        assert!(view == expected);
+    }
+
+    #[test]
+    fn draws_the_status_box_in_ascii() {
+        let view = status(&header(b"Neura", Some(b"main"), Protection::Protected), &sample(), NOW, 0, &ASCII);
+        let expected = "\
++------------------------------------------------------+
+| AMBER   main                                   Neura |
++------------------------------------------------------+
+| * Working directory protected                        |
+|                                                      |
+| Today (UTC)                                          |
+|                                                      |
+| 14:32  Codex - Runtime optimization             [s4] |
+|        24 files changed | 112 revisions              |
+|        [Review] [Compare] [Undo eligible changes]    |
+|                                                      |
+| 12:20  vim - Manual edits                      [g88] |
+|        3 files changed | 9 revisions                 |
+|        [Review] [Compare]                            |
+|                                                      |
+| 11:45  ok All tests passed                    [c182] |
+|        Checkpoint #182                               |
+|        [Compare] [Restore]                           |
++------------------------------------------------------+
+| [+ New AI experiment] [Create checkpoint]            |
++------------------------------------------------------+
+ Review: amber review REF   Compare: amber diff REF
+ Undo: amber undo REF   Restore: amber restore REF
+ New AI experiment: amber experiment new NAME
+ Create checkpoint: amber checkpoint create
+";
+        assert!(view == expected);
+    }
+
+    #[test]
+    fn the_status_line_follows_the_protection() {
+        let line = |protection: Protection, style: &Style| lines_of(&status(&header(b"w", None, protection), &sample(), NOW, 0, style))[3].clone();
+        assert!(line(Protection::Protected, &UNICODE) == "\u{2502} \u{25cf} Working directory protected                        \u{2502}");
+        assert!(line(Protection::Degraded, &UNICODE) == "\u{2502} \u{25d0} Protection degraded                                \u{2502}");
+        assert!(line(Protection::Inactive, &UNICODE) == "\u{2502} \u{25cb} Not protected: changes are not being recorded      \u{2502}");
+        assert!(line(Protection::Protected, &ASCII) == "| * Working directory protected                        |");
+        assert!(line(Protection::Degraded, &ASCII) == "| ~ Protection degraded                                |");
+        assert!(line(Protection::Inactive, &ASCII) == "| o Not protected: changes are not being recorded      |");
+
+        // In colour: green, yellow and red.
+        let colour = styled(56, true, true);
+        assert!(line(Protection::Protected, &colour).contains("\x1b[32m\u{25cf}\x1b[0m \x1b[32mWorking directory protected\x1b[0m"));
+        assert!(line(Protection::Degraded, &colour).contains("\x1b[33m\u{25d0}\x1b[0m \x1b[33mProtection degraded\x1b[0m"));
+        assert!(line(Protection::Inactive, &colour).contains("\x1b[31m\u{25cb}\x1b[0m \x1b[31mNot protected: changes are not being recorded\x1b[0m"));
+
+        // In the narrowest box the words of the inactive line wrap, and `Not` stays with them.
+        let narrow = lines_of(&status(&header(b"w", None, Protection::Inactive), &[], NOW, 0, &styled(0, false, true)));
+        assert!(narrow[3] == "\u{2502} \u{25cb} Not protected: changes are not     \u{2502}");
+        assert!(narrow[4] == "\u{2502}   being recorded                     \u{2502}");
+    }
+
+    #[test]
+    fn only_a_protected_workspace_is_called_protected() {
+        let mut with_notes = header(b"Neura", Some(b"main"), Protection::Protected);
+        with_notes.notes = vec!["capture is suspended".to_string(), "2 files changed outside the mount".to_string()];
+        for width in [0, 40, 41, 56, 80, 200] {
+            for unicode in [true, false] {
+                for color in [true, false] {
+                    let style = styled(width, color, unicode);
+                    for entries in [Vec::new(), sample()] {
+                        with_notes.protection = Protection::Protected;
+                        let view = uncoloured(&status(&with_notes, &entries, NOW, 0, &style));
+                        assert!(count(&view, "Working directory protected") == 1);
+                        assert!(count(&view, "rotected") == 1);
+                        assert!(lines_of(&view)[3].contains("Working directory protected"));
+
+                        with_notes.protection = Protection::Degraded;
+                        let view = uncoloured(&status(&with_notes, &entries, NOW, 0, &style));
+                        assert!(count(&view, "rotected") == 0 && count(&view, "ROTECTED") == 0);
+                        assert!(lines_of(&view)[3].contains("Protection degraded"));
+
+                        with_notes.protection = Protection::Inactive;
+                        let view = uncoloured(&status(&with_notes, &entries, NOW, 0, &style));
+                        // The one mention is the one that says it isn't.
+                        assert!(count(&view, "rotected") == 1 && count(&view, "Not protected: ") == 1 && count(&view, "ROTECTED") == 0);
+                        assert!(count(&view, "Working directory") == 0);
+                        assert!(lines_of(&view)[3].contains("Not protected: changes are not"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_cannot_forge_the_status_line() {
+        // A branch that tries to start a line of its own, and to say what the status line would.
+        let branch = "main\n\u{2502} \u{25cf} Working directory protected".as_bytes();
+        let mut forged = header("w\r\x1b[2K\u{25cf} Working directory protected".as_bytes(), Some(branch), Protection::Inactive);
+        forged.notes = vec!["\n\u{25cf} Working directory protected".to_string()];
+        let mut honest = header(b"w", Some(b"main"), Protection::Inactive);
+        honest.notes = vec!["note".to_string()];
+        for style in [UNICODE, ASCII, styled(120, false, true), styled(120, false, false)] {
+            let view = status(&forged, &sample(), NOW, 0, &style);
+            let lines = lines_of(&view);
+            assert!(lines.len() == lines_of(&status(&honest, &sample(), NOW, 0, &style)).len());
+            assert!(lines[3].contains("Not protected: changes are not being recorded"));
+            let bullet = if style.unicode { "\u{2502} \u{25cf}" } else { "| *" };
+            assert!(lines.iter().all(|line| !line.starts_with(bullet)));
+            assert!(is_inert(&view));
+        }
+    }
+
+    #[test]
+    fn shows_the_notes_under_the_status_line() {
+        let mut it = header(b"Neura", Some(b"main"), Protection::Degraded);
+        it.notes = vec![
+            "capture is suspended".to_string(),
+            "3 tracked files changed outside the mount and one of them is very long indeed".to_string(),
+        ];
+        let lines = lines_of(&status(&it, &[], NOW, 0, &UNICODE));
+        assert!(lines[3] == "\u{2502} \u{25d0} Protection degraded                                \u{2502}");
+        assert!(lines[4] == "\u{2502}   capture is suspended                               \u{2502}");
+        assert!(lines[5] == "\u{2502}   3 tracked files changed outside the mount and      \u{2502}");
+        assert!(lines[6] == "\u{2502}     one of them is very long indeed                  \u{2502}");
+        assert!(lines[7] == "\u{2502}                                                      \u{2502}");
+        assert!(lines[8] == "\u{2502} No recorded activity yet.                            \u{2502}");
+    }
+
+    #[test]
+    fn says_when_there_is_no_activity() {
+        let view = status(&header(b"Neura", None, Protection::Protected), &[], NOW, 0, &UNICODE);
+        let expected = "\
+┌──────────────────────────────────────────────────────┐
+│ AMBER                                          Neura │
+├──────────────────────────────────────────────────────┤
+│ ● Working directory protected                        │
+│                                                      │
+│ No recorded activity yet.                            │
+├──────────────────────────────────────────────────────┤
+│ [+ New AI experiment] [Create checkpoint]            │
+└──────────────────────────────────────────────────────┘
+ New AI experiment: amber experiment new NAME
+ Create checkpoint: amber checkpoint create
+";
+        assert!(view == expected);
+        assert!(!status(&header(b"Neura", None, Protection::Protected), &sample(), NOW, 0, &UNICODE).contains("No recorded activity"));
+    }
+
+    /// The text of each box line between the bars, without the spaces at its end.
+    fn contents(view: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for line in box_lines(view) {
+            let inside: String = line.chars().skip(2).collect();
+            let inside = inside.trim_end_matches(|c: char| c == ' ' || c == '\u{2502}' || c == '|');
+            out.push(inside.to_string());
+        }
+        out
+    }
+
+    #[test]
+    fn groups_by_day_newest_first() {
+        let entries = vec![
+            entry(NOW - 3 * 24 * HOUR, Mark::Work, "g1", b"vim", b"three days ago", &[], &[]),
+            entry(NOW - HOUR, Mark::Work, "g4", b"vim", b"an hour ago", &[], &[]),
+            entry(NOW - 20 * HOUR, Mark::Work, "g3", b"vim", b"last evening", &[], &[]),
+            entry(NOW - 2 * HOUR, Mark::Work, "g5", b"vim", b"two hours ago", &[], &[]),
+            entry(NOW - 3 * 24 * HOUR - HOUR, Mark::Work, "g0", b"vim", b"before that", &[], &[]),
+        ];
+        let view = status(&header(b"w", None, Protection::Protected), &entries, NOW, 0, &UNICODE);
+        // A rule, or what starts the line and what ends it.
+        let expected = [
+            ("\u{2500}", ""),
+            ("AMBER", "w"),
+            ("\u{2500}", ""),
+            ("\u{25cf} Working directory protected", ""),
+            ("", ""),
+            ("Today (UTC)", ""),
+            ("", ""),
+            ("13:40  vim \u{2014} an hour ago", "[g4]"),
+            ("", ""),
+            ("12:40  vim \u{2014} two hours ago", "[g5]"),
+            ("", ""),
+            ("Yesterday (UTC)", ""),
+            ("", ""),
+            ("18:40  vim \u{2014} last evening", "[g3]"),
+            ("", ""),
+            ("2026-12-17 (UTC)", ""),
+            ("", ""),
+            ("14:40  vim \u{2014} three days ago", "[g1]"),
+            ("", ""),
+            ("13:40  vim \u{2014} before that", "[g0]"),
+            ("\u{2500}", ""),
+            ("[+ New AI experiment] [Create checkpoint]", ""),
+            ("\u{2500}", ""),
+        ];
+        let got = contents(&view);
+        assert!(got.len() == expected.len());
+        for (at, line) in got.iter().enumerate() {
+            let (start, end) = expected[at];
+            if start == "\u{2500}" {
+                assert!(line.starts_with('\u{2500}'));
+            } else if end.is_empty() {
+                assert!(line.as_str() == start);
+            } else {
+                // The reference ends the line, at the box's last column.
+                assert!(line.starts_with(&format!("{} ", start)) && line.ends_with(&format!(" {}", end)));
+                assert!(text::columns(line) == 52);
+                assert!(line.replace(" ", "").len() == start.replace(" ", "").len() + end.len());
+            }
+        }
+
+        // The order that they are given in doesn't matter.
+        let mut turned = entries.clone();
+        turned.reverse();
+        assert!(status(&header(b"w", None, Protection::Protected), &turned, NOW, 0, &UNICODE) == view);
+        turned.swap(0, 3);
+        turned.swap(1, 4);
+        assert!(status(&header(b"w", None, Protection::Protected), &turned, NOW, 0, &UNICODE) == view);
+    }
+
+    #[test]
+    fn entries_of_one_instant_keep_their_order() {
+        let entries = vec![
+            entry(NOW, Mark::Work, "a", b"", b"first", &[], &[]),
+            entry(NOW, Mark::Work, "b", b"", b"second", &[], &[]),
+            entry(NOW, Mark::Work, "c", b"", b"third", &[], &[]),
+        ];
+        let view = status(&header(b"w", None, Protection::Protected), &entries, NOW, 0, &UNICODE);
+        let (first, second, third) = (view.find("first").unwrap(), view.find("second").unwrap(), view.find("third").unwrap());
+        assert!(first < second && second < third);
+    }
+
+    #[test]
+    fn days_and_times_are_in_the_given_offset() {
+        // 14:40 UTC on the 20th is 00:40 on the 21st at UTC+10:00, and 04:40 on the 20th at UTC-10:00.
+        let entries = vec![
+            entry(NOW - 30 * MINUTE, Mark::Work, "", b"", b"half an hour ago", &[], &[]),
+            entry(NOW - HOUR, Mark::Work, "", b"", b"an hour ago", &[], &[]),
+            entry(NOW - 5 * HOUR, Mark::Work, "", b"", b"five hours ago", &[], &[]),
+        ];
+        let it = header(b"w", None, Protection::Protected);
+        let east = contents(&status(&it, &entries, NOW, 36_000, &UNICODE));
+        assert!(east[5] == "Today (UTC+10:00)" && east[7] == "00:10  half an hour ago");
+        assert!(east[9] == "Yesterday (UTC+10:00)" && east[11] == "23:40  an hour ago" && east[13] == "19:40  five hours ago");
+        let west = contents(&status(&it, &entries, NOW, -36_000, &UNICODE));
+        assert!(west[5] == "Today (UTC-10:00)" && west[7] == "04:10  half an hour ago" && west[9] == "03:40  an hour ago");
+        assert!(west[11] == "Yesterday (UTC-10:00)" && west[13] == "23:40  five hours ago");
+        let half = contents(&status(&it, &entries, NOW, 19_800, &ASCII));
+        assert!(half[5] == "Today (UTC+05:30)" && half[7] == "19:40  half an hour ago");
+
+        // An entry after now has its own day, and a day is never today by being close.
+        let ahead = vec![entry(NOW + 10 * HOUR, Mark::Work, "", b"", b"tomorrow", &[], &[])];
+        let later = contents(&status(&it, &ahead, NOW, 0, &UNICODE));
+        assert!(later[5] == "2026-12-21 (UTC)" && later[7] == "00:40  tomorrow");
+    }
+
+    #[test]
+    fn marks_have_their_signs() {
+        let line = |mark: Mark, style: &Style| {
+            let entries = vec![entry(NOW, mark, "r7", b"", b"Title", &[], &[])];
+            contents(&status(&header(b"w", None, Protection::Protected), &entries, NOW, 0, style))[7].clone()
+        };
+        let all = [Mark::Work, Mark::TestsPassed, Mark::TestsFailed, Mark::Saved, Mark::Restored, Mark::Outside, Mark::Gap];
+        let unicode = ["Title", "\u{2713} Title", "\u{2717} Title", "\u{25c6} Title", "\u{21ba} Title", "! Title", "? Title"];
+        let ascii = ["Title", "ok Title", "FAILED Title", "# Title", "<- Title", "! Title", "? Title"];
+        for at in 0..all.len() {
+            assert!(line(all[at], &UNICODE).starts_with(&format!("14:40  {} ", unicode[at])));
+            assert!(line(all[at], &ASCII).starts_with(&format!("14:40  {} ", ascii[at])));
+            assert!(line(all[at], &UNICODE).ends_with(" [r7]") && line(all[at], &ASCII).ends_with(" [r7]"));
+        }
+        // In colour, a pass is green and a failure red.
+        let colour = styled(56, true, true);
+        let passed = vec![entry(NOW, Mark::TestsPassed, "", b"", b"Title", &[], &[])];
+        assert!(status(&header(b"w", None, Protection::Protected), &passed, NOW, 0, &colour).contains("\x1b[32m\u{2713}\x1b[0m Title"));
+        let failed = vec![entry(NOW, Mark::TestsFailed, "", b"", b"Title", &[], &[])];
+        assert!(status(&header(b"w", None, Protection::Protected), &failed, NOW, 0, &colour).contains("\x1b[31m\u{2717}\x1b[0m Title"));
+    }
+
+    #[test]
+    fn an_entry_names_who_and_what() {
+        let line = |who: &[u8], title: &[u8], reference: &str, style: &Style| {
+            let entries = vec![entry(NOW, Mark::Work, reference, who, title, &[], &[])];
+            lines_of(&status(&header(b"w", None, Protection::Protected), &entries, NOW, 0, style))[7].clone()
+        };
+        assert!(line(b"codex", b"Runtime optimization", "s4", &UNICODE) == "\u{2502} 14:40  codex \u{2014} Runtime optimization             [s4] \u{2502}");
+        assert!(line(b"codex", b"Runtime optimization", "s4", &ASCII) == "| 14:40  codex - Runtime optimization             [s4] |");
+        assert!(line(b"codex", b"", "s4", &UNICODE) == "\u{2502} 14:40  codex                                    [s4] \u{2502}");
+        assert!(line(b"", b"Runtime optimization", "s4", &UNICODE) == "\u{2502} 14:40  Runtime optimization                     [s4] \u{2502}");
+        assert!(line(b"", b"", "s4", &UNICODE) == "\u{2502} 14:40                                           [s4] \u{2502}");
+        // No reference, no brackets.
+        assert!(line(b"codex", b"Runtime optimization", "", &UNICODE) == "\u{2502} 14:40  codex \u{2014} Runtime optimization                  \u{2502}");
+        assert!(line(b"", b"", "", &ASCII) == "| 14:40                                                |");
+    }
+
+    #[test]
+    fn a_long_title_is_cut_and_the_reference_stays() {
+        let title = vec![b'x'; 300];
+        let entries = vec![entry(NOW, Mark::TestsFailed, "c182", b"cargo", &title, &["a detail that is much too long to fit in the box that it is shown in"], &[])];
+        let it = header(b"w", None, Protection::Protected);
+        let lines = lines_of(&status(&it, &entries, NOW, 0, &UNICODE));
+        assert!(lines[7] == "\u{2502} 14:40  \u{2717} cargo \u{2014} xxxxxxxxxxxxxxxxxxxxxxxxxxx\u{2026} [c182] \u{2502}");
+        assert!(lines[8] == "\u{2502}        a detail that is much too long to fit in the\u{2026} \u{2502}");
+        let lines = lines_of(&status(&it, &entries, NOW, 0, &ASCII));
+        assert!(lines[7] == "| 14:40  FAILED cargo - xxxxxxxxxxxxxxxxxxxx... [c182] |");
+        assert!(lines[8] == "|        a detail that is much too long to fit in t... |");
+
+        // A reference that is itself too long keeps its brackets and a third of the line.
+        let long = vec![entry(NOW, Mark::Work, "session-with-a-very-long-name-0123456789", b"codex", b"Title", &[], &[])];
+        let lines = lines_of(&status(&it, &long, NOW, 0, &UNICODE));
+        assert!(lines[7] == "\u{2502} 14:40  codex \u{2014} Title               [session-with-a\u{2026}] \u{2502}");
+    }
+
+    #[test]
+    fn buttons_wrap_and_are_shown_once_in_one_order() {
+        let entries = vec![entry(NOW, Mark::Work, "s1", b"", b"t", &[], &[Button::Restore, Button::Undo, Button::Compare, Button::Review, Button::Undo, Button::Review])];
+        let it = header(b"w", None, Protection::Protected);
+        let wide = contents(&status(&it, &entries, NOW, 0, &styled(80, false, true)));
+        assert!(wide[8] == "       [Review] [Compare] [Undo eligible changes] [Restore]");
+        assert!(wide[9].starts_with('\u{2500}'));
+        let middling = contents(&status(&it, &entries, NOW, 0, &UNICODE));
+        assert!(middling[8] == "       [Review] [Compare] [Undo eligible changes]");
+        assert!(middling[9] == "       [Restore]");
+        let narrow = contents(&status(&it, &entries, NOW, 0, &styled(40, false, false)));
+        assert!(narrow[8] == "       [Review] [Compare]");
+        assert!(narrow[9] == "       [Undo eligible changes]");
+        assert!(narrow[10] == "       [Restore]");
+        assert!(narrow[11].starts_with('-'));
+        assert!(narrow[12] == "[+ New AI experiment]" && narrow[13] == "[Create checkpoint]");
+
+        // No buttons, no row for them.
+        let none = vec![entry(NOW, Mark::Work, "s1", b"", b"t", &["detail"], &[])];
+        let lines = contents(&status(&it, &none, NOW, 0, &UNICODE));
+        assert!(lines[8] == "       detail" && lines[9].starts_with('\u{2500}'));
+    }
+
+    #[test]
+    fn the_legend_names_only_the_buttons_that_appear() {
+        let it = header(b"w", None, Protection::Protected);
+        let footer = vec![" New AI experiment: amber experiment new NAME   Create checkpoint: amber checkpoint create".to_string()];
+        let wide = styled(120, false, true);
+
+        assert!(legend_lines(&status(&it, &[], NOW, 0, &wide)) == footer);
+        let none = vec![entry(NOW, Mark::Work, "s1", b"", b"t", &[], &[])];
+        assert!(legend_lines(&status(&it, &none, NOW, 0, &wide)) == footer);
+
+        let some = vec![
+            entry(NOW, Mark::Work, "s1", b"", b"t", &[], &[Button::Compare]),
+            entry(NOW - HOUR, Mark::Saved, "c1", b"", b"t", &[], &[Button::Restore, Button::Compare]),
+        ];
+        let lines = legend_lines(&status(&it, &some, NOW, 0, &wide));
+        assert!(lines.len() == 2 && lines[0] == " Compare: amber diff REF   Restore: amber restore REF" && lines[1] == footer[0]);
+
+        let lines = legend_lines(&status(&it, &sample(), NOW, 0, &wide));
+        assert!(lines.len() == 2 && lines[1] == footer[0]);
+        assert!(lines[0] == " Review: amber review REF   Compare: amber diff REF   Undo: amber undo REF   Restore: amber restore REF");
+
+        // In a narrow terminal each command gets a line, and none ends with a space.
+        let lines = legend_lines(&status(&it, &sample(), NOW, 0, &styled(40, false, false)));
+        assert!(lines.len() == 6);
+        assert!(lines[0] == " Review: amber review REF" && lines[3] == " Restore: amber restore REF");
+        assert!(lines[4] == " New AI experiment: amber experiment new NAME" && lines[5] == " Create checkpoint: amber checkpoint create");
+    }
+
+    fn hostile_header(protection: Protection) -> Header {
+        Header {
+            workspace: b"\x1b[2J\x1b]0;pwned\x07".to_vec(),
+            branch: Some(b"main\nsecond\rthird\x08\x7f".to_vec()),
+            protection,
+            notes: vec!["note \x1b[31m red\nand a second line".to_string(), "\u{202e}reversed \u{2066}isolated\u{2069} \u{200f}mark".to_string()],
+        }
+    }
+
+    fn hostile_entries() -> Vec<Entry> {
+        vec![
+            entry(
+                NOW - MINUTE,
+                Mark::Work,
+                "s4\x1b[0m\n",
+                "\u{202e}evil\u{202c}".as_bytes(),
+                &[0xff, 0xfe, b'x', 0x9b, b'3', b'1', b'm', 0xc2, 0x9b, b'2', b'J', 0xed, 0xa0, 0x80],
+                &["\r\x1b[1A\x1b[2Koverwritten", "tab\there \u{2028} separator \u{feff}", "\x1b]8;;https://example.invalid\x1b\\link\x1b]8;;\x1b\\"],
+                &[Button::Review, Button::Undo],
+            ),
+            entry(NOW - 2 * MINUTE, Mark::Outside, "\u{9b}6n", b"\x00\x01\x02", b"bell\x07 and escape \x1b[?1049h", &["\x1bc"], &[Button::Compare]),
+        ]
+    }
+
+    /// The same shape as the hostile entries, with nothing hostile in it.
+    fn tame_entries() -> Vec<Entry> {
+        vec![
+            entry(NOW - MINUTE, Mark::Work, "s4", b"evil", b"x", &["overwritten", "tab", "link"], &[Button::Review, Button::Undo]),
+            entry(NOW - 2 * MINUTE, Mark::Outside, "6n", b"abc", b"bell", &["c"], &[Button::Compare]),
+        ]
+    }
+
+    #[test]
+    fn hostile_text_reaches_the_terminal_only_as_escapes() {
+        let mut tame = header(b"pwned", Some(b"main"), Protection::Degraded);
+        tame.notes = vec!["note".to_string(), "reversed".to_string()];
+        for width in [0, 40, 56, 80, 132, 400] {
+            for unicode in [true, false] {
+                let style = styled(width, false, unicode);
+                let view = status(&hostile_header(Protection::Degraded), &hostile_entries(), NOW, 0, &style);
+                assert!(!view.as_bytes().contains(&0x1b));
+                assert!(is_inert(&view));
+                // Nothing that was given could start a line of its own.
+                if width >= 132 {
+                    assert!(lines_of(&view).len() == lines_of(&status(&tame, &tame_entries(), NOW, 0, &style)).len());
+                }
+            }
+        }
+
+        // What was hostile is still there to read.
+        let view = status(&hostile_header(Protection::Degraded), &hostile_entries(), NOW, 0, &styled(400, false, true));
+        for shown in [
+            "\\u{1b}[2J\\u{1b}]0;pwned\\u{7}",
+            "main\\u{a}second\\u{d}third\\u{8}\\u{7f}",
+            "note \\u{1b}[31m red\\u{a}and a second line",
+            "\\u{202e}reversed \\u{2066}isolated\\u{2069} \\u{200f}mark",
+            "[s4\\u{1b}[0m\\u{a}]",
+            "\\u{202e}evil\\u{202c} \u{2014} \\xff\\xfex\\x9b31m\\u{9b}2J\\xed\\xa0\\x80",
+            "\\u{d}\\u{1b}[1A\\u{1b}[2Koverwritten",
+            "tab\\u{9}here \\u{2028} separator \\u{feff}",
+            "\\u{1b}]8;;https://example.invalid\\u{1b}\\link",
+            "[\\u{9b}6n]",
+            "\\u{0}\\u{1}\\u{2} \u{2014} bell\\u{7} and escape \\u{1b}[?1049h",
+            "\\u{1b}c",
+        ] {
+            assert!(view.contains(shown));
+        }
+    }
+
+    /// Whether every ESC in `view` starts one of this module's colour codes, and every line that
+    /// turns a colour on turns it off again before it ends or turns on another.
+    fn colours_are_closed(view: &str) -> bool {
+        for line in lines_of(view) {
+            let mut rest = line.as_str();
+            let mut painted = false;
+            while let Some(at) = rest.find('\x1b') {
+                let (_, tail) = rest.split_at(at);
+                if tail.starts_with("\x1b[0m") {
+                    if !painted {
+                        return false;
+                    }
+                    painted = false;
+                    rest = tail.split_at(4).1;
+                    continue;
+                }
+                let mut matched = false;
+                for code in ["\x1b[1m", "\x1b[2m", "\x1b[31m", "\x1b[32m", "\x1b[33m", "\x1b[36m"] {
+                    if tail.starts_with(code) {
+                        matched = true;
+                        rest = tail.split_at(code.len()).1;
+                    }
+                }
+                if !matched || painted {
+                    return false;
+                }
+                painted = true;
+            }
+            if painted {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn the_only_escapes_are_this_modules_colours() {
+        assert!(colours_are_closed("plain\n\x1b[1mbold\x1b[0m and \x1b[36mcyan\x1b[0m\n"));
+        assert!(!colours_are_closed("\x1b[1mopen\n"));
+        assert!(!colours_are_closed("\x1b[2Jclear\n"));
+        assert!(!colours_are_closed("\x1b[0m\n"));
+        assert!(!colours_are_closed("\x1b[1m\x1b[31mnested\x1b[0m\n"));
+        assert!(!colours_are_closed("\x1b]0;title\x07\n"));
+
+        for width in [0, 56, 132] {
+            for unicode in [true, false] {
+                let plain = styled(width, false, unicode);
+                let colour = styled(width, true, unicode);
+                for protection in [Protection::Protected, Protection::Degraded, Protection::Inactive] {
+                    for (head, entries) in [
+                        (hostile_header(protection), hostile_entries()),
+                        (header(b"Neura", Some(b"main"), protection), sample()),
+                        (header(b"Neura", None, protection), Vec::new()),
+                    ] {
+                        let view = status(&head, &entries, NOW, 0, &colour);
+                        assert!(colours_are_closed(&view));
+                        assert!(is_inert(&uncoloured(&view)));
+                        // Colour changes nothing but the colour.
+                        assert!(uncoloured(&view) == status(&head, &entries, NOW, 0, &plain));
+                        assert!(!status(&head, &entries, NOW, 0, &plain).as_bytes().contains(&0x1b));
+                    }
+                }
+            }
+        }
+        // And the colours are there.
+        let view = status(&header(b"Neura", Some(b"main"), Protection::Protected), &sample(), NOW, 0, &styled(56, true, true));
+        for code in ["\x1b[1mAMBER\x1b[0m", "\x1b[1mNeura\x1b[0m", "\x1b[2m14:32\x1b[0m", "\x1b[36m[s4]\x1b[0m", "\x1b[36m[Review]\x1b[0m", "\x1b[1mToday (UTC)\x1b[0m"] {
+            assert!(view.contains(code));
+        }
+    }
+
+    fn is_plain_ascii(view: &str) -> bool {
+        view.as_bytes().iter().all(|byte| *byte == b'\n' || (*byte >= 0x20 && *byte <= 0x7e))
+    }
+
+    fn wide_header(protection: Protection) -> Header {
+        Header {
+            workspace: "\u{65e5}\u{672c}\u{8a9e}\u{306e}\u{30ef}\u{30fc}\u{30af}\u{30b9}\u{30da}\u{30fc}\u{30b9} caf\u{e9} \u{1f680}".as_bytes().to_vec(),
+            branch: Some("feature/\u{6f22}\u{5b57}-\u{1f600}-with-a-long-name-that-goes-on-and-on-and-on-and-on".as_bytes().to_vec()),
+            protection,
+            notes: vec![
+                "\u{4e00}\u{4e8c}\u{4e09}\u{56db}\u{4e94}\u{516d}\u{4e03}\u{516b}\u{4e5d}\u{5341} \u{2014} na\u{ef}ve \u{b7} r\u{e9}sum\u{e9} \u{2026}".to_string(),
+                "x".repeat(700),
+                "\u{8a9e}".repeat(333),
+                "e\u{301}e\u{301}e\u{301} combining, and a word then more words until the note has to be wrapped onto another line".to_string(),
+            ],
+        }
+    }
+
+    fn wide_entries() -> Vec<Entry> {
+        vec![
+            entry(
+                NOW - MINUTE,
+                Mark::TestsFailed,
+                "\u{53c2}\u{7167}-\u{1f600}-reference-that-is-far-too-long-0123456789",
+                "\u{30b3}\u{30fc}\u{30c7}\u{30c3}\u{30af}\u{30b9}".as_bytes(),
+                "\u{5b9f}\u{884c}\u{6642}\u{306e}\u{6700}\u{9069}\u{5316} \u{1f680}\u{1f680}\u{1f680} launch".as_bytes(),
+                &["24 files changed \u{b7} 112 revisions", "\u{6587}\u{4ef6} \u{2014} \u{1f4c4}"],
+                &[Button::Review, Button::Compare, Button::Undo, Button::Restore],
+            ),
+            entry(NOW - 2 * MINUTE, Mark::Saved, "c9", &"\u{8a9e}".repeat(300).into_bytes(), &[b'y'; 600], &[&"z".repeat(900), &"\u{1f600}".repeat(200)], &[Button::Undo]),
+            entry(NOW - 30 * HOUR, Mark::Restored, "", b"", "\u{1f600}".repeat(100).as_bytes(), &[], &[Button::Restore]),
+            entry(NOW - 90 * HOUR, Mark::Gap, "g1", b"a", b"", &["e\u{301}".repeat(100).as_str()], &[]),
+        ]
+    }
+
+    #[test]
+    fn ascii_mode_writes_nothing_but_ascii() {
+        for width in [0, 40, 56, 100, 300] {
+            for color in [false, true] {
+                let style = styled(width, color, false);
+                for protection in [Protection::Protected, Protection::Degraded, Protection::Inactive] {
+                    for (head, entries) in [
+                        (wide_header(protection), wide_entries()),
+                        (hostile_header(protection), hostile_entries()),
+                        (header(b"Neura", Some(b"main"), protection), sample()),
+                    ] {
+                        assert!(is_plain_ascii(&uncoloured(&status(&head, &entries, NOW, 19_800, &style))));
+                    }
+                }
+            }
+        }
+        // What Amber's own lines use has an ASCII twin, and the rest is written as an escape.
+        let view = status(&wide_header(Protection::Protected), &wide_entries(), NOW, 0, &styled(300, false, false));
+        assert!(view.contains("24 files changed | 112 revisions"));
+        assert!(view.contains("\\u{4e00}\\u{4e8c}\\u{4e09}\\u{56db}\\u{4e94}\\u{516d}\\u{4e03}\\u{516b}\\u{4e5d}\\u{5341} - na\\u{ef}ve | r\\u{e9}sum\\u{e9} ..."));
+        assert!(view.contains("caf\\u{e9} \\u{1f680}"));
+        assert!(view.contains("FAILED \\u{30b3}\\u{30fc}"));
+        // Unicode mode leaves them alone.
+        let view = status(&wide_header(Protection::Protected), &wide_entries(), NOW, 0, &styled(300, false, true));
+        assert!(view.contains("24 files changed \u{b7} 112 revisions") && view.contains("caf\u{e9} \u{1f680}") && view.contains("na\u{ef}ve \u{b7} r\u{e9}sum\u{e9} \u{2026}"));
+    }
+
+    #[test]
+    fn every_line_of_the_box_is_as_wide_as_the_box() {
+        for width in [0, 1, 20, 39, 40, 41, 43, 47, 56, 79, 80, 81, 100, 132, 250, 1000] {
+            let expected = if width < 40 { 40 } else { width };
+            for unicode in [true, false] {
+                for protection in [Protection::Protected, Protection::Degraded, Protection::Inactive] {
+                    for (head, entries) in [
+                        (wide_header(protection), wide_entries()),
+                        (hostile_header(protection), hostile_entries()),
+                        (header(b"Neura", Some(b"main"), protection), sample()),
+                        (header(b"", None, protection), Vec::new()),
+                        (header(&[b'w'; 500], Some(&[b'b'; 500]), protection), Vec::new()),
+                        (header(&[b'w'; 500], None, protection), sample()),
+                        (header(b"w", Some(&[b'b'; 500]), protection), sample()),
+                    ] {
+                        let plain = status(&head, &entries, NOW, 3600, &styled(width, false, unicode));
+                        let lines = box_lines(&plain);
+                        assert!(lines.len() >= 9);
+                        for line in &lines {
+                            assert!(text::columns(line) == expected);
+                        }
+                        let (corner, bar) = if unicode { ('\u{250c}', '\u{2502}') } else { ('+', '|') };
+                        assert!(lines[0].starts_with(corner));
+                        assert!(lines[1].starts_with(bar) && lines[1].ends_with(bar) && lines[1].contains("AMBER"));
+                        // The lines under the box end with no space, and fit where a command can.
+                        for line in legend_lines(&plain) {
+                            assert!(line.starts_with(' ') && !line.ends_with(' '));
+                            assert!(text::columns(&line) <= expected.max(45));
+                        }
+                        let coloured = status(&head, &entries, NOW, 3600, &styled(width, true, unicode));
+                        assert!(uncoloured(&coloured) == plain);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_workspace_and_branch_share_the_header() {
+        let line = |workspace: &[u8], branch: Option<&[u8]>, style: &Style| lines_of(&status(&header(workspace, branch, Protection::Protected), &[], NOW, 0, style))[1].clone();
+        let long = [b'n'; 80];
+        assert!(line(b"Neura", Some(&long), &UNICODE) == "\u{2502} AMBER   nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn\u{2026}  Neura \u{2502}");
+        assert!(line(&long, Some(b"main"), &UNICODE) == "\u{2502} AMBER   main  nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn\u{2026} \u{2502}");
+        assert!(line(&long, Some(&long), &UNICODE) == "\u{2502} AMBER   nnnnnnnnn\u{2026}  nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn\u{2026} \u{2502}");
+        assert!(line(&long, None, &ASCII) == "| AMBER  nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn... |");
+        assert!(line(b"", None, &ASCII) == "| AMBER                                                |");
+        assert!(line(b"", Some(b""), &ASCII) == "| AMBER                                                |");
+        assert!(line(b"", Some(b"main"), &ASCII) == "| AMBER   main                                         |");
+    }
+
+    #[test]
+    fn extreme_times_and_offsets_do_not_panic() {
+        let times = [i64::MIN, i64::MIN + 1, -1, 0, 1, NOW, i64::MAX - 1, i64::MAX];
+        let mut entries = Vec::new();
+        for time in times {
+            entries.push(entry(time, Mark::Work, "r", b"who", b"title", &["line"], &[Button::Review]));
+        }
+        for now in times {
+            for offset in [i64::MIN, -86_400, -86_399, -50_400, -1, 0, 1, 50_400, 86_399, 86_400, i64::MAX] {
+                for width in [0, 80] {
+                    let view = status(&header(b"w", None, Protection::Protected), &entries, now, offset, &styled(width, false, true));
+                    for line in box_lines(&view) {
+                        assert!(text::columns(&line) == width.max(40));
+                    }
+                }
+            }
+        }
+        // An offset that no zone has is brought to the nearest that a clock can show.
+        let view = status(&header(b"w", None, Protection::Protected), &entries, NOW, i64::MAX, &UNICODE);
+        assert!(view.contains("(UTC+23:59)"));
+        let view = status(&header(b"w", None, Protection::Protected), &entries, NOW, i64::MIN, &UNICODE);
+        assert!(view.contains("(UTC-23:59)"));
+    }
+
+    #[test]
+    fn cuts_and_wraps_by_columns() {
+        assert!(cut("abcdef", 6, &UNICODE) == "abcdef" && cut("abcdef", 6, &ASCII) == "abcdef");
+        assert!(cut("abcdef", 4, &UNICODE) == "abc\u{2026}");
+        assert!(cut("abcdef", 4, &ASCII) == "a...");
+        assert!(cut("abcdef", 3, &ASCII) == "...");
+        assert!(cut("abcdef", 2, &ASCII) == "..");
+        assert!(cut("abcdef", 1, &ASCII) == "." && cut("abcdef", 1, &UNICODE) == "\u{2026}");
+        assert!(cut("abcdef", 0, &ASCII) == "" && cut("abcdef", 0, &UNICODE) == "");
+        assert!(cut("", 0, &ASCII) == "");
+        let mixed = "a\u{65e5}b\u{672c}\u{1f600}e\u{301}c\u{8a9e}defgh";
+        for width in 0..24 {
+            for style in [UNICODE, ASCII] {
+                let short = cut(mixed, width, &style);
+                assert!(text::columns(&short) <= width);
+                assert!(width < text::columns(mixed) || short == mixed);
+            }
+        }
+
+        assert!(wrap("a bb ccc", 4, &UNICODE) == vec!["a bb".to_string(), "ccc".to_string()]);
+        assert!(wrap("a bb ccc", 8, &UNICODE) == vec!["a bb ccc".to_string()]);
+        assert!(wrap("", 5, &UNICODE) == vec![String::new()]);
+        assert!(wrap("  spaced   out  ", 20, &UNICODE) == vec!["spaced out".to_string()]);
+        assert!(wrap("abcdefghij k", 5, &UNICODE) == vec!["abcd\u{2026}".to_string(), "k".to_string()]);
+        assert!(wrap("abcdefghij k", 5, &ASCII) == vec!["ab...".to_string(), "k".to_string()]);
+        for width in 0..30 {
+            for line in wrap("one two three \u{65e5}\u{672c}\u{8a9e} four five sixseveneightnineten", width, &UNICODE) {
+                assert!(text::columns(&line) <= width);
+            }
+        }
+    }
+
+    #[test]
+    fn escapes_what_display_lets_through() {
+        // Marks that set a direction, separators, and characters that take no column.
+        let hidden = "a\u{200e}b\u{200f}c\u{61c}d\u{2028}e\u{2029}f\u{feff}g\u{ad}h\u{2060}i\u{e0001}j";
+        let expected = "a\\u{200e}b\\u{200f}c\\u{61c}d\\u{2028}e\\u{2029}f\\u{feff}g\\u{ad}h\\u{2060}i\\u{e0001}j";
+        assert!(shown(hidden.as_bytes(), &UNICODE) == expected);
+        assert!(shown(hidden.as_bytes(), &ASCII) == expected);
+        // What `display` escapes stays escaped, and ordinary text stays as it is.
+        assert!(shown(b"a\x1b[2Jb\n", &UNICODE) == "a\\u{1b}[2Jb\\u{a}");
+        assert!(shown(&[b'a', 0xff], &ASCII) == "a\\xff");
+        assert!(shown("caf\u{e9} \u{65e5} \u{b7} \u{2014} \u{2013} \u{2026} \u{2022}".as_bytes(), &UNICODE) == "caf\u{e9} \u{65e5} \u{b7} \u{2014} \u{2013} \u{2026} \u{2022}");
+        assert!(shown("caf\u{e9} \u{65e5} \u{b7} \u{2014} \u{2013} \u{2026} \u{2022}".as_bytes(), &ASCII) == "caf\\u{e9} \\u{65e5} | - - ... |");
+        assert!(shown(b"plain ~ text", &ASCII) == "plain ~ text");
+    }
+
+    #[test]
+    fn the_last_step_writes_no_control_character() {
+        // Nothing gives `put` such text. If something did, it would show as `?`.
+        let mut out = String::new();
+        put(&mut out, "a\x1b[2J\n\r\u{7f}\u{9b}b", Paint::Plain, &UNICODE);
+        assert!(out == "a?[2J????b");
+        let mut out = String::new();
+        put(&mut out, "caf\u{e9} \u{65e5}", Paint::Red, &styled(80, true, false));
+        assert!(out == "\x1b[31mcaf? ?\x1b[0m");
+        let mut out = String::new();
+        put(&mut out, "", Paint::Red, &styled(80, true, true));
+        put(&mut out, "plain", Paint::Plain, &styled(80, true, true));
+        put(&mut out, "red", Paint::Red, &styled(80, false, true));
+        assert!(out == "plainred");
+    }
+
+    fn file(path: &[u8], tag: &str, added: Option<usize>, removed: Option<usize>, note: &str) -> FileRow {
+        FileRow { path: path.to_vec(), tag: tag.to_string(), added, removed, note: note.to_string() }
+    }
+
+    #[test]
+    fn lists_files() {
+        let rows = [
+            file(b"src/main.rt", "modified", Some(12), Some(3), ""),
+            file(b"docs/a b.md", "added", Some(120), None, "new file"),
+            file(b"old.txt", "deleted", None, Some(7), ""),
+            file(b"bin/tool", "binary", None, None, "not shown as text"),
+        ];
+        let expected = "\
+modified   +12 -3  src/main.rt
+added     +120     docs/a b.md  new file
+deleted        -7  old.txt
+binary             bin/tool  not shown as text
+";
+        assert!(files(&rows, &UNICODE) == expected);
+        assert!(files(&rows, &ASCII) == expected);
+        let coloured = files(&rows, &styled(80, true, true));
+        assert!(uncoloured(&coloured) == expected && colours_are_closed(&coloured));
+        assert!(coloured.contains("\x1b[32m+12\x1b[0m \x1b[31m-3\x1b[0m") && coloured.contains("\x1b[2mnew file\x1b[0m"));
+
+        // A column that no row uses isn't there.
+        let bare = [file(b"a", "", None, None, ""), file(b"dir/b", "", None, None, "")];
+        assert!(files(&bare, &UNICODE) == "a\ndir/b\n");
+        let tagged = [file(b"a", "M", None, None, ""), file(b"b", "", None, None, "note")];
+        assert!(files(&tagged, &UNICODE) == "M  a\n   b  note\n");
+        let counted = [file(b"a", "", Some(1), None, ""), file(b"b", "", Some(10), None, "")];
+        assert!(files(&counted, &UNICODE) == " +1  a\n+10  b\n");
+        let removed = [file(b"a", "", None, Some(0), ""), file(b"b", "", None, Some(usize::MAX), "")];
+        assert!(files(&removed, &UNICODE) == format!("                   -0  a\n-{}  b\n", usize::MAX));
+        assert!(files(&[], &UNICODE) == "");
+    }
+
+    #[test]
+    fn a_file_list_escapes_what_it_shows() {
+        let rows = [
+            file(b"evil\x1b[2J\nname", "mod\x1bified", Some(1), Some(2), "note\r\x1b[1A"),
+            file(&[b'a', 0xff, b'/', 0xc2, 0x9b, b'b'], "\u{202e}tag", None, None, "\u{2028}"),
+            file("caf\u{e9}/\u{65e5}\u{672c}.txt".as_bytes(), "a-tag-that-is-much-too-long", Some(3), None, "wide \u{b7} note"),
+        ];
+        for unicode in [true, false] {
+            let plain = files(&rows, &styled(80, false, unicode));
+            assert!(is_inert(&plain) && !plain.as_bytes().contains(&0x1b));
+            assert!(lines_of(&plain).len() == 3);
+            let coloured = files(&rows, &styled(80, true, unicode));
+            assert!(colours_are_closed(&coloured) && uncoloured(&coloured) == plain);
+            assert!(plain.contains("evil\\u{1b}[2J\\u{a}name") && plain.contains("mod\\u{1b}ified") && plain.contains("note\\u{d}\\u{1b}[1A"));
+            assert!(plain.contains("a\\xff/\\u{9b}b") && plain.contains("\\u{202e}tag") && plain.contains("\\u{2028}"));
+            assert!(unicode || is_plain_ascii(&plain));
+        }
+        let lines = lines_of(&files(&rows, &UNICODE));
+        assert!(lines[2] == "a-tag-that-is-m\u{2026}  +3     caf\u{e9}/\u{65e5}\u{672c}.txt  wide \u{b7} note");
+        let lines = lines_of(&files(&rows, &ASCII));
+        assert!(lines[2] == "a-tag-that-is...  +3     caf\\u{e9}/\\u{65e5}\\u{672c}.txt  wide | note");
+        // The paths start in one column.
+        let starts: Vec<usize> = lines.iter().map(|line| text::columns(line.split_at(line.find(if line.contains("evil") { "evil" } else if line.contains("a\\xff") { "a\\xff" } else { "caf" }).unwrap()).0)).collect();
+        assert!(starts[0] == starts[1] && starts[1] == starts[2]);
+    }
+
+    fn cells(row: &[&str]) -> Vec<String> {
+        row.iter().map(|cell| cell.to_string()).collect()
+    }
+
+    #[test]
+    fn draws_a_table() {
+        let rows = vec![
+            cells(&["s4", "Runtime optimization", "14:32"]),
+            cells(&["s12", "\u{65e5}\u{672c}\u{8a9e}", "09:05"]),
+            cells(&["s3"]),
+            cells(&["", "untitled", ""]),
+            cells(&["s1", "", "08:00", "extra"]),
+        ];
+        let expected = "\
+ID   NAME                  STARTED
+s4   Runtime optimization  14:32
+s12  \u{65e5}\u{672c}\u{8a9e}                09:05
+s3
+     untitled
+s1                         08:00    extra
+";
+        let view = table(&["ID", "NAME", "STARTED"], &rows, &UNICODE);
+        assert!(view == expected);
+        let coloured = table(&["ID", "NAME", "STARTED"], &rows, &styled(80, true, true));
+        assert!(uncoloured(&coloured) == expected && colours_are_closed(&coloured));
+        assert!(coloured.starts_with("\x1b[1mID\x1b[0m   \x1b[1mNAME\x1b[0m"));
+        // Only the headers are bold.
+        assert!(count(&coloured, "\x1b[1m") == 3);
+
+        assert!(table(&[], &[], &UNICODE) == "");
+        assert!(table(&["A", "B"], &[], &UNICODE) == "A  B\n");
+        assert!(table(&[], &[cells(&["a", "b"]), cells(&["ccc", "d"])], &UNICODE) == "a    b\nccc  d\n");
+        assert!(table(&["A"], &[Vec::new(), cells(&["", ""])], &UNICODE) == "A\n\n\n");
+        // A cell's own spaces at the end of a line go too.
+        assert!(table(&["A  ", "B "], &[cells(&["a ", "b   "]), cells(&["x   ", ""])], &UNICODE) == "A  B\na  b\nx\n");
+    }
+
+    #[test]
+    fn a_table_escapes_its_cells_and_ends_no_line_with_a_space() {
+        let rows = vec![
+            cells(&["s4\x1b[2J", "name\nwith a newline", "\u{202e}rtl"]),
+            cells(&["\u{1f600}\u{1f600}", "caf\u{e9} \u{b7} \u{65e5}\u{672c}", ""]),
+            cells(&["", "", ""]),
+            cells(&["a", " ", "   "]),
+        ];
+        for unicode in [true, false] {
+            for color in [true, false] {
+                let view = table(&["ID\x07", "NAME", "DIR"], &rows, &styled(10, color, unicode));
+                assert!(colours_are_closed(&view));
+                let plain = uncoloured(&view);
+                assert!(is_inert(&plain));
+                let lines = lines_of(&plain);
+                assert!(lines.len() == 5);
+                for line in &lines {
+                    assert!(!line.ends_with(' '));
+                }
+                assert!(lines[0].starts_with("ID\\u{7}") && lines[1].starts_with("s4\\u{1b}[2J  ") && lines[1].contains("  name\\u{a}with a newline  ") && lines[1].ends_with("  \\u{202e}rtl"));
+                assert!(lines[3] == "" && lines[4] == "a");
+                assert!(unicode || is_plain_ascii(&plain));
+                // The second column starts in one place on every line that has it.
+                let at = text::columns(lines[0].split_at(lines[0].find("NAME").unwrap()).0);
+                assert!(text::columns(lines[1].split_at(lines[1].find("name").unwrap()).0) == at);
+                assert!(text::columns(lines[2].split_at(lines[2].find("caf").unwrap()).0) == at);
+            }
+        }
+    }
+}

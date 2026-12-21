@@ -9,9 +9,10 @@
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use amber_core::control::{self, Request};
+use amber_review::protocol::{self, Command};
 
 use crate::sys;
 
@@ -51,8 +52,10 @@ impl Server {
     pub fn accept(&self) -> Option<Connection> {
         let (stream, _) = self.listener.accept().ok()?;
         stream.set_nonblocking(false).ok()?;
-        stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
-        Some(Connection { stream })
+        // The daemon serves one client at a time, between filesystem requests. A client sends its
+        // whole request at once, so one that is slower than this is stalled, and it is dropped.
+        let deadline = Instant::try_now().ok()?.checked_add(Duration::from_secs(REQUEST_SECONDS))?;
+        Some(Connection { stream, buffered: Vec::new(), deadline })
     }
 
     /// Removes the socket, so clients find no daemon instead of a dead one.
@@ -61,27 +64,67 @@ impl Server {
     }
 }
 
+/// How long a client has to send its whole request, and to take the reply.
+const REQUEST_SECONDS: u64 = 2;
+const REPLY_SECONDS: u64 = 5;
+
 pub struct Connection {
     stream: UnixStream,
+    /// Bytes read from the client and not yet used.
+    buffered: Vec<u8>,
+    /// When the request has to be complete.
+    deadline: Instant,
+}
+
+/// What a client asked: one of the first three requests, or a command in the second form.
+pub enum Incoming {
+    First(Request),
+    Second(Command),
 }
 
 impl Connection {
-    /// Reads the client's one line. `None` if it isn't a request.
-    pub fn request(&mut self) -> Option<Request> {
-        let mut line = Vec::new();
-        let mut byte = [0u8; 1];
-        while line.len() < control::MAX_LINE {
-            match self.stream.read(&mut byte) {
-                Ok(1) => {
-                    line.push(byte[0]);
-                    if byte[0] == b'\n' {
-                        return control::parse_request(&line);
-                    }
+    /// Reads one line of at most `limit` bytes, with its newline. `None` if the client sends more
+    /// without ending the line, stops, or is too slow.
+    fn line(&mut self, limit: usize) -> Option<Vec<u8>> {
+        loop {
+            if let Some(at) = self.buffered.iter().position(|byte| *byte == b'\n') {
+                if at >= limit {
+                    return None;
                 }
+                let rest = self.buffered.split_off(at + 1);
+                return Some(std::mem::replace(&mut self.buffered, rest));
+            }
+            if self.buffered.len() >= limit {
+                return None;
+            }
+            // However the client paces its bytes, the request as a whole has one deadline.
+            let left = self.deadline.checked_duration_since(Instant::try_now().ok()?).filter(|left| !left.is_zero())?;
+            self.stream.set_read_timeout(Some(left)).ok()?;
+            let mut chunk = [0u8; 4096];
+            match self.stream.read(&mut chunk) {
+                Ok(count) if count > 0 => self.buffered.extend_from_slice(&chunk[..count]),
                 _ => return None,
             }
         }
-        None
+    }
+
+    /// Reads the client's request. `None` if it isn't one.
+    pub fn request(&mut self) -> Option<Incoming> {
+        let first = self.line(protocol::MAX_LINE)?;
+        if !protocol::is_header(&first) {
+            return if first.len() <= control::MAX_LINE { control::parse_request(&first).map(Incoming::First) } else { None };
+        }
+        let (count, mut command) = protocol::parse_header(&first)?;
+        for _ in 0..count {
+            let line = self.line(protocol::MAX_LINE)?;
+            command.lines.push(protocol::parse_line(&line)?);
+        }
+        Some(Incoming::Second(command))
+    }
+
+    /// The process and user that connected, as the kernel recorded them.
+    pub fn peer(&self) -> Option<(u32, u32)> {
+        sys::peer_of(self.stream.as_raw_fd() as u32).ok()
     }
 
     /// Sends the lines and the exit status. A client that went away misses them; nothing else changes.
@@ -92,15 +135,46 @@ impl Connection {
             out.push(b'\n');
         }
         out.extend_from_slice(&control::encode_end(code));
-        let _ = self.stream.write_all(&out);
+        let _ = self.write_reply(&out);
+    }
+
+    fn write_reply(&mut self, mut bytes: &[u8]) -> Option<()> {
+        let deadline = Instant::try_now().ok()?.checked_add(Duration::from_secs(REPLY_SECONDS))?;
+        // A blocking send can itself keep making progress. Bound each wait by the
+        // remaining time, then recheck the deadline before sending any more.
+        self.stream.set_nonblocking(true).ok()?;
+        while !bytes.is_empty() {
+            let left = deadline.checked_duration_since(Instant::try_now().ok()?).filter(|left| !left.is_zero())?;
+            match self.stream.write(bytes) {
+                Ok(0) => return None,
+                Ok(count) => bytes = &bytes[count..],
+                Err(error) if error.raw_os_error() == Some(sys::EAGAIN) => {
+                    if !sys::wait_writable(self.stream.as_raw_fd() as u32, left.as_millis() as u32).ok()? {
+                        return None;
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+        Some(())
     }
 }
 
 /// Sends `request` to the daemon on the state directory at `state_fd`. Returns the reply's lines and
 /// its exit status, or `None` if no daemon is listening there.
 pub fn ask(state_fd: u32, request: Request) -> Option<(Vec<Vec<u8>>, u8)> {
+    exchange(state_fd, &control::encode_request(request))
+}
+
+/// Sends a command in the second form. `None` if no daemon is listening, or the command can't be
+/// encoded.
+pub fn ask_command(state_fd: u32, command: &Command) -> Option<(Vec<Vec<u8>>, u8)> {
+    exchange(state_fd, &protocol::encode(command)?)
+}
+
+fn exchange(state_fd: u32, request: &[u8]) -> Option<(Vec<Vec<u8>>, u8)> {
     let mut stream = UnixStream::connect(address(state_fd)).ok()?;
-    stream.write_all(&control::encode_request(request)).ok()?;
+    stream.write_all(request).ok()?;
     let mut reply = Vec::new();
     stream.read_to_end(&mut reply).ok()?;
     // A pathname may contain a newline. Only the last complete line is a status.

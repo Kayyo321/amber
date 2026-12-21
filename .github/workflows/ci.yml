@@ -30,7 +30,25 @@ jobs:
           gcc -std=c11 -Wall -Wextra -Werror -c crates/mountshim/mount.c -o /tmp/mount.o
           gcc -std=c11 -Wall -Wextra -Werror -c crates/native/sqlite_shim.c -o /tmp/sqlite_shim.o
       - name: Check the test scripts' syntax
-        run: bash -n tests/mount_test.sh && bash -n tests/release_gates.sh
+        run: for script in tests/*.sh; do bash -n "$script" || exit 1; done
+
+  gui:
+    name: Graphical client builds, lints and passes its tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: gui
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use the stable Rust toolchain with clippy
+        run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - name: Build
+        run: cargo build --release --locked
+      - name: Lint with every warning as an error
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Run the protocol, launcher and interface tests
+        run: cargo test --locked
 
   build:
     name: Build, prove and test
@@ -63,11 +81,17 @@ jobs:
           echo "common --override_module=rattle=$HOME/rattle/rattle" > user.bazelrc
       - name: Build Amber with its proofs
         run: |
-          bazel build //:amber //crates/core:amber_core //crates/wire:amber_wire //crates/blake3:amber_blake3
+          bazel build //:amber //crates/core:amber_core //crates/wire:amber_wire //crates/blake3:amber_blake3 //crates/plan:amber_plan
           awk '/fn [[:alnum:]_]+\(/ { fn=$0 }
                /^[[:space:]]*(requires|ensures) / { print FILENAME, fn, $0 }' crates/*/src/*.rt
           cat bazel-bin/crates/daemon/amber.verdict.axioms
       - name: Run the unit tests
         run: bazel test //crates/...
       - name: Run the mount test and the release gates
-        run: bazel test //tests:mount_test //tests:release_gates --run_under=sudo
+        run: bazel test //tests:mount_test //tests:release_gates //tests:restore_faults --run_under=sudo
+      - name: Run the workspace, status, restoration and integration tests
+        run: bazel test //tests:regression_test //tests:workspace_test //tests:status_test //tests:review_test //tests:mcp_test //tests:client_test
+      - name: Run the acceptance scenario through the graphical client
+        run: |
+          command -v cargo
+          cd gui && AMBER_STRICT=1 AMBER_BIN="$GITHUB_WORKSPACE/bazel-bin/crates/daemon/amber" cargo test --locked --test acceptance

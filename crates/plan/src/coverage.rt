@@ -1,0 +1,146 @@
+//! What Amber may say about a workspace's protection, and about where activity happened.
+
+/// A workspace's capture status.
+#[derive(Clone, Copy)]
+pub enum Protection {
+    /// Nothing is mounted, or no daemon answers: changes aren't recorded.
+    Inactive,
+    /// A daemon is mounted and answers, but something limits what history holds.
+    Degraded,
+    /// Changes through the mount are being recorded.
+    Protected,
+}
+
+/// The status to show for a workspace. It is protected only while the registered mount is attached
+/// with its own state, its daemon answers, capture isn't suspended, nothing awaits recovery, and no
+/// tracked file is known to have changed outside the mount.
+#[total]
+pub fn protection(
+    mounted: bool,
+    mount_is_registered: bool,
+    daemon_answers: bool,
+    suspended: bool,
+    pending_recovery: u64,
+    changed_outside: u64,
+) -> Protection
+    ensures protected {
+        result ≡ types.Protected
+        → (mounted ≡ true) × (mount_is_registered ≡ true) × (daemon_answers ≡ true) × (suspended ≡ false)
+          × (pending_recovery ≡ 0) × (changed_outside ≡ 0)
+    }
+    ensures inactive { mounted ≡ false → result ≡ types.Inactive }
+{
+    if !mounted || !mount_is_registered || !daemon_answers {
+        Protection::Inactive
+    } else if suspended || pending_recovery > 0 || changed_outside > 0 {
+        Protection::Degraded
+    } else {
+        Protection::Protected
+    }
+}
+
+/// Where an execution environment makes its changes.
+#[derive(Clone, Copy)]
+pub enum Place {
+    /// Through the Amber mount, on this machine.
+    ThroughMount,
+    /// In the backing directory, past the mount.
+    BackingDirect,
+    /// In another worktree or copy of the repository.
+    OtherWorktree,
+    /// In a container that binds the workspace.
+    Container,
+    /// On another machine.
+    Remote,
+    /// Nothing says where.
+    UnknownPlace,
+}
+
+/// What Amber sees of an execution environment.
+#[derive(Clone, Copy)]
+pub enum Sight {
+    /// Amber can't see its changes.
+    Unobserved,
+    /// The place isn't a registered workspace.
+    Unregistered,
+    /// Amber sees those changes that reach its mount, without their processes.
+    PartlyObserved,
+    /// Changes pass through a mounted, registered workspace on this machine.
+    ObservedLocal,
+}
+
+/// What Amber sees of a place. Only changes through a registered, mounted workspace on this machine
+/// are observed. Remote and unknown activity never are.
+#[total]
+pub fn sight(place: Place, registered: bool, mounted: bool, binds_the_mount: bool) -> Sight
+    ensures local {
+        result ≡ types.ObservedLocal → (place ≡ types.ThroughMount) × (registered ≡ true) × (mounted ≡ true)
+    }
+    ensures remote { place ≡ types.Remote → result ≡ types.Unobserved }
+    ensures unknown { place ≡ types.UnknownPlace → result ≡ types.Unobserved }
+{
+    match place {
+        Place::ThroughMount => {
+            if registered && mounted { Sight::ObservedLocal } else if registered { Sight::Unobserved } else { Sight::Unregistered }
+        }
+        Place::Container => if registered && mounted && binds_the_mount { Sight::PartlyObserved } else { Sight::Unobserved },
+        Place::OtherWorktree => if registered { Sight::Unobserved } else { Sight::Unregistered },
+        Place::BackingDirect | Place::Remote | Place::UnknownPlace => Sight::Unobserved,
+    }
+}
+
+/// What Amber sees of the workspace's own mount. It is observed whole only while the workspace is
+/// protected. A mount that records while something limits its history is partly observed, and one
+/// that doesn't record is unobserved.
+#[total]
+pub fn mount_sight(registered: bool, protection: Protection) -> Sight
+    ensures local { result ≡ types.ObservedLocal → (registered ≡ true) × (protection ≡ types.Protected) }
+{
+    if !registered {
+        Sight::Unregistered
+    } else {
+        match protection {
+            Protection::Protected => Sight::ObservedLocal,
+            Protection::Degraded => Sight::PartlyObserved,
+            Protection::Inactive => Sight::Unobserved,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_degraded_mount_is_partly_observed_never_protected() {
+        assert!(matches!(mount_sight(true, Protection::Protected), Sight::ObservedLocal));
+        assert!(matches!(mount_sight(true, Protection::Degraded), Sight::PartlyObserved));
+        assert!(matches!(mount_sight(true, Protection::Inactive), Sight::Unobserved));
+        assert!(matches!(mount_sight(false, Protection::Protected), Sight::Unregistered));
+    }
+
+    #[test]
+    fn protected_needs_a_live_registered_mount() {
+        assert!(matches!(protection(true, true, true, false, 0, 0), Protection::Protected));
+        assert!(matches!(protection(false, true, true, false, 0, 0), Protection::Inactive));
+        assert!(matches!(protection(true, false, true, false, 0, 0), Protection::Inactive));
+        assert!(matches!(protection(true, true, false, false, 0, 0), Protection::Inactive));
+        assert!(matches!(protection(true, true, true, true, 0, 0), Protection::Degraded));
+        assert!(matches!(protection(true, true, true, false, 1, 0), Protection::Degraded));
+        assert!(matches!(protection(true, true, true, false, 0, 1), Protection::Degraded));
+    }
+
+    #[test]
+    fn only_the_mount_is_observed() {
+        assert!(matches!(sight(Place::ThroughMount, true, true, false), Sight::ObservedLocal));
+        assert!(matches!(sight(Place::ThroughMount, true, false, false), Sight::Unobserved));
+        assert!(matches!(sight(Place::ThroughMount, false, true, false), Sight::Unregistered));
+        assert!(matches!(sight(Place::BackingDirect, true, true, true), Sight::Unobserved));
+        assert!(matches!(sight(Place::Remote, true, true, true), Sight::Unobserved));
+        assert!(matches!(sight(Place::UnknownPlace, true, true, true), Sight::Unobserved));
+        assert!(matches!(sight(Place::Container, true, true, true), Sight::PartlyObserved));
+        assert!(matches!(sight(Place::Container, true, true, false), Sight::Unobserved));
+        assert!(matches!(sight(Place::OtherWorktree, false, false, false), Sight::Unregistered));
+        assert!(matches!(sight(Place::OtherWorktree, true, false, false), Sight::Unobserved));
+    }
+}

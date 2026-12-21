@@ -1,0 +1,367 @@
+//! Participants: who changed a workspace's files, as far as the evidence goes. See section 11 of
+//! docs/amber.md.
+//!
+//! A participant is not a process. A registered session is one participant, whose changes came from
+//! one or more processes of a tree; a session over a time window that the user named is one; an
+//! experiment's own session is one. Outside sessions, each process instance that wrote (its name,
+//! PID and start time, so a reused PID is another instance) is one participant, all changes with no
+//! observed writer are one, and all changes found outside the mount are one. A process can serve
+//! several participants over its life, as when one session in its tree ends and another begins.
+//!
+//! Everything here is derived from the index each time. Only the numbers are stored: the daemon
+//! numbers a participant when it records its first change or its session, so a number stays the
+//! same while history changes. The confidence comes from `amber_plan::evidence::attribute` and
+//! `evidence::group`, and an application profile is an argument there, so a profile labels and never
+//! confirms.
+
+#![dialect(Rust)]
+
+use amber_plan::evidence::{self, Confidence, Method};
+use amber_review::activity::{self, Window};
+use amber_review::profiles::{self, Profile};
+use amber_review::text;
+
+use crate::records;
+use crate::view::View;
+
+/// One process instance that wrote some of a participant's changes, as procfs named it.
+#[derive(Clone)]
+pub struct ProcessObservation {
+    pub comm: Option<Vec<u8>>,
+    pub pid: Option<u32>,
+    /// Its start time in clock ticks. `None` for a revision from before Amber recorded it.
+    pub start: Option<u64>,
+    pub revisions: u64,
+    pub first_ns: i64,
+    pub last_ns: i64,
+}
+
+#[derive(Clone)]
+pub struct Participant {
+    /// Its number, `p<N>`, which the index keeps. `None` only for a format 1 index read as it is.
+    pub participant_id: Option<u64>,
+    /// What the number is kept under, such as `session 4`.
+    pub key: Vec<u8>,
+    /// The workspace's name, or its state directory if it isn't registered.
+    pub workspace: Vec<u8>,
+    /// The application: a profile's name, an integration's name or a process name. A label.
+    pub application_id: Option<Vec<u8>>,
+    /// The type that the matching profile gives, if one matches.
+    pub application_type: Option<Vec<u8>>,
+    /// Whether a profile of the user's named the application.
+    pub profile_matched: bool,
+    /// The running instance of the application: the process that a registered session ties, or the
+    /// process that wrote.
+    pub application_instance_id: Option<Vec<u8>>,
+    /// The session that is this participant, if one is.
+    pub session_id: Option<u64>,
+    /// The process tree that a registered session ties, or the dedicated workspace.
+    pub execution_context_id: Option<Vec<u8>>,
+    pub process_observations: Vec<ProcessObservation>,
+    pub attribution_method: Method,
+    pub attribution_confidence: Confidence,
+    pub first_seen: i64,
+    pub last_seen: i64,
+    /// Its revisions' IDs, ascending.
+    pub revisions: Vec<u64>,
+    /// Other participants that a process of this one also wrote the same file for. Where they
+    /// touch the same file, Amber can't tell their changes apart.
+    pub shared_with: Vec<u64>,
+    /// Why the attribution is what it is, one line each.
+    pub notes: Vec<String>,
+}
+
+pub fn method_words(method: Method) -> &'static str {
+    match method {
+        Method::ByRegistration => "registered integration",
+        Method::ByProcessName => "observed process name",
+        Method::ByDedicatedWorkspace => "dedicated workspace",
+        Method::ByUserWindow => "time window named by the user",
+        Method::ByNothing => "none",
+    }
+}
+
+/// A process instance in words: its PID and its start time, which tells it from a later process
+/// with the same PID.
+pub fn instance_words(pid: Option<u32>, start: Option<u64>) -> String {
+    match (pid, start) {
+        (Some(pid), Some(start)) => format!("process {} started at tick {}", pid, start),
+        (Some(pid), None) => format!("process {}", pid),
+        _ => "no process observed".to_string(),
+    }
+}
+
+fn observations(view: &View, members: &[usize]) -> Vec<ProcessObservation> {
+    let mut out: Vec<ProcessObservation> = Vec::new();
+    for &index in members {
+        let change = &view.changes[index];
+        match out.iter_mut().find(|it| it.comm == change.comm && it.pid == change.pid && it.start == change.start) {
+            Some(seen) => {
+                seen.revisions += 1;
+                seen.first_ns = seen.first_ns.min(change.time_ns);
+                seen.last_ns = seen.last_ns.max(change.time_ns);
+            }
+            None => out.push(ProcessObservation {
+                comm: change.comm.clone(),
+                pid: change.pid,
+                start: change.start,
+                revisions: 1,
+                first_ns: change.time_ns,
+                last_ns: change.time_ns,
+            }),
+        }
+    }
+    out
+}
+
+/// The confidence of a participant's changes: each change's from `evidence::attribute`, taken
+/// together by `evidence::group`. With no changes, what the method alone supports.
+fn confidence_of(
+    view: &View,
+    members: &[usize],
+    method: Method,
+    connected: bool,
+    verified: bool,
+    profile_of: &dyn Fn(&[u8]) -> bool,
+    named: &dyn Fn(usize) -> bool,
+    one_participant: bool,
+) -> Confidence {
+    if members.is_empty() {
+        return evidence::attribute(method, connected, verified, false, false);
+    }
+    let each: Vec<Confidence> = members
+        .iter()
+        .map(|&index| {
+            let change = &view.changes[index];
+            let profile = change.comm.as_deref().map(|comm| profile_of(comm)).unwrap_or(false);
+            evidence::attribute(method, connected, verified, profile, named(index))
+        })
+        .collect();
+    evidence::group(&each, one_participant)
+}
+
+fn span(view: &View, members: &[usize], also: &[i64]) -> (i64, i64) {
+    let mut first = i64::MAX;
+    let mut last = i64::MIN;
+    for time in members.iter().map(|&index| view.changes[index].time_ns).chain(also.iter().copied()) {
+        first = first.min(time);
+        last = last.max(time);
+    }
+    if first > last { (0, 0) } else { (first, last) }
+}
+
+/// The workspace's participants, oldest first. `workspace` names the workspace; `apart` says that it
+/// is an experiment's own, so its experiment session is a dedicated workspace.
+pub fn participants(view: &View, workspace: &[u8], apart: bool, now_ns: i64) -> Vec<Participant> {
+    let all: &[Profile] = &view.profiles;
+    let number = |key: &[u8]| view.participant_keys.iter().find(|it| it.1 == key).map(|it| it.0);
+    let profile_of = |comm: &[u8]| profiles::for_process(all, comm).is_some();
+    let ids = |members: &[usize]| members.iter().map(|&index| view.changes[index].id).collect::<Vec<u64>>();
+    let mut out: Vec<Participant> = Vec::new();
+
+    // Sessions, whatever their kind, are participants of their own.
+    for session in &view.sessions {
+        let key = activity::session_key(session.id);
+        let to_ns = session.to_ns.unwrap_or(now_ns);
+        let mut notes = Vec::new();
+        let (method, members, connected, verified) = match session.kind {
+            records::SESSION_REGISTERED => {
+                let window = Window { from_ns: session.from_ns, to_ns, comm: None, session: Some(session.id) };
+                let abandoned = session.to_ns.is_some() && session.outcome.is_none();
+                let interrupted = view.is_interrupted(session.id);
+                if abandoned {
+                    notes.push("its integration went away before saying that it ended".to_string());
+                }
+                if interrupted {
+                    notes.push("its daemon stopped while it was open".to_string());
+                }
+                if !session.verified {
+                    notes.push("the process that it ties isn't in its integration's own process tree, so it is only observed".to_string());
+                }
+                (Method::ByRegistration, activity::members(&view.changes, &window), !abandoned && !interrupted, session.verified)
+            }
+            records::SESSION_EXPERIMENT if apart => {
+                let window = Window { from_ns: session.from_ns, to_ns, comm: None, session: None };
+                (Method::ByDedicatedWorkspace, activity::members(&view.changes, &window), false, false)
+            }
+            _ => {
+                let window = Window { from_ns: session.from_ns, to_ns, comm: session.comm.clone(), session: None };
+                notes.push("the user named this window afterwards; it claims nothing about who made the changes".to_string());
+                (Method::ByUserWindow, activity::members(&view.changes, &window), false, false)
+            }
+        };
+        let (application, profile) = match session.kind {
+            records::SESSION_REGISTERED => {
+                let name = view.adapter_name(session.adapter);
+                match profiles::for_integration(all, &name) {
+                    Some(profile) => (Some(profile.name.clone()), Some(profile)),
+                    None if name.is_empty() => (None, None),
+                    None => (Some(name), None),
+                }
+            }
+            _ => match &session.comm {
+                Some(comm) => match profiles::for_process(all, comm) {
+                    Some(profile) => (Some(profile.name.clone()), Some(profile)),
+                    None => (Some(comm.clone()), None),
+                },
+                None => (None, None),
+            },
+        };
+        let named = |index: usize| match (&session.comm, &view.changes[index].comm) {
+            (Some(wanted), Some(comm)) => wanted == comm,
+            _ => false,
+        };
+        let one = match session.kind {
+            records::SESSION_WINDOW if session.comm.is_none() => {
+                members.windows(2).all(|pair| activity::actor(&view.changes[pair[0]]) == activity::actor(&view.changes[pair[1]]))
+            }
+            _ => true,
+        };
+        let confidence = confidence_of(view, &members, method, connected, verified, &profile_of, &named, one);
+        // The registered process is the application's running instance: two sessions that one
+        // process registers in turn are two participants of one instance.
+        let instance = match (session.kind, session.pid) {
+            (records::SESSION_REGISTERED, Some(pid)) => Some(instance_words(Some(pid), session.start).into_bytes()),
+            _ => None,
+        };
+        let context = match (session.kind, session.pid) {
+            (records::SESSION_REGISTERED, Some(pid)) => {
+                Some(format!("the process tree of {} while s{} was open", instance_words(Some(pid), session.start), session.id).into_bytes())
+            }
+            (records::SESSION_EXPERIMENT, _) if apart => Some(format!("the experiment workspace {}", text::display(workspace)).into_bytes()),
+            _ => None,
+        };
+        let mut bounds = vec![session.from_ns];
+        if let Some(to_ns) = session.to_ns {
+            bounds.push(to_ns);
+        }
+        let (first_seen, last_seen) = span(view, &members, &bounds);
+        out.push(Participant {
+            participant_id: number(&key),
+            key,
+            workspace: workspace.to_vec(),
+            application_id: application,
+            application_type: profile.map(|it| it.kind.clone()),
+            profile_matched: profile.is_some(),
+            application_instance_id: instance,
+            session_id: Some(session.id),
+            execution_context_id: context,
+            process_observations: observations(view, &members),
+            attribution_method: method,
+            attribution_confidence: confidence,
+            first_seen,
+            last_seen,
+            revisions: ids(&members),
+            shared_with: Vec::new(),
+            notes,
+        });
+    }
+
+    // Everything else, by the key that the daemon numbered it under.
+    let mut keyed: Vec<(Vec<u8>, Vec<usize>)> = Vec::new();
+    for (index, change) in view.changes.iter().enumerate() {
+        let key = match activity::key_of(change, activity::is_first_record(change)) {
+            Some(key) => key,
+            None => continue,
+        };
+        // A session's own changes are listed with it.
+        if change.session.map(|id| view.session(id).is_some()).unwrap_or(false) {
+            continue;
+        }
+        match keyed.iter_mut().find(|it| it.0 == key) {
+            Some(found) => found.1.push(index),
+            None => keyed.push((key, vec![index])),
+        }
+    }
+    for (key, members) in keyed {
+        let change = &view.changes[members[0]];
+        let mut notes = Vec::new();
+        let (method, application, profile, instance) = if key.as_slice() == b"outside" {
+            notes.push("found changed outside the mount: who changed them, and when, isn't known".to_string());
+            (Method::ByNothing, None, None, None)
+        } else if key.as_slice() == b"unobserved" {
+            notes.push("no process was observed for these changes".to_string());
+            (Method::ByNothing, None, None, None)
+        } else {
+            if change.session.is_some() {
+                notes.push("its session's record was deleted, so only the process names remain".to_string());
+            }
+            let profile = change.comm.as_deref().and_then(|comm| profiles::for_process(all, comm));
+            let application = match profile {
+                Some(profile) => Some(profile.name.clone()),
+                None => change.comm.clone(),
+            };
+            (Method::ByProcessName, application, profile, Some(instance_words(change.pid, change.start).into_bytes()))
+        };
+        if profile.is_some() {
+            notes.push("an application profile names it: a label, which confirms nothing".to_string());
+        }
+        let named = |index: usize| view.changes[index].comm.is_some();
+        let confidence = confidence_of(view, &members, method, false, false, &profile_of, &named, true);
+        let (first_seen, last_seen) = span(view, &members, &[]);
+        out.push(Participant {
+            participant_id: number(&key),
+            key,
+            workspace: workspace.to_vec(),
+            application_id: application,
+            application_type: profile.map(|it| it.kind.clone()),
+            profile_matched: profile.is_some(),
+            application_instance_id: instance,
+            session_id: None,
+            execution_context_id: None,
+            process_observations: observations(view, &members),
+            attribution_method: method,
+            attribution_confidence: confidence,
+            first_seen,
+            last_seen,
+            revisions: ids(&members),
+            shared_with: Vec::new(),
+            notes,
+        });
+    }
+
+    // A process that wrote one file both for a registered session and outside it is shared, as
+    // an editor that writes the user's edits and an assistant's is. Amber can't tell those changes
+    // apart, so the participant outside the session is mixed.
+    let count = out.len();
+    for this in 0..count {
+        if !matches!(out[this].attribution_method, Method::ByProcessName) {
+            continue;
+        }
+        let mut shared: Vec<usize> = Vec::new();
+        for other in 0..count {
+            if !matches!(out[other].attribution_method, Method::ByRegistration) {
+                continue;
+            }
+            let touches = out[this].revisions.iter().any(|id| {
+                let mine = match view.changes.iter().find(|it| it.id == *id) {
+                    Some(it) => it,
+                    None => return false,
+                };
+                mine.pid.is_some()
+                    && mine.start.is_some()
+                    && out[other].revisions.iter().any(|theirs| {
+                        view.changes.iter().find(|it| it.id == *theirs).map(|it| it.path == mine.path && it.pid == mine.pid && it.start == mine.start && it.comm == mine.comm).unwrap_or(false)
+                    })
+            });
+            if touches {
+                shared.push(other);
+            }
+        }
+        for other in shared {
+            let (mine, theirs) = (out[this].participant_id, out[other].participant_id);
+            if let Some(theirs) = theirs {
+                out[this].shared_with.push(theirs);
+            }
+            if let Some(mine) = mine {
+                out[other].shared_with.push(mine);
+            }
+            let session = out[other].session_id.unwrap_or(0);
+            out[this].notes.push(format!("its process also wrote the same files for session s{}; Amber can't tell their changes apart", session));
+            out[this].attribution_confidence = evidence::join(out[this].attribution_confidence, Confidence::Mixed, true);
+            out[other].notes.push("a process of it also wrote the same files outside the session; review before undoing either".to_string());
+        }
+    }
+    out.sort_by(|a, b| a.participant_id.unwrap_or(u64::MAX).cmp(&b.participant_id.unwrap_or(u64::MAX)).then(a.first_seen.cmp(&b.first_seen)));
+    out
+}

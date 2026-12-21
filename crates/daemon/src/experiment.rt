@@ -1,0 +1,935 @@
+//! Experiments: a workspace of its own for one attempt.
+//!
+//! An experiment is a registered workspace that names the workspace it was made from. Everything
+//! that changes in it is the experiment's, whichever program wrote it, so its attribution needs
+//! no process names: the directory is the evidence. Its baseline checkpoint, taken in its own
+//! history when it was made, says what it started from.
+//!
+//! Importing brings the experiment's changes since that baseline into the workspace it came from,
+//! as a guarded restoration there: a file that the workspace hasn't changed since is brought over
+//! as it is, one that both changed is merged by lines or left for the user, and nothing is written
+//! before the preview was shown. See `cli_restore`.
+
+#![dialect(Rust)]
+
+use amber_plan::evidence::Confidence;
+use amber_plan::restore::Decision;
+use amber_review::activity::State;
+use amber_review::protocol::{self, Command};
+use amber_review::registry::{self, Workspace};
+use amber_review::{diff, text};
+use amber_term::render::{self, FileRow};
+
+use crate::cli_restore::{self, Plan, Problem};
+use crate::client::{self, Args, Target};
+use crate::records;
+use crate::sys;
+use crate::view::View;
+use crate::workspace;
+
+/// The most bytes of file versions that one import or comparison holds in memory.
+const MAX_LOADED: u64 = 1 << 30;
+
+/// One file that an experiment left different from its baseline.
+pub struct Delta {
+    pub path: Vec<u8>,
+    pub base: State,
+    pub theirs: State,
+    pub base_bytes: Option<Vec<u8>>,
+    pub theirs_bytes: Option<Vec<u8>>,
+    /// The file's mode in the experiment, if it is there.
+    pub mode: Option<u32>,
+}
+
+/// What an experiment holds now, against its baseline.
+pub struct Survey {
+    /// The checkpoint that this survey made of the experiment as it is now.
+    pub snapshot: u64,
+    /// Whether both checkpoints hold every tracked file.
+    pub complete: bool,
+    pub deltas: Vec<Delta>,
+    /// Files that one of the checkpoints couldn't hold, and why.
+    pub unheld: Vec<(Vec<u8>, String)>,
+    /// The latest test result that was reported there.
+    pub tests: Option<String>,
+    /// The latest value of each benchmark that was reported there.
+    pub benchmarks: Vec<String>,
+}
+
+fn failed<T>(message: String) -> Result<T, Problem> {
+    Err(Problem::Failed(message))
+}
+
+/// Takes a checkpoint of the workspace as it is, mounted or not.
+fn checkpoint(target: &Target, name: &[u8]) -> Result<(u64, bool), String> {
+    let (lines, code) = client::send(target, &Command::new(b"checkpoint", &[b"manual", name, b""]))?;
+    let id = protocol::value_of(&lines, b"checkpoint").and_then(text::number);
+    match (code, id) {
+        (0, Some(id)) => Ok((id, protocol::value_of(&lines, b"complete") == Some(b"yes"))),
+        _ => Err(lines
+            .iter()
+            .map(|line| text::display(line))
+            .collect::<Vec<String>>()
+            .join("; ")
+            .trim_start_matches("amber: ")
+            .to_string()),
+    }
+}
+
+pub fn forget_checkpoint(target: &Target, id: u64) {
+    let _ = client::send(target, &Command::new(b"checkpoint-delete", &[id.to_string().as_bytes()]));
+}
+
+pub fn experiment_named(name: &[u8]) -> Result<(Workspace, Workspace), String> {
+    let all = client::workspaces()?;
+    let entry = registry::find(&all, name).ok_or(format!("no workspace is named {}", text::display(name)))?;
+    let parent = entry.parent.as_ref().ok_or(format!(
+        "{} is a workspace, not an experiment; `amber experiment new NAME` makes one from it",
+        text::display(name)
+    ))?;
+    let main = registry::find(&all, parent)
+        .ok_or(format!("{} was made from the workspace {}, which isn't registered any more", text::display(name), text::display(parent)))?;
+    if entry.parent_id != Some(workspace::identity(main)?) {
+        return Err("cannot verify the original parent of this experiment".to_string());
+    }
+    Ok((entry.clone(), main.clone()))
+}
+
+/// Compares the experiment as it is now with its baseline. The checkpoint that it takes is the
+/// caller's to keep or to forget. With `load`, the changed files' bytes are read.
+pub fn survey(entry: &Workspace, filters: &[Vec<u8>], name: &[u8], load: bool) -> Result<Survey, String> {
+    let shown = text::display(&entry.name);
+    let baseline = entry.baseline.ok_or(format!("the experiment {} has no baseline checkpoint, so what it changed can't be told", shown))?;
+    let target = client::target_of(entry);
+    let (snapshot, whole) = checkpoint(&target, name)?;
+    let read = || -> Result<Survey, String> {
+        let view = View::load(&target)?;
+        let wrong = |errno: i32| format!("can't read the experiment's checkpoints: {}", crate::describe(errno));
+        let before = match view.checkpoint(baseline) {
+            Some(it) => it.clone(),
+            None => return Err(format!("the baseline checkpoint c{} of the experiment {} was deleted", baseline, shown)),
+        };
+        let base = view.store.checkpoint_files(baseline).map_err(wrong)?;
+        let now = view.store.checkpoint_files(snapshot).map_err(wrong)?;
+        let mut survey = Survey { snapshot, complete: whole && before.complete, deltas: Vec::new(), unheld: Vec::new(), tests: None, benchmarks: Vec::new() };
+        let mut loaded: u64 = 0;
+        let (mut i, mut j) = (0, 0);
+        // Both lists are in path order. A path in only one of them is absent in the other.
+        while i < base.len() || j < now.len() {
+            let order = match (base.get(i), now.get(j)) {
+                (Some(a), Some(b)) => a.path.cmp(&b.path),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                _ => std::cmp::Ordering::Greater,
+            };
+            let (path, was, is, reason) = match order {
+                std::cmp::Ordering::Less => {
+                    i += 1;
+                    (&base[i - 1].path, base[i - 1].state, State::Absent, &base[i - 1].reason)
+                }
+                std::cmp::Ordering::Greater => {
+                    j += 1;
+                    (&now[j - 1].path, State::Absent, now[j - 1].state, &now[j - 1].reason)
+                }
+                std::cmp::Ordering::Equal => {
+                    i += 1;
+                    j += 1;
+                    (&base[i - 1].path, base[i - 1].state, now[j - 1].state, if now[j - 1].reason.is_some() { &now[j - 1].reason } else { &base[i - 1].reason })
+                }
+            };
+            if amber_core::ignore::git_metadata(path) || !cli_restore::within(path, filters) {
+                continue;
+            }
+            // A file omitted from a fresh checkpoint might have become ignored.
+            // Never import a deletion from that omission alone.
+            if is == State::Absent && crate::view::current_state(&entry.backing, path).0 != State::Absent {
+                survey.unheld.push((path.clone(), "not in the current capture set".to_string()));
+                continue;
+            }
+            if was == State::Unknown || is == State::Unknown {
+                survey.unheld.push((path.clone(), text::display(reason.as_deref().unwrap_or(b"not read"))));
+                continue;
+            }
+            if was == is {
+                continue;
+            }
+            let mut delta = Delta { path: path.clone(), base: was, theirs: is, base_bytes: None, theirs_bytes: None, mode: None };
+            if load {
+                for state in [was, is] {
+                    if let State::Present(digest) = state {
+                        loaded += view.store.logical_size(&digest).unwrap_or(0);
+                    }
+                }
+                if loaded > MAX_LOADED {
+                    return Err("the experiment changed more than 1 GiB of files; name paths to take part of it at a time".to_string());
+                }
+                delta.base_bytes = view.bytes(was);
+                delta.theirs_bytes = view.bytes(is);
+                if delta.base_bytes.is_none() || delta.theirs_bytes.is_none() {
+                    survey.unheld.push((path.clone(), "its history was removed".to_string()));
+                    continue;
+                }
+            }
+            if is != State::Absent {
+                delta.mode = crate::view::mode_at(&entry.backing, path);
+            }
+            survey.deltas.push(delta);
+        }
+        for result in view.results.iter() {
+            let name = result.name.as_deref().map(text::display);
+            if result.kind == records::RESULT_TESTS {
+                survey.tests = Some(match result.passed {
+                    Some(true) => "passed",
+                    Some(false) => "failed",
+                    None => "reported",
+                }
+                .to_string());
+            } else if let (Some(name), Some(value)) = (name, result.value.as_deref()) {
+                let line = format!("{} {}", name, text::display(value));
+                let prefix = format!("{} ", name);
+                survey.benchmarks.retain(|it| !it.starts_with(&prefix));
+                survey.benchmarks.push(line);
+            }
+        }
+        Ok(survey)
+    };
+    let result = read();
+    if result.is_err() {
+        forget_checkpoint(&target, snapshot);
+    }
+    result
+}
+
+pub fn tag_of(delta: &Delta) -> &'static str {
+    match (delta.base, delta.theirs) {
+        (State::Absent, _) => "created",
+        (_, State::Absent) => "deleted",
+        _ => "modified",
+    }
+}
+
+pub fn counts(delta: &Delta) -> (Option<usize>, Option<usize>) {
+    if cli_restore::is_plain_text(&delta.base_bytes) && cli_restore::is_plain_text(&delta.theirs_bytes) {
+        let (a, b) = (delta.base_bytes.as_deref().unwrap_or(b""), delta.theirs_bytes.as_deref().unwrap_or(b""));
+        let (added, removed) = diff::count(&diff::hunks(&diff::lines(a), &diff::lines(b)));
+        (Some(added), Some(removed))
+    } else {
+        (None, None)
+    }
+}
+
+/// Where an experiment's files go when no directory was named.
+fn default_dir(name: &[u8]) -> Option<Vec<u8>> {
+    let mut base = match std::env::var_bytes(b"XDG_DATA_HOME") {
+        Some(dir) if dir.first() == Some(&b'/') => dir.to_vec(),
+        _ => {
+            let mut home = std::env::var_bytes(b"HOME")?.to_vec();
+            if home.first() != Some(&b'/') {
+                return None;
+            }
+            home.extend_from_slice(b"/.local/share");
+            home
+        }
+    };
+    base.extend_from_slice(b"/amber/experiments/");
+    base.extend_from_slice(name);
+    Some(base)
+}
+
+/// Whether the directory has an entry. A directory that isn't there has none.
+fn has_entries(path: &[u8]) -> Result<bool, i32> {
+    let fd = match sys::open_absolute(path, sys::O_RDONLY | sys::O_DIRECTORY, 0) {
+        Ok(fd) => fd,
+        Err(sys::ENOENT) => return Ok(false),
+        Err(errno) => return Err(errno),
+    };
+    let names = crate::store::list_dir(fd, b".");
+    sys::close(fd);
+    Ok(!names?.is_empty())
+}
+
+/// Whether a path from a checkpoint is one that stays below the directory it is written in.
+fn stays_below(path: &[u8]) -> bool {
+    !amber_core::ignore::git_metadata(path) && !path.is_empty() && path.split(|byte| *byte == b'/').all(|part| !part.is_empty() && part != b"." && part != b"..")
+}
+
+/// Writes a new file. Nothing may be at `path`.
+fn write_new(path: &[u8], bytes: &[u8], mode: u32) -> Result<(), i32> {
+    let fd = sys::open_absolute(path, sys::O_WRONLY | sys::O_CREAT | sys::O_EXCL | sys::O_NOFOLLOW, 0o600)?;
+    let mut written = 0;
+    let mut result = Ok(());
+    while written < bytes.len() && result.is_ok() {
+        match sys::write(fd, &bytes[written..]) {
+            Ok(0) => result = Err(sys::EIO),
+            Ok(count) => written += count,
+            Err(sys::EINTR) => {}
+            Err(errno) => result = Err(errno),
+        }
+    }
+    let result = result.and_then(|()| sys::fchmod(fd, mode));
+    sys::close(fd);
+    result
+}
+
+/// Opens each directory of `path` below `root`, making the ones that are missing, and gives the last
+/// and the file's name in it. No symlink is followed and nothing leads out of `root`.
+fn parent_beneath<'a>(root: u32, path: &'a [u8]) -> Result<(u32, &'a [u8]), i32> {
+    let parts: Vec<&[u8]> = path.split(|byte| *byte == b'/').collect();
+    let name = parts[parts.len() - 1];
+    let mut at = sys::open_beneath(root, b".", sys::O_RDONLY | sys::O_DIRECTORY, 0)?;
+    for part in &parts[..parts.len() - 1] {
+        let flags = sys::O_RDONLY | sys::O_DIRECTORY | sys::O_NOFOLLOW;
+        let next = match sys::open_beneath(at, part, flags, 0) {
+            Err(sys::ENOENT) => match sys::mkdir_at(at, part, 0o755) {
+                Ok(()) | Err(sys::EEXIST) => sys::open_beneath(at, part, flags, 0),
+                Err(errno) => Err(errno),
+            },
+            other => other,
+        };
+        sys::close(at);
+        at = next?;
+    }
+    Ok((at, name))
+}
+
+/// Writes `bytes` in a new file in `dir` and renames it onto `name`. A file that is there keeps its
+/// mode; anything there that isn't a regular file is left, and refused.
+fn overlay_in(dir: u32, name: &[u8], bytes: &[u8], mode: u32) -> Result<(), i32> {
+    let mode = match sys::stat_at(dir, name) {
+        Ok(stat) if stat.mode & sys::S_IFMT == sys::S_IFREG => stat.mode & 0o7777,
+        Ok(_) => return Err(sys::EISDIR),
+        Err(sys::ENOENT) => mode,
+        Err(errno) => return Err(errno),
+    };
+    // Never unlink to make room. Keep the name independent of the destination's length.
+    let mut random = [0u8; 16];
+    sys::random(&mut random)?;
+    let mut attempt = 0;
+    let (staged, fd) = loop {
+        let staged = format!(".amber-overlay-{}-{}.tmp", String::from_utf8_lossy(&text::hex(&random)), attempt).into_bytes();
+        attempt += 1;
+        if staged == name {
+            continue;
+        }
+        match sys::open_beneath(dir, &staged, sys::O_WRONLY | sys::O_CREAT | sys::O_EXCL | sys::O_NOFOLLOW, 0o600) {
+            Ok(fd) => break (staged, fd),
+            Err(sys::EEXIST) if attempt < 32 => continue,
+            Err(errno) => return Err(errno),
+        }
+    };
+    let mut written = 0;
+    let mut result = Ok(());
+    while written < bytes.len() && result.is_ok() {
+        match sys::write(fd, &bytes[written..]) {
+            Ok(0) => result = Err(sys::EIO),
+            Ok(count) => written += count,
+            Err(sys::EINTR) => {}
+            Err(errno) => result = Err(errno),
+        }
+    }
+    let result = result.and_then(|()| sys::fchmod(fd, mode));
+    let ours = match (sys::fstat(fd), sys::stat_at(dir, &staged)) {
+        (Ok(a), Ok(b)) => a.ino == b.ino && a.dev == b.dev,
+        _ => false,
+    };
+    if !ours {
+        sys::close(fd);
+        return Err(sys::EBUSY);
+    }
+    let result = result.and_then(|()| sys::fsync(fd, false)).and_then(|()| sys::rename_at(dir, &staged, dir, name, false));
+    sys::close(fd);
+    if result.is_err() {
+        let _ = sys::unlink_at(dir, &staged, false);
+    }
+    result
+}
+
+/// Writes `bytes` over the file at `path` below `root`.
+fn overlay_file(root: u32, path: &[u8], bytes: &[u8], mode: u32) -> Result<(), i32> {
+    let (dir, name) = parent_beneath(root, path)?;
+    let result = overlay_in(dir, name, bytes, mode);
+    sys::close(dir);
+    result
+}
+
+/// The tracked files below `root` whose paths aren't in `known`, which is in path order. Ignored
+/// directories, such as `.git`, aren't read.
+fn files_not_in(root: u32, rules: &amber_core::ignore::Rules, known: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pending: Vec<Vec<u8>> = vec![Vec::new()];
+    while let Some(dir) = pending.pop() {
+        let names = match crate::store::list_dir(root, if dir.is_empty() { b"." } else { dir.as_slice() }) {
+            Ok(names) => names,
+            Err(_) => continue,
+        };
+        for name in names {
+            let mut path = dir.clone();
+            if !path.is_empty() {
+                path.push(b'/');
+            }
+            path.extend_from_slice(&name);
+            let kind = match sys::stat_at(root, &path) {
+                Ok(stat) => stat.mode & sys::S_IFMT,
+                Err(_) => continue,
+            };
+            let components: Vec<Vec<u8>> = path.split(|byte| *byte == b'/').map(|it| it.to_vec()).collect();
+            let is_dir = kind == sys::S_IFDIR;
+            if !rules.is_tracked(&components, is_dir) {
+                continue;
+            }
+            if is_dir {
+                pending.push(path);
+            } else if kind == sys::S_IFREG && known.binary_search(&path).is_err() {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A checkpoint named on the command line: `cN`.
+pub fn checkpoint_named(word: &[u8]) -> Option<u64> {
+    match word.split_first() {
+        Some((b'c', digits)) => text::number(digits),
+        _ => None,
+    }
+}
+
+/// `amber experiment new NAME [--dir DIR] [--mountpoint DIR] [--from cN] [--overlay] [--application LABEL]`
+fn new(args: &Args) -> Result<u8, Problem> {
+    let name = match args.positional.get(1) {
+        Some(name) if args.positional.len() == 2 => name.clone(),
+        _ => return cli_restore::usage("experiment new takes one NAME"),
+    };
+    let shown = text::display(&name);
+    if !registry::valid_name(&name) {
+        return failed(format!("{} can't name an experiment: a name is letters, digits, '.', '_' and '-', and starts with a letter or a digit", shown));
+    }
+    let main = client::resolve(args, None)?;
+    let main_entry = match &main.entry {
+        Some(entry) => entry.clone(),
+        None => return failed("an experiment is made from a registered workspace; `amber workspace add DIR` registers one".to_string()),
+    };
+    if main_entry.parent.is_some() {
+        return failed(format!("{} is itself an experiment; make the new one from {}", text::display(&main_entry.name), text::display(main_entry.parent.as_deref().unwrap_or(b""))));
+    }
+    if registry::find(&client::workspaces()?, &name).is_some() {
+        return failed(format!("the name {} is taken by a registered workspace", shown));
+    }
+    let dir = match args.value(b"--dir") {
+        Some(dir) if dir.first() == Some(&b'/') => dir.to_vec(),
+        Some(_) => return failed("--dir has to be an absolute path".to_string()),
+        None => default_dir(&name).ok_or("set HOME or XDG_DATA_HOME, or name the experiment's directory with --dir".to_string())?,
+    };
+    let filled = has_entries(&dir).map_err(|errno| format!("can't read {}: {}", text::display(&dir), crate::describe(errno)))?;
+    let from = match args.value(b"--from") {
+        Some(word) => match checkpoint_named(word) {
+            Some(id) => Some(id),
+            None => return cli_restore::usage("--from takes a checkpoint of the workspace, such as c7"),
+        },
+        None => None,
+    };
+    let overlay = args.has(b"--overlay");
+    if overlay {
+        // Only a Git worktree of the workspace's own repository is written over: a directory that
+        // holds the same project, under version control of its own.
+        let resolved = match crate::canonical(&dir) {
+            Ok((fd, path)) => {
+                sys::close(fd);
+                path
+            }
+            Err(errno) => {
+                return failed(format!("--overlay writes over a directory that is there; can't open {}: {}", text::display(&dir), crate::describe(errno)))
+            }
+        };
+        let mut trees: Vec<Vec<u8>> = Vec::new();
+        for tree in workspace::other_worktrees(&main_entry.backing) {
+            if let Ok((fd, path)) = crate::canonical(&tree) {
+                sys::close(fd);
+                trees.push(path);
+            }
+        }
+        if !trees.contains(&resolved) || resolved == main_entry.backing {
+            return failed(format!(
+                "--overlay writes only over a Git worktree of the repository of {}, and {} isn't one; `git worktree add DIR` makes one",
+                text::display(&main_entry.name),
+                text::display(&resolved)
+            ));
+        }
+    }
+
+    // What the experiment starts from is recorded in the workspace's own history first, or is the
+    // checkpoint that was named.
+    let (start, whole) = match from {
+        Some(id) => {
+            let view = View::load(&main)?;
+            let found = view.checkpoint(id).map(|it| (it.complete, it.scoped));
+            drop(view);
+            match found {
+                Some((_, true)) => {
+                    return failed(format!("c{} holds only the files that a restoration was about to change; name a checkpoint of the whole workspace", id))
+                }
+                Some((complete, false)) => (id, complete),
+                None => return failed(format!("no checkpoint c{} in the workspace {}", id, text::display(&main_entry.name))),
+            }
+        }
+        None => checkpoint(&main, format!("before experiment {}", shown).as_bytes())?,
+    };
+    println!("checkpoint c{} of {} holds what the experiment starts from", start, text::display(&main_entry.name));
+    if !whole {
+        println!("  it is incomplete: `amber checkpoint show c{}` lists the files that it couldn't hold", start);
+    }
+    let parent_id = workspace::identity(&main_entry)?;
+    let created = if !filled {
+        workspace::make_dirs(&workspace::parent_of(&dir), 0o700).map_err(|errno| format!("can't make parent: {}", crate::describe(errno)))?;
+        match sys::mkdir_at(sys::AT_FDCWD, &dir, 0o700) {
+            Ok(()) => true,
+            Err(sys::EEXIST) => false,
+            Err(errno) => return failed(format!("can't make {}: {}", text::display(&dir), crate::describe(errno))),
+        }
+    } else {
+        false
+    };
+    let give_up = |message: String| -> Result<u8, Problem> {
+        if created {
+            let _ = sys::unlink_at(sys::AT_FDCWD, &dir, true);
+        }
+        failed(message)
+    };
+    let (dir_fd, resolved) = match crate::canonical(&dir) {
+        Ok(it) => it,
+        Err(errno) => return give_up(format!("can't open {}: {}", text::display(&dir), crate::describe(errno))),
+    };
+    sys::close(dir_fd);
+    // Files inside the workspace's own tree are the workspace's: written through the experiment's
+    // mount, they would be changes that the workspace's mount never saw.
+    let inside = |path: &[u8], root: &[u8]| path == root || (path.len() > root.len() && path.starts_with(root) && path[root.len()] == b'/');
+    if inside(&resolved, &main_entry.backing) || inside(&main_entry.backing, &resolved) || inside(&resolved, &main_entry.mountpoint) {
+        return give_up(format!(
+            "{} overlaps the workspace {}; an experiment's directory lies outside the workspace it is made from",
+            text::display(&resolved),
+            text::display(&main_entry.name)
+        ));
+    }
+    let code = workspace::enroll(workspace::NewWorkspace {
+        dir: dir.clone(),
+        name: Some(name.clone()),
+        mountpoint: args.value(b"--mountpoint").map(|it| it.to_vec()),
+        state: None,
+        application: args.value(b"--application").map(|it| it.to_vec()),
+        automount: false,
+        hide_history: main_entry.hide_history,
+        git_exclude: false,
+        parent: Some((main_entry.name.clone(), parent_id.clone())),
+    });
+    if code != 0 {
+        if created {
+            let _ = sys::unlink_at(sys::AT_FDCWD, &dir, true);
+        }
+        return Ok(code);
+    }
+    if filled && overlay {
+        // The worktree's files become the checkpoint's. Nothing is deleted: a file that the
+        // checkpoint doesn't hold is left, and named.
+        let partial = |message: String| {
+            format!("{}; the experiment is registered, and part of the checkpoint's files were written: `amber experiment discard {}` drops it", message, shown)
+        };
+        let view = View::load(&main).map_err(&partial)?;
+        let files = view.store.checkpoint_files(start).map_err(|errno| partial(format!("can't read checkpoint c{}: {}", start, crate::describe(errno))))?;
+        let root = cli_restore::root_of(&main, None, &view).map_err(&partial)?;
+        let dir_fd = sys::open_absolute(&dir, sys::O_RDONLY | sys::O_DIRECTORY, 0)
+            .map_err(|errno| partial(format!("can't open {}: {}", text::display(&dir), crate::describe(errno))))?;
+        let (mut written, mut skipped) = (0, 0);
+        let mut known: Vec<Vec<u8>> = Vec::new();
+        for file in &files {
+            known.push(file.path.clone());
+            let bytes = match (file.state, stays_below(&file.path)) {
+                (State::Present(_), true) => view.bytes(file.state),
+                _ => None,
+            };
+            let bytes = match bytes {
+                Some(bytes) => bytes,
+                None => {
+                    if file.state != State::Absent {
+                        skipped += 1;
+                    }
+                    continue;
+                }
+            };
+            let mode = crate::view::mode_at(&root, &file.path).unwrap_or(0o644);
+            match overlay_file(dir_fd, &file.path, &bytes, mode) {
+                Ok(()) => written += 1,
+                Err(errno) => {
+                    println!("  left {}: {}", text::display(&file.path), crate::describe(errno));
+                    skipped += 1;
+                }
+            }
+        }
+        drop(view);
+        known.sort();
+        let mut ignore_path = dir.clone();
+        ignore_path.extend_from_slice(b"/.amberignore");
+        let ignore_file = client::read_file(&ignore_path, 1 << 20).ok().flatten().unwrap_or_default();
+        let rules = match amber_core::ignore::Rules::new(&ignore_file) {
+            Ok(rules) => Some(rules),
+            Err(_) => amber_core::ignore::Rules::new(b"").ok(),
+        };
+        let left = match &rules {
+            Some(rules) => files_not_in(dir_fd, rules, &known),
+            None => Vec::new(),
+        };
+        sys::close(dir_fd);
+        println!("wrote {} files of checkpoint c{} over {}", written, start, text::display(&dir));
+        if skipped > 0 {
+            println!("  {} files that the checkpoint couldn't hold, or that couldn't be written, were left as they are", skipped);
+        }
+        if !left.is_empty() {
+            println!("  {} files there aren't in the checkpoint, and were left:", left.len());
+            for path in &left {
+                println!("  kept {}", text::display(path));
+            }
+        }
+    } else if filled {
+        // A directory with files in it is the user's, such as a Git worktree. It is used as it is.
+        println!("{} has files, and is used as it is", text::display(&dir));
+    } else {
+        let partial = |message: String| {
+            format!("{}; the experiment is registered with part of its files: `amber experiment discard {}`, delete {}, and make it again", message, shown, text::display(&dir))
+        };
+        let view = View::load(&main).map_err(&partial)?;
+        let files = view.store.checkpoint_files(start).map_err(|errno| partial(format!("can't read checkpoint c{}: {}", start, crate::describe(errno))))?;
+        let root = cli_restore::root_of(&main, None, &view).map_err(&partial)?;
+        let mut made: Vec<u8> = Vec::new();
+        let (mut copied, mut skipped) = (0, 0);
+        for file in &files {
+            let bytes = match (file.state, stays_below(&file.path)) {
+                (State::Present(_), true) => view.bytes(file.state),
+                _ => None,
+            };
+            let bytes = match bytes {
+                Some(bytes) => bytes,
+                None => {
+                    if file.state != State::Absent {
+                        skipped += 1;
+                    }
+                    continue;
+                }
+            };
+            let mut full = dir.clone();
+            full.push(b'/');
+            full.extend_from_slice(&file.path);
+            let parent = full[..full.len() - file.path.rsplit(|byte| *byte == b'/').next().map(|it| it.len() + 1).unwrap_or(0)].to_vec();
+            if parent != made {
+                workspace::make_dirs(&parent, 0o755).map_err(|errno| partial(format!("can't make {}: {}", text::display(&parent), crate::describe(errno))))?;
+                made = parent;
+            }
+            // The checkpoint holds no modes. The file's mode in the workspace now is the best there is.
+            let mode = crate::view::mode_at(&root, &file.path).unwrap_or(0o644);
+            write_new(&full, &bytes, mode).map_err(|errno| partial(format!("can't write {}: {}", text::display(&full), crate::describe(errno))))?;
+            copied += 1;
+        }
+        println!("copied {} tracked files into {}", copied, text::display(&dir));
+        if skipped > 0 {
+            println!("  {} files that the checkpoint couldn't hold were left out", skipped);
+        }
+        println!("  ignored and untracked files, such as build output and .git, aren't copied; for a Git work tree,");
+        println!("  make a worktree yourself and pass it with --dir");
+    }
+    // The baseline says what the experiment started from, in its own history.
+    let all = client::workspaces()?;
+    let entry = registry::find(&all, &name).ok_or("the experiment isn't in the registry after registering it".to_string())?.clone();
+    let made = Command::new(b"checkpoint", &[b"baseline", b"baseline", b""]);
+    let (lines, code) = client::send(&client::target_of(&entry), &made)?;
+    let baseline = match (code, protocol::value_of(&lines, b"checkpoint").and_then(text::number)) {
+        (0, Some(id)) => id,
+        _ => {
+            client::print_reply(&lines);
+            return failed(format!("the experiment is registered, but its baseline couldn't be recorded; `amber experiment discard {}` drops it", shown));
+        }
+    };
+    let mut registry = workspace::lock_registry()?;
+    let written = match registry.workspaces.iter_mut().find(|it| it.name == name && it.backing == resolved && it.parent_id.as_ref() == Some(&parent_id)) {
+        Some(it) => {
+            it.baseline = Some(baseline);
+            registry.write()
+        }
+        None => Err("the experiment left the registry while it was being made".to_string()),
+    };
+    registry.close();
+    written?;
+    println!("its baseline is checkpoint c{} in its own history{}", baseline, if protocol::value_of(&lines, b"complete") == Some(b"yes") { "" } else { " (incomplete)" });
+    println!("point the tool at {} once it is mounted; everything that changes there is the experiment's", text::display(&entry.mountpoint));
+    println!("then: amber experiment review {}   amber experiment import {}", shown, shown);
+    Ok(0)
+}
+
+/// `amber experiment list`
+fn list(args: &Args) -> Result<u8, Problem> {
+    let mut rows = Vec::new();
+    for entry in client::workspaces()?.iter().filter(|it| it.parent.is_some()) {
+        rows.push(vec![
+            text::display(&entry.name),
+            text::display(entry.parent.as_deref().unwrap_or(b"")),
+            entry.baseline.map(|id| format!("c{}", id)).unwrap_or("none".to_string()),
+            if crate::state_of_mount(&entry.mountpoint).is_some() { "mounted" } else { "not mounted" }.to_string(),
+            text::display(&entry.mountpoint),
+            text::display(&entry.backing),
+        ]);
+    }
+    if rows.is_empty() {
+        println!("There are no experiments. `amber experiment new NAME` makes one.");
+    } else {
+        print!("{}", render::table(&["experiment", "of", "baseline", "", "mountpoint", "directory"], &rows, &args.style()));
+    }
+    Ok(0)
+}
+
+fn name_of(args: &Args, what: &str) -> Result<Vec<u8>, Problem> {
+    match args.positional.get(1) {
+        Some(name) => Ok(name.clone()),
+        None => cli_restore::usage(&format!("experiment {} needs the experiment's NAME", what)),
+    }
+}
+
+fn print_unheld(survey: &Survey) {
+    if !survey.unheld.is_empty() {
+        println!("\nNot compared, because a checkpoint couldn't hold them:");
+        for (path, reason) in &survey.unheld {
+            println!("  {} ({})", text::display(path), reason);
+        }
+    }
+}
+
+/// `amber experiment review NAME` and `amber experiment diff NAME [PATH]...`
+fn review(args: &Args, diffs: bool) -> Result<u8, Problem> {
+    let name = name_of(args, if diffs { "diff" } else { "review" })?;
+    let (entry, main) = experiment_named(&name)?;
+    let filters: Vec<Vec<u8>> = args.positional[2..].to_vec();
+    let survey = survey(&entry, &filters, b"review", true)?;
+    // The review keeps nothing: the checkpoint was only a way to read the tree.
+    forget_checkpoint(&client::target_of(&entry), survey.snapshot);
+    if diffs {
+        for delta in &survey.deltas {
+            cli_restore::print_diff(&delta.path, delta.base, delta.base_bytes.clone(), delta.theirs, delta.theirs_bytes.clone(), args.has(b"--stat"));
+        }
+        if survey.deltas.is_empty() {
+            println!("No differences.");
+        }
+        print_unheld(&survey);
+        return Ok(0);
+    }
+    println!("Experiment {}, made from {}", text::display(&entry.name), text::display(&main.name));
+    println!(
+        "{} {} changed since its baseline c{}{}",
+        survey.deltas.len(),
+        if survey.deltas.len() == 1 { "file" } else { "files" },
+        entry.baseline.unwrap_or(0),
+        if survey.complete { "" } else { " · a checkpoint is incomplete, so this may not be all" }
+    );
+    println!("attribution: confirmed, by its own workspace: whatever changed these files, it changed them here");
+    if let Some(tests) = &survey.tests {
+        println!("tests: {}", tests);
+    }
+    for line in &survey.benchmarks {
+        println!("benchmark: {}", line);
+    }
+    let rows: Vec<FileRow> = survey
+        .deltas
+        .iter()
+        .map(|delta| {
+            let (added, removed) = counts(delta);
+            FileRow { path: delta.path.clone(), tag: tag_of(delta).to_string(), added, removed, note: String::new() }
+        })
+        .collect();
+    if !rows.is_empty() {
+        println!();
+        print!("{}", render::files(&rows, &args.style()));
+    }
+    print_unheld(&survey);
+    let shown = text::display(&entry.name);
+    println!("\nCompare: amber experiment diff {}   Import: amber experiment import {}", shown, shown);
+    Ok(0)
+}
+
+/// The plan that imports an experiment's changes into the workspace it came from, the survey that
+/// it was made from, and that workspace's daemon, if one answers. The survey's checkpoint is the
+/// caller's to keep or to forget.
+pub fn import_plan(entry: &Workspace, main: &Workspace, filters: &[Vec<u8>]) -> Result<(Plan, Survey, Option<client::Live>), String> {
+    let target = client::target_of(main);
+    let label = format!("imported into {}", text::display(&main.name));
+    let survey = survey(entry, filters, label.as_bytes(), true)?;
+    let live = client::live(&target);
+    let root = match &live {
+        Some(live) => live.mountpoint.clone(),
+        None => main.backing.clone(),
+    };
+    let mut files = Vec::new();
+    for delta in &survey.deltas {
+        // The experiment's version is what the plan would put there, and its baseline is what
+        // the workspace is expected to hold still.
+        let base_bytes = delta.base_bytes.clone();
+        let mut planned =
+            cli_restore::judge(&root, &delta.path, delta.theirs, delta.theirs_bytes.clone(), delta.base, &|| base_bytes.clone(), Confidence::Confirmed, survey.complete, false);
+        planned.mode = delta.mode;
+        planned.note = match planned.decision {
+            Decision::Exact => "unchanged here since the experiment began".to_string(),
+            Decision::Review if !survey.complete => "a checkpoint of the experiment is incomplete".to_string(),
+            Decision::Merged => "changed here too; merging keeps both".to_string(),
+            Decision::Conflict if planned.conflicts == 1 => "changed here too, and one place overlaps".to_string(),
+            Decision::Conflict if planned.conflicts > 1 => format!("changed here too, and {} places overlap", planned.conflicts),
+            Decision::Conflict if planned.current == State::Absent => "deleted here since the experiment began".to_string(),
+            Decision::Conflict if delta.base == State::Absent => "made on both sides, differently".to_string(),
+            Decision::Conflict if delta.theirs == State::Absent => "deleted there, changed here".to_string(),
+            Decision::Conflict => "changed here too, and can't be merged by lines".to_string(),
+            _ => planned.note,
+        };
+        files.push(planned);
+    }
+    let mut facts = vec![format!(
+        "{} {} changed there since its baseline c{}",
+        survey.deltas.len(),
+        if survey.deltas.len() == 1 { "file" } else { "files" },
+        entry.baseline.unwrap_or(0)
+    )];
+    if !survey.complete {
+        facts.push("a checkpoint of the experiment is incomplete, so every file needs your choice".to_string());
+    }
+    for (path, reason) in &survey.unheld {
+        facts.push(format!("not compared: {} ({})", text::display(path), reason));
+    }
+    let identity = workspace::identity(main)?;
+    if entry.parent_id.as_ref() != Some(&identity) {
+        return Err("the experiment parent has changed".to_string());
+    }
+    let plan = Plan {
+        identity,
+        imported: Some(workspace::identity(entry)?),
+        kind: records::RESTORE_IMPORT,
+        command: "experiment import".to_string(),
+        source: String::from_utf8_lossy(&entry.name).to_string(),
+        title: format!("Import experiment {} into {}", text::display(&entry.name), text::display(&main.name)),
+        facts,
+        files,
+    };
+    Ok((plan, survey, live))
+}
+
+/// `amber experiment import NAME [PATH]...`: the preview, or with `--apply TOKEN` the change.
+fn import(args: &Args) -> Result<u8, Problem> {
+    let name = name_of(args, "import")?;
+    let (entry, main) = experiment_named(&name)?;
+    let filters: Vec<Vec<u8>> = args.positional[2..].to_vec();
+    let target = client::target_of(&main);
+    let (plan, survey, live) = import_plan(&entry, &main, &filters)?;
+    let experiment = client::target_of(&entry);
+    let given = args.value(b"--apply").map(|it| it.to_vec());
+    let outcome = match &given {
+        Some(given) => cli_restore::apply(&target, live.as_ref(), &plan, args, given),
+        None => {
+            print!("{}", cli_restore::preview(&plan, &args.style()));
+            if live.is_none() {
+                println!("{} isn't mounted: this is a preview only, and applying needs the mount.", text::display(&main.name));
+            }
+            Ok(0)
+        }
+    };
+    // The experiment keeps a checkpoint of what was imported. A preview keeps nothing.
+    if given.is_some() && matches!(outcome, Ok(0)) {
+        println!("checkpoint c{} of the experiment holds what was imported", survey.snapshot);
+    } else {
+        forget_checkpoint(&experiment, survey.snapshot);
+    }
+    outcome
+}
+
+/// `amber experiment compare [NAME]...`: the experiments side by side, and the files that more
+/// than one of them changed.
+fn compare(args: &Args) -> Result<u8, Problem> {
+    let all = client::workspaces()?;
+    let names: Vec<Vec<u8>> = if args.positional.len() > 1 {
+        args.positional[1..].to_vec()
+    } else {
+        all.iter().filter(|it| it.parent.is_some()).map(|it| it.name.clone()).collect()
+    };
+    if names.is_empty() {
+        println!("There are no experiments to compare.");
+        return Ok(0);
+    }
+    let mut rows = Vec::new();
+    // For each path, which experiments changed it, and to what.
+    let mut touched: Vec<(Vec<u8>, Vec<(String, State)>)> = Vec::new();
+    for name in &names {
+        let (entry, main) = experiment_named(name)?;
+        let survey = survey(&entry, &[], b"compare", true)?;
+        forget_checkpoint(&client::target_of(&entry), survey.snapshot);
+        let (mut added, mut removed) = (0, 0);
+        for delta in &survey.deltas {
+            let (plus, minus) = counts(delta);
+            added += plus.unwrap_or(0);
+            removed += minus.unwrap_or(0);
+            let shown = text::display(&entry.name);
+            match touched.iter_mut().find(|it| it.0 == delta.path) {
+                Some(found) => found.1.push((shown, delta.theirs)),
+                None => touched.push((delta.path.clone(), vec![(shown, delta.theirs)])),
+            }
+        }
+        rows.push(vec![
+            text::display(&entry.name),
+            text::display(&main.name),
+            format!("{}{}", survey.deltas.len(), if survey.complete { "" } else { "+" }),
+            format!("+{} -{}", added, removed),
+            survey.tests.clone().unwrap_or("none reported".to_string()),
+            if survey.benchmarks.is_empty() { "none reported".to_string() } else { survey.benchmarks.join(", ") },
+        ]);
+    }
+    print!("{}", render::table(&["experiment", "of", "files", "lines", "tests", "benchmarks"], &rows, &args.style()));
+    touched.retain(|it| it.1.len() > 1);
+    touched.sort_by(|a, b| a.0.cmp(&b.0));
+    if !touched.is_empty() {
+        println!("\nChanged by more than one experiment:");
+        for (path, by) in &touched {
+            let same = by.iter().all(|it| it.1 == by[0].1);
+            let who: Vec<&str> = by.iter().map(|it| it.0.as_str()).collect();
+            println!("  {}  {} ({})", text::display(path), who.join(", "), if same { "the same result" } else { "different results" });
+        }
+    }
+    println!("\nTests and benchmarks are what was reported in each experiment; Amber ran nothing.");
+    Ok(0)
+}
+
+/// `amber experiment discard NAME`: drops the experiment from the registry, and deletes nothing.
+fn discard(args: &Args) -> Result<u8, Problem> {
+    let name = name_of(args, "discard")?;
+    let (entry, _) = match experiment_named(&name) {
+        Ok(it) => it,
+        // An experiment whose workspace is gone can still be dropped.
+        Err(message) => match registry::find(&client::workspaces()?, &name) {
+            Some(entry) if entry.parent.is_some() => (entry.clone(), entry.clone()),
+            _ => return failed(message),
+        },
+    };
+    let code = workspace::discard(&entry.name, args.value(b"--workspace"));
+    if code == 0 {
+        println!("  nothing was deleted: remove {} yourself when you no longer want its files", text::display(&entry.backing));
+    }
+    Ok(code)
+}
+
+/// Runs `amber experiment ...`.
+pub fn run(args: &[Vec<u8>]) -> Result<u8, Problem> {
+    let args = Args::parse(
+        args,
+        &[b"--dir", b"--mountpoint", b"--apply", b"--select", b"--theirs", b"--keep", b"--from", b"--application"],
+        &[b"--all", b"--stat", b"--overlay"],
+    )?;
+    match args.positional.first().map(|it| it.as_slice()) {
+        Some(b"new") => new(&args),
+        Some(b"list") => list(&args),
+        Some(b"review") => review(&args, false),
+        Some(b"diff") => review(&args, true),
+        Some(b"import") => import(&args),
+        Some(b"compare") => compare(&args),
+        Some(b"discard") => discard(&args),
+        _ => cli_restore::usage("experiment takes new, list, review, diff, compare, import or discard"),
+    }
+}

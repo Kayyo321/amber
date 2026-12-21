@@ -1,0 +1,553 @@
+//! Integrations that don't speak MCP, such as hooks and wrapper scripts. `amber adapter` introduces
+//! one to a mounted workspace's daemon, and `amber notify` reports what it does: a task that starts
+//! or ends, a result, a checkpoint that it asks for, a restoration that it proposes.
+//!
+//! An integration reports and proposes. It never applies a restoration: the daemon refuses the
+//! capability, and nothing here sends the request. Everything that carries a token needs the
+//! workspace's daemon, so each command asks first whether one answers, and fails loudly if not.
+
+#![dialect(Rust)]
+
+use amber_core::procfs;
+use amber_plan::integration::Capability;
+use amber_review::protocol::{self, Command};
+use amber_review::text;
+use amber_term::render;
+
+use crate::client::{self, Args, Target};
+use crate::ops;
+use crate::sys;
+use crate::view::{self, Subject, View};
+
+use crate::mcp::USAGE;
+
+const HELP: &str = "Each command also takes --workspace NAME or --state DIR, and needs the workspace mounted.
+
+adapter register prints the integration's number and a token. The token is a handle for this
+mount only: pass it back as --token with everything that the integration reports. LIST is
+comma-separated, and by default
+  task.started,task.completed,task.failed,checkpoint.request,test.result,benchmark.result,restore.propose
+No integration can have restore.apply.
+
+notify task-started prints the new session, such as `session: s4`. From that moment until the
+session ends, Amber ties every change made by process PID, and by the processes that it starts,
+to the session. PID is by default the process that ran `amber notify`: the agent or its shell.
+Changes made earlier, by other processes, in a container or over SSH are not tied.
+
+notify propose-restore changes nothing. It records a proposal, which the user reviews and applies
+with `amber undo REF` or `amber restore REF`.";
+
+/// What an integration declares if it doesn't say.
+pub const DEFAULT_CAPABILITIES: &[u8] = b"task.started,task.completed,task.failed,checkpoint.request,test.result,benchmark.result,restore.propose";
+
+/// What a command that needs the daemon says when none answers. `client::send` says the same for
+/// the requests that it knows need one.
+pub const NOT_MOUNTED: &str = "the workspace isn't mounted, and this needs its daemon; `amber workspace open NAME` mounts it";
+
+/// The daemon's limits on an integration's name and on a session's or a checkpoint's.
+pub const MAX_ADAPTER_NAME: usize = 100;
+pub const MAX_NAME: usize = 200;
+
+/// The longest task, summary or note. A request is one line of 64 KiB, and a byte may take three.
+pub const MAX_TEXT: usize = 4096;
+
+/// The longest token that is sent. The daemon's are 32 hex digits.
+pub const MAX_TOKEN: usize = 128;
+
+/// Sends a request that only a mounted workspace's daemon may serve, and returns its reply. With
+/// nothing mounted, the reply is the refusal with the exit status `ops::UNMOUNTED`, and nothing is
+/// sent: `client::send` would run some of these requests here, against the index alone.
+pub fn request(target: &Target, command: &Command) -> Result<(Vec<Vec<u8>>, u8), String> {
+    if client::live(target).is_none() {
+        return Ok((vec![format!("amber: {}", NOT_MOUNTED).into_bytes()], ops::UNMOUNTED));
+    }
+    client::send(target, command)
+}
+
+/// Writes all of `bytes` to `fd`. `false` if whatever read it is gone.
+pub fn write_all(fd: u32, bytes: &[u8]) -> bool {
+    let mut at = 0;
+    while at < bytes.len() {
+        match sys::write(fd, &bytes[at..]) {
+            Ok(0) => return false,
+            Ok(count) => at += count,
+            Err(sys::EINTR) => {}
+            Err(sys::EAGAIN) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// Prints text to standard output. A script that took the line it wanted and left, as `head -1`
+/// does, is no failure of the command, so this doesn't stop on a reader that is gone.
+pub fn say(text: &str) {
+    let mut bytes = text.as_bytes().to_vec();
+    if bytes.last() != Some(&b'\n') {
+        bytes.push(b'\n');
+    }
+    let _ = write_all(1, &bytes);
+}
+
+/// Prints a reply's lines, as `client::print_reply` does: those that start with `amber:` go to
+/// standard error.
+fn say_reply(lines: &[Vec<u8>]) {
+    for line in lines {
+        if line.starts_with(b"amber:") {
+            eprintln!("{}", text::display_line(line));
+        } else {
+            say(&text::display_line(line));
+        }
+    }
+}
+
+/// The number of a session named as `s12` or `12`.
+pub fn session_id(word: &[u8]) -> Option<u64> {
+    match word.first() {
+        Some(b's') => text::number(&word[1..]),
+        _ => text::number(word),
+    }
+}
+
+/// A process as its number and the name that procfs gives now. The name is a label.
+pub fn process_label(pid: u32) -> String {
+    match client::read_file(format!("/proc/{}/comm", pid).as_bytes(), 64) {
+        Ok(Some(bytes)) => format!("process {} ({})", pid, text::display(&procfs::comm(&bytes))),
+        _ => format!("process {}", pid),
+    }
+}
+
+/// Why an integration can't declare `list`, if it can't. The daemon checks the same.
+pub fn check_capabilities(list: &[u8]) -> Result<(), String> {
+    for word in list.split(|byte| *byte == b',') {
+        if word.is_empty() {
+            continue;
+        }
+        match protocol::capability(word) {
+            Some(Capability::RestoreApply) => {
+                return Err("restore.apply isn't a capability that an integration can have; only the user applies a restoration".to_string())
+            }
+            Some(_) => {}
+            None => return Err(format!("unknown capability {}", text::display(word))),
+        }
+    }
+    Ok(())
+}
+
+/// What a proposal may name: a session, a group or a checkpoint that the workspace's index holds.
+pub fn proposal_target(target: &Target, word: &[u8]) -> Result<Subject, String> {
+    let subject = match view::parse_subject(word) {
+        Some(subject) => subject,
+        None => return Err(format!("{} doesn't name a session, a group or a checkpoint, such as s4, g120 or c7", text::display(&word[..word.len().min(64)]))),
+    };
+    let index = View::load(target)?;
+    match subject {
+        Subject::Session(_) | Subject::Group(_) => {
+            index.select(&subject, false, client::now_ns())?;
+        }
+        Subject::Checkpoint(id) => {
+            if index.checkpoint(id).is_none() {
+                return Err(format!("no checkpoint c{} in this workspace", id));
+            }
+        }
+        _ => return Err(format!("{} isn't a session, a group or a checkpoint", view::subject_name(&subject))),
+    }
+    Ok(subject)
+}
+
+/// What a proposal's reply tells its proposer: that nothing changed, and who applies it and how.
+pub fn proposal_lines(id: &[u8], subject: &Subject) -> Vec<String> {
+    let name = view::subject_name(subject);
+    let command = match subject {
+        Subject::Checkpoint(_) => format!("`amber restore {}`", name),
+        _ => format!("`amber undo {}`", name),
+    };
+    vec![
+        format!("proposal: {}", text::display(id)),
+        format!("nothing was changed: this records a proposal to restore {}, and no file was touched", name),
+        format!("only the user can apply it, at Amber's own interface: after reviewing it, with {}", command),
+    ]
+}
+
+enum Problem {
+    /// The command line is wrong: the usage, and exit status 2.
+    Usage(String),
+    /// The command line is right and can't be done: exit status 1.
+    Refused(String),
+}
+
+fn usage<T>(message: &str) -> Result<T, Problem> {
+    Err(Problem::Usage(message.to_string()))
+}
+
+fn refused<T>(message: String) -> Result<T, Problem> {
+    Err(Problem::Refused(message))
+}
+
+fn finish(outcome: Result<u8, Problem>) -> u8 {
+    match outcome {
+        Ok(code) => code,
+        Err(Problem::Usage(message)) => {
+            eprintln!("amber: {}\nusage:\n{}", message, USAGE);
+            2
+        }
+        Err(Problem::Refused(message)) => crate::fail(&message),
+    }
+}
+
+/// Refuses a flag that the command doesn't take, so that none is dropped without a word.
+fn only(args: &Args, what: &str, allowed: &[&[u8]]) -> Result<(), Problem> {
+    for (flag, _) in &args.flags {
+        let flag = flag.as_slice();
+        if !allowed.contains(&flag) && !client::COMMON_VALUES.contains(&flag) && !client::COMMON_SWITCHES.contains(&flag) {
+            return usage(&format!("{} doesn't take {}", what, text::display(flag)));
+        }
+    }
+    Ok(())
+}
+
+/// The token that the command passes back. An empty one would be no token at all, which the daemon
+/// takes for a request from the user's own tools.
+fn token_of(args: &Args) -> Result<Vec<u8>, Problem> {
+    match args.value(b"--token") {
+        Some(token) if token.is_empty() => refused("--token is empty; pass the token that `amber adapter register` printed".to_string()),
+        Some(token) if token.len() > MAX_TOKEN => refused("--token is too long to be a token".to_string()),
+        Some(token) => Ok(token.to_vec()),
+        None => usage("this needs --token, which `amber adapter register` prints"),
+    }
+}
+
+/// The value of `flag`, or nothing if it wasn't given. A value longer than `most` is refused.
+fn words(args: &Args, flag: &[u8], most: usize) -> Result<Vec<u8>, Problem> {
+    match args.value(flag) {
+        Some(value) if value.len() > most => refused(format!("{} takes at most {} bytes", text::display(flag), most)),
+        Some(value) => Ok(value.to_vec()),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// As `words`, for a flag that has to be given and not be empty.
+fn needed(args: &Args, flag: &[u8], most: usize) -> Result<Vec<u8>, Problem> {
+    if !args.has(flag) {
+        return usage(&format!("this needs {}", text::display(flag)));
+    }
+    let value = words(args, flag, most)?;
+    if value.is_empty() {
+        return refused(format!("{} is empty", text::display(flag)));
+    }
+    Ok(value)
+}
+
+/// The session that `--session` names, as the number that the daemon takes, or nothing.
+fn session_word(args: &Args, required: bool) -> Result<Vec<u8>, Problem> {
+    match args.value(b"--session") {
+        Some(word) => match session_id(word) {
+            Some(id) => Ok(id.to_string().into_bytes()),
+            None => refused(format!("{} doesn't name a session, such as s4", text::display(&word[..word.len().min(64)]))),
+        },
+        None if required => usage("this needs --session"),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn target_of(args: &Args) -> Result<Target, Problem> {
+    client::resolve(args, None).map_err(Problem::Refused)
+}
+
+/// Sends `command` to the daemon. `Ok` with its lines if it did it; otherwise prints what it said
+/// and gives its exit status.
+fn exchange(target: &Target, command: &Command) -> Result<Result<Vec<Vec<u8>>, u8>, Problem> {
+    let (lines, code) = request(target, command).map_err(Problem::Refused)?;
+    if code != 0 {
+        say_reply(&lines);
+        // A refusal with nothing to say still isn't a success.
+        if !lines.iter().any(|line| line.starts_with(b"amber:")) {
+            eprintln!("amber: the daemon refused the request");
+        }
+        return Ok(Err(code));
+    }
+    Ok(Ok(lines))
+}
+
+/// Runs `command` if it is `adapter` or `notify`, and returns its exit status.
+pub fn run(command: &[u8], args: &[Vec<u8>]) -> Option<u8> {
+    match command {
+        b"adapter" => Some(finish(adapter(args))),
+        b"notify" => Some(finish(notify(args))),
+        _ => None,
+    }
+}
+
+fn help() -> u8 {
+    say(&format!("usage:\n{}\n\n{}", USAGE, HELP));
+    0
+}
+
+const ADAPTER_VALUES: [&[u8]; 2] = [b"--capabilities", b"--token"];
+const HELP_SWITCH: [&[u8]; 1] = [b"--help"];
+const REGISTER_FLAGS: [&[u8]; 1] = [b"--capabilities"];
+const TOKEN_FLAGS: [&[u8]; 1] = [b"--token"];
+
+fn adapter(args: &[Vec<u8>]) -> Result<u8, Problem> {
+    let args = Args::parse(args, &ADAPTER_VALUES, &HELP_SWITCH).map_err(Problem::Usage)?;
+    if args.has(b"--help") {
+        return Ok(help());
+    }
+    match args.positional.first().map(|it| it.as_slice()) {
+        Some(b"register") => register(&args),
+        Some(b"list") => list(&args),
+        Some(b"disconnect") => disconnect(&args),
+        _ => usage("adapter needs register, list or disconnect"),
+    }
+}
+
+fn register(args: &Args) -> Result<u8, Problem> {
+    only(args, "adapter register", &REGISTER_FLAGS)?;
+    let name = match args.positional.as_slice() {
+        [_, name] => name.clone(),
+        _ => return usage("adapter register needs one NAME"),
+    };
+    if name.is_empty() || name.len() > MAX_ADAPTER_NAME {
+        return refused(format!("an integration needs a name of at most {} bytes", MAX_ADAPTER_NAME));
+    }
+    let capabilities = args.value(b"--capabilities").unwrap_or(DEFAULT_CAPABILITIES).to_vec();
+    if capabilities.len() > MAX_TEXT {
+        return refused("--capabilities is too long".to_string());
+    }
+    check_capabilities(&capabilities).map_err(Problem::Refused)?;
+    let target = target_of(args)?;
+    match exchange(&target, &Command::new(b"adapter-register", &[name.as_slice(), capabilities.as_slice()]))? {
+        Ok(lines) => {
+            // The integration's number and its token, which the caller has to have.
+            say_reply(&lines);
+            Ok(0)
+        }
+        Err(code) => Ok(code),
+    }
+}
+
+fn disconnect(args: &Args) -> Result<u8, Problem> {
+    only(args, "adapter disconnect", &TOKEN_FLAGS)?;
+    if args.positional.len() != 1 {
+        return usage("adapter disconnect takes only --token");
+    }
+    let token = token_of(args)?;
+    let target = target_of(args)?;
+    match exchange(&target, &Command::new(b"adapter-disconnect", &[token.as_slice()]))? {
+        Ok(lines) => {
+            say_reply(&lines);
+            Ok(0)
+        }
+        Err(code) => Ok(code),
+    }
+}
+
+/// The integrations that the index records. Never their tokens.
+fn list(args: &Args) -> Result<u8, Problem> {
+    only(args, "adapter list", &[])?;
+    if args.positional.len() != 1 {
+        return usage("adapter list takes no name");
+    }
+    let target = target_of(args)?;
+    let offset = args.offset().map_err(Problem::Refused)?;
+    let index = View::load(&target).map_err(Problem::Refused)?;
+    // The index keeps an integration as connected until the next mount, so only a daemon that
+    // answers makes it so.
+    let mounted = client::live(&target).is_some();
+    if index.adapters.is_empty() {
+        say("no integration has registered with this workspace");
+        return Ok(0);
+    }
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for adapter in &index.adapters {
+        let connected = match (adapter.connected, mounted) {
+            (true, true) => "yes",
+            (true, false) => "no (not mounted)",
+            (false, _) => "no",
+        };
+        let peer = match (adapter.verified, adapter.pid) {
+            // The process that registered, as the kernel named it then. It may have ended since.
+            (true, Some(pid)) => format!("process {} at registration", pid),
+            (true, None) => "seen at registration".to_string(),
+            (false, _) => "not seen".to_string(),
+        };
+        rows.push(vec![
+            adapter.id.to_string(),
+            text::display(&adapter.name),
+            text::display(&adapter.capabilities),
+            connected.to_string(),
+            peer,
+            View::stamp(adapter.time_ns, offset),
+        ]);
+    }
+    say(&render::table(&["ID", "NAME (a label)", "DECLARED", "CONNECTED", "PEER", "REGISTERED"], &rows, &args.style()));
+    Ok(0)
+}
+
+const NOTIFY_VALUES: [&[u8]; 8] = [b"--token", b"--name", b"--task", b"--pid", b"--session", b"--summary", b"--value", b"--note"];
+const NOTIFY_SWITCHES: [&[u8]; 3] = [b"--pass", b"--fail", b"--help"];
+const STARTED_FLAGS: [&[u8]; 4] = [b"--token", b"--name", b"--task", b"--pid"];
+const ENDED_FLAGS: [&[u8]; 2] = [b"--token", b"--session"];
+const TESTS_FLAGS: [&[u8]; 6] = [b"--token", b"--pass", b"--fail", b"--name", b"--summary", b"--session"];
+const BENCHMARK_FLAGS: [&[u8]; 5] = [b"--token", b"--name", b"--value", b"--summary", b"--session"];
+const PROPOSE_FLAGS: [&[u8]; 2] = [b"--token", b"--note"];
+
+fn notify(args: &[Vec<u8>]) -> Result<u8, Problem> {
+    let args = Args::parse(args, &NOTIFY_VALUES, &NOTIFY_SWITCHES).map_err(Problem::Usage)?;
+    if args.has(b"--help") {
+        return Ok(help());
+    }
+    let event = match args.positional.first() {
+        Some(event) => event.clone(),
+        None => return usage("notify needs an event, such as task-started"),
+    };
+    let rest = &args.positional[1..];
+    match event.as_slice() {
+        b"task-started" => {
+            only(&args, "notify task-started", &STARTED_FLAGS)?;
+            if !rest.is_empty() {
+                return usage("notify task-started takes its name as --name");
+            }
+            let token = token_of(&args)?;
+            let name = needed(&args, b"--name", MAX_NAME)?;
+            let task = words(&args, b"--task", MAX_TEXT)?;
+            let pid = match args.value(b"--pid") {
+                Some(word) => match text::number(word) {
+                    Some(pid) if pid > 1 && pid <= u32::MAX as u64 => pid as u32,
+                    _ => return refused("--pid names a running process by its number".to_string()),
+                },
+                // This process ends at once, so it is the one that ran it whose changes count.
+                None => match sys::parent_pid() {
+                    pid if pid > 1 => pid,
+                    _ => return refused("the process that ran this is gone, so there is none to tie changes to; pass --pid".to_string()),
+                },
+            };
+            let target = target_of(&args)?;
+            let number = pid.to_string();
+            let command = Command::new(b"session-register", &[token.as_slice(), name.as_slice(), task.as_slice(), number.as_bytes()]);
+            match exchange(&target, &command)? {
+                Ok(lines) => match protocol::value_of(&lines, b"session").and_then(text::number) {
+                    Some(id) => {
+                        say(&format!("session: s{}", id));
+                        say(&format!("tied: changes by {} and by what it starts, from now until the session ends", process_label(pid)));
+                        // The daemon confirms only a session of the registering process's own tree.
+                        if let Some(why) = protocol::value_of(&lines, b"unconfirmed") {
+                            say(&format!("unconfirmed: {}", text::display(why)));
+                        }
+                        Ok(0)
+                    }
+                    None => refused("the daemon didn't say which session it began".to_string()),
+                },
+                Err(code) => Ok(code),
+            }
+        }
+        b"task-completed" | b"task-failed" => {
+            only(&args, "notify task-completed and task-failed", &ENDED_FLAGS)?;
+            if !rest.is_empty() {
+                return usage("the session is named with --session");
+            }
+            let token = token_of(&args)?;
+            let session = session_word(&args, true)?;
+            let outcome: &[u8] = if event == b"task-failed" { b"failed" } else { b"completed" };
+            let target = target_of(&args)?;
+            report(&target, &Command::new(b"session-end", &[session.as_slice(), outcome, token.as_slice()]))
+        }
+        b"test-result" => {
+            only(&args, "notify test-result", &TESTS_FLAGS)?;
+            if !rest.is_empty() {
+                return usage("notify test-result takes only flags");
+            }
+            let token = token_of(&args)?;
+            let passed: &[u8] = match (args.has(b"--pass"), args.has(b"--fail")) {
+                (true, false) => b"pass",
+                (false, true) => b"fail",
+                _ => return usage("notify test-result needs --pass or --fail, and not both"),
+            };
+            let name = words(&args, b"--name", MAX_NAME)?;
+            let summary = words(&args, b"--summary", MAX_TEXT)?;
+            let session = session_word(&args, false)?;
+            let target = target_of(&args)?;
+            let command =
+                Command::new(b"result", &[b"tests", passed, name.as_slice(), b"", summary.as_slice(), session.as_slice(), b"", token.as_slice()]);
+            report(&target, &command)
+        }
+        b"benchmark-result" => {
+            only(&args, "notify benchmark-result", &BENCHMARK_FLAGS)?;
+            if !rest.is_empty() {
+                return usage("notify benchmark-result takes only flags");
+            }
+            let token = token_of(&args)?;
+            let name = needed(&args, b"--name", MAX_NAME)?;
+            let value = needed(&args, b"--value", MAX_NAME)?;
+            let summary = words(&args, b"--summary", MAX_TEXT)?;
+            let session = session_word(&args, false)?;
+            let target = target_of(&args)?;
+            let command = Command::new(
+                b"result",
+                &[b"benchmark", b"", name.as_slice(), value.as_slice(), summary.as_slice(), session.as_slice(), b"", token.as_slice()],
+            );
+            report(&target, &command)
+        }
+        b"checkpoint" => {
+            only(&args, "notify checkpoint", &TOKEN_FLAGS)?;
+            let name: &[u8] = match rest {
+                [] => b"",
+                [name] if name.len() <= MAX_NAME => name.as_slice(),
+                [_] => return refused(format!("a checkpoint's name is at most {} bytes", MAX_NAME)),
+                _ => return usage("notify checkpoint takes at most one NAME"),
+            };
+            let token = token_of(&args)?;
+            let target = target_of(&args)?;
+            match exchange(&target, &Command::new(b"checkpoint", &[b"requested", name, token.as_slice()]))? {
+                Ok(lines) => {
+                    for line in &lines {
+                        // A checkpoint is named as the other commands take it, such as `c7`.
+                        match protocol::value_of(std::slice::from_ref(line), b"checkpoint") {
+                            Some(id) => say(&format!("checkpoint: c{}", text::display(id))),
+                            None => say(&text::display_line(line)),
+                        }
+                    }
+                    Ok(0)
+                }
+                Err(code) => Ok(code),
+            }
+        }
+        b"propose-restore" => {
+            only(&args, "notify propose-restore", &PROPOSE_FLAGS)?;
+            let word = match rest {
+                [word] => word.clone(),
+                _ => return usage("notify propose-restore needs one REF, such as s4 or c7"),
+            };
+            let token = token_of(&args)?;
+            let note = words(&args, b"--note", MAX_TEXT)?;
+            let target = target_of(&args)?;
+            if client::live(&target).is_none() {
+                eprintln!("amber: {}", NOT_MOUNTED);
+                return Ok(ops::UNMOUNTED);
+            }
+            let subject = proposal_target(&target, &word).map_err(Problem::Refused)?;
+            let name = view::subject_name(&subject);
+            match exchange(&target, &Command::new(b"proposal", &[name.as_bytes(), note.as_slice(), token.as_slice()]))? {
+                Ok(lines) => {
+                    for line in proposal_lines(protocol::value_of(&lines, b"proposal").unwrap_or(b"?"), &subject) {
+                        say(&line);
+                    }
+                    Ok(0)
+                }
+                Err(code) => Ok(code),
+            }
+        }
+        _ => usage(&format!("notify doesn't know the event {}", text::display(&event[..event.len().min(64)]))),
+    }
+}
+
+/// Sends a report and prints what the daemon answered.
+fn report(target: &Target, command: &Command) -> Result<u8, Problem> {
+    match exchange(target, command)? {
+        Ok(lines) => {
+            say_reply(&lines);
+            Ok(0)
+        }
+        Err(code) => Ok(code),
+    }
+}

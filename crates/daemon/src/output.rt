@@ -1,0 +1,60 @@
+//! Where every `print!`, `println!`, `eprint!` and `eprintln!` of this crate writes. `main.rt` puts
+//! these in place of std's macros, which end the process with a panic when a write fails.
+//!
+//! A reader that took what it wanted and left, as `amber status | head -3` does, closes the pipe, and
+//! the next write to standard output fails with `EPIPE`. The command then ends at once and quietly,
+//! with exit status 141, the status a shell gives a command that a closed pipe ended. The runtime
+//! ignores `SIGPIPE` and that stays so: every write sees the error instead of a signal, and the
+//! daemon, `amber mcp` and the control socket handle it as an error where they write.
+//!
+//! A restoration prints nothing between `restore-begin` and `restore-end`, so an output that closes
+//! never cuts one short. Standard error is for messages: a write there that fails is dropped, and
+//! never ends a daemon.
+
+#![dialect(Rust)]
+
+use crate::sys;
+
+/// The exit status of a command whose standard output was closed under it: 128 and `SIGPIPE`.
+pub const CLOSED: i32 = 141;
+
+fn write_all(fd: u32, bytes: &[u8]) -> Result<(), i32> {
+    let mut at = 0;
+    while at < bytes.len() {
+        match sys::write(fd, &bytes[at..]) {
+            Ok(0) => return Err(sys::EIO),
+            Ok(count) => at += count,
+            Err(sys::EINTR) => {}
+            Err(sys::EAGAIN) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            Err(errno) => return Err(errno),
+        }
+    }
+    Ok(())
+}
+
+fn with_end(text: &str, line: bool) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(text.len() + 1);
+    bytes.extend_from_slice(text.as_bytes());
+    if line {
+        bytes.push(b'\n');
+    }
+    bytes
+}
+
+/// Writes to standard output. A reader that is gone ends the command quietly; a standard output
+/// that was closed before the command started takes nothing, as with std.
+pub fn put(text: &str, line: bool) {
+    match write_all(1, &with_end(text, line)) {
+        Ok(()) | Err(sys::EBADF) => {}
+        Err(sys::EPIPE) => std::process::exit(CLOSED),
+        Err(errno) => {
+            complain(&format!("amber: can't write the output: {}", crate::describe(errno)), true);
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Writes to standard error, and drops what can't be written.
+pub fn complain(text: &str, line: bool) {
+    let _ = write_all(2, &with_end(text, line));
+}

@@ -1,0 +1,266 @@
+//! The workspace registry: which backing directories Amber manages, and where each is mounted. It is
+//! one small file in the user's private state directory. Line 1 names the format; each later line is
+//! `workspace` and escaped words, so a path with a space or a newline is still one word.
+
+#![dialect(Rust)]
+
+use crate::text;
+
+/// The first line of the file.
+pub const HEADER: &[u8] = b"amber-registry 1";
+
+/// The longest workspace name.
+pub const NAME_MAX: usize = 64;
+
+/// A registered workspace.
+#[derive(Clone)]
+pub struct Workspace {
+    pub name: Vec<u8>,
+    /// The ordinary directory that owns the live files.
+    pub backing: Vec<u8>,
+    /// Where applications open it.
+    pub mountpoint: Vec<u8>,
+    /// Its private history and metadata.
+    pub state: Vec<u8>,
+    /// Whether a login service mounts it.
+    pub automount: bool,
+    /// Whether the mount hides `.amber`, so an application that indexes the folder finds no history.
+    pub hide_history: bool,
+    /// For an experiment, the workspace that it was made from.
+    pub parent: Option<Vec<u8>>,
+    /// Durable identity of the parent history and backing tree, independent of its display name.
+    pub parent_id: Option<Vec<u8>>,
+    /// For an experiment, its baseline checkpoint, in its own state.
+    pub baseline: Option<u64>,
+    /// The application that the user said they open it in. A label, never evidence.
+    pub application: Option<Vec<u8>>,
+}
+
+/// Whether `name` can name a workspace: 1 to 64 letters, digits, `.`, `_` and `-`, starting with a
+/// letter or a digit. So it is one path component, one word, and never an option.
+pub fn valid_name(name: &[u8]) -> bool {
+    if name.is_empty() || name.len() > NAME_MAX {
+        return false;
+    }
+    if !name[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    name.iter().all(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'.' | b'_' | b'-'))
+}
+
+/// A name for a directory's workspace, from its last component: the characters that a name allows,
+/// with the others as `-`.
+pub fn name_from(path: &[u8]) -> Vec<u8> {
+    let last = path.rsplit(|byte| *byte == b'/').find(|part| !part.is_empty()).unwrap_or(b"");
+    let mut name: Vec<u8> = Vec::new();
+    for &byte in last {
+        if name.len() == NAME_MAX {
+            break;
+        }
+        if byte.is_ascii_alphanumeric() || (!name.is_empty() && matches!(byte, b'.' | b'_' | b'-')) {
+            name.push(byte);
+        } else if !name.is_empty() {
+            name.push(b'-');
+        }
+    }
+    if name.is_empty() { b"workspace".to_vec() } else { name }
+}
+
+/// What is wrong with a registry file.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ParseError {
+    /// The first line isn't a format that this version reads.
+    Format,
+    /// This line, counting from 1, isn't a workspace.
+    Line(usize),
+    /// Two workspaces on this line and an earlier one share a name.
+    Duplicate(usize),
+}
+
+fn flag(value: &[u8]) -> Option<bool> {
+    match value {
+        b"1" => Some(true),
+        b"0" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_line(line: &[u8]) -> Option<Workspace> {
+    let mut words = line.split(|byte| *byte == b' ');
+    if words.next()? != b"workspace" {
+        return None;
+    }
+    let name = text::unescape(words.next()?)?;
+    let backing = text::unescape(words.next()?)?;
+    let mountpoint = text::unescape(words.next()?)?;
+    let state = text::unescape(words.next()?)?;
+    if !valid_name(&name) || backing.first() != Some(&b'/') || mountpoint.first() != Some(&b'/') || state.first() != Some(&b'/') {
+        return None;
+    }
+    let mut workspace =
+        Workspace { name, backing, mountpoint, state, automount: false, hide_history: false, parent: None, parent_id: None, baseline: None, application: None };
+    for word in words {
+        let at = word.iter().position(|byte| *byte == b'=')?;
+        let value = &word[at + 1..];
+        match &word[..at] {
+            b"automount" => workspace.automount = flag(value)?,
+            b"hide-history" => workspace.hide_history = flag(value)?,
+            b"parent" => {
+                let parent = text::unescape(value)?;
+                if !valid_name(&parent) {
+                    return None;
+                }
+                workspace.parent = Some(parent);
+            }
+            b"parent-id" => workspace.parent_id = Some(text::unescape(value)?),
+            b"baseline" => workspace.baseline = Some(text::number(value)?),
+            b"application" => workspace.application = Some(text::unescape(value)?),
+            // A later version's key. This version keeps the workspace and drops the key.
+            _ => {}
+        }
+    }
+    Some(workspace)
+}
+
+/// Reads a registry file. An empty file has no workspaces.
+pub fn parse(file: &[u8]) -> Result<Vec<Workspace>, ParseError> {
+    let mut out: Vec<Workspace> = Vec::new();
+    if file.is_empty() {
+        return Ok(out);
+    }
+    let mut number = 0;
+    for line in file.split(|byte| *byte == b'\n') {
+        number += 1;
+        if number == 1 {
+            if line != HEADER {
+                return Err(ParseError::Format);
+            }
+            continue;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let workspace = parse_line(line).ok_or(ParseError::Line(number))?;
+        if out.iter().any(|it| it.name == workspace.name) {
+            return Err(ParseError::Duplicate(number));
+        }
+        out.push(workspace);
+    }
+    Ok(out)
+}
+
+/// Writes a registry file.
+pub fn encode(workspaces: &[Workspace]) -> Vec<u8> {
+    let mut out = HEADER.to_vec();
+    out.push(b'\n');
+    for workspace in workspaces {
+        out.extend_from_slice(b"workspace");
+        for word in [&workspace.name, &workspace.backing, &workspace.mountpoint, &workspace.state] {
+            out.push(b' ');
+            out.extend_from_slice(&text::escape(word));
+        }
+        if workspace.automount {
+            out.extend_from_slice(b" automount=1");
+        }
+        if workspace.hide_history {
+            out.extend_from_slice(b" hide-history=1");
+        }
+        if let Some(parent) = &workspace.parent {
+            out.extend_from_slice(b" parent=");
+            out.extend_from_slice(&text::escape(parent));
+        }
+        if let Some(id) = &workspace.parent_id {
+            out.extend_from_slice(b" parent-id=");
+            out.extend_from_slice(&text::escape(id));
+        }
+        if let Some(baseline) = workspace.baseline {
+            out.extend_from_slice(b" baseline=");
+            out.extend_from_slice(baseline.to_string().as_bytes());
+        }
+        if let Some(application) = &workspace.application {
+            out.extend_from_slice(b" application=");
+            out.extend_from_slice(&text::escape(application));
+        }
+        out.push(b'\n');
+    }
+    out
+}
+
+/// The workspace with this name.
+pub fn find<'a>(workspaces: &'a [Workspace], name: &[u8]) -> Option<&'a Workspace> {
+    workspaces.iter().find(|it| it.name == name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(name: &[u8]) -> Workspace {
+        Workspace {
+            name: name.to_vec(),
+            backing: b"/home/me/Projects/neura".to_vec(),
+            mountpoint: b"/home/me/Amber/neura".to_vec(),
+            state: b"/home/me/.local/state/amber/0123".to_vec(),
+            automount: false,
+            hide_history: false,
+            parent: None, parent_id: None,
+            baseline: None,
+            application: None,
+        }
+    }
+
+    #[test]
+    fn checks_names() {
+        for name in [&b"neura"[..], b"a", b"my-repo_2.0", b"9lives"] {
+            assert!(valid_name(name));
+        }
+        for name in [&b""[..], b"-rf", b".hidden", b"a/b", b"a b", b"caf\xc3\xa9", &[b'x'; 65]] {
+            assert!(!valid_name(name));
+        }
+        assert!(valid_name(&[b'x'; 64]));
+    }
+
+    #[test]
+    fn names_a_directory() {
+        assert!(name_from(b"/home/me/Projects/neura").as_slice() == b"neura");
+        assert!(name_from(b"/home/me/My Project/").as_slice() == b"My-Project");
+        assert!(name_from(b"/home/me/.dotfiles").as_slice() == b"dotfiles");
+        assert!(name_from(b"/").as_slice() == b"workspace");
+        assert!(name_from(b"/\xff\xfe").as_slice() == b"workspace");
+        assert!(valid_name(&name_from(b"/tmp/--x--")));
+        assert!(name_from(&[b'/', b'a'].iter().copied().chain([b'b'; 100]).collect::<Vec<u8>>()).len() == NAME_MAX);
+    }
+
+    #[test]
+    fn round_trips() {
+        let mut odd = sample(b"odd");
+        odd.backing = b"/home/me/a b\nc%".to_vec();
+        odd.automount = true;
+        odd.hide_history = true;
+        odd.parent = Some(b"neura".to_vec());
+        odd.baseline = Some(7);
+        odd.application = Some(b"Codex Desktop".to_vec());
+        let file = encode(&[sample(b"neura"), odd]);
+        let read = parse(&file).unwrap();
+        assert!(read.len() == 2);
+        assert!(read[0].name.as_slice() == b"neura" && !read[0].automount && read[0].parent.is_none());
+        assert!(read[1].backing.as_slice() == b"/home/me/a b\nc%");
+        assert!(read[1].automount && read[1].hide_history && read[1].baseline == Some(7));
+        assert!(read[1].parent.as_deref() == Some(&b"neura"[..]));
+        assert!(read[1].application.as_deref() == Some(&b"Codex Desktop"[..]));
+        assert!(encode(&read) == file);
+        assert!(find(&read, b"odd").is_some() && find(&read, b"none").is_none());
+    }
+
+    #[test]
+    fn refuses_what_it_cannot_read() {
+        assert!(parse(b"").unwrap().is_empty());
+        assert!(parse(b"amber-registry 2\n").err() == Some(ParseError::Format));
+        assert!(parse(b"amber-registry 1\nworkspace a\n").err() == Some(ParseError::Line(2)));
+        assert!(parse(b"amber-registry 1\nworkspace a relative /m /s\n").err() == Some(ParseError::Line(2)));
+        assert!(parse(b"amber-registry 1\nworkspace a /b /m /s automount=yes\n").err() == Some(ParseError::Line(2)));
+        assert!(parse(b"amber-registry 1\nworkspace a /b /m /s\nworkspace a /c /n /t\n").err() == Some(ParseError::Duplicate(3)));
+        assert!(parse(b"amber-registry 1\nworkspace a /b /m /s later=1\n").unwrap().len() == 1);
+        assert!(parse(b"amber-registry 1\n\nworkspace a /b /m /s\n\n").unwrap().len() == 1);
+    }
+}

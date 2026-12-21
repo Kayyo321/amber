@@ -20,15 +20,18 @@ use amber_core::coalesce::{self, RenamePlan};
 use amber_core::route::{self, Space};
 use amber_core::views::Lookup;
 use amber_core::{names, nodes};
+use amber_plan::restore as planner;
+use amber_review::activity::State;
 use amber_wire::decode::{self, InHeader};
 use amber_wire::encode::{self, Attr};
 use amber_wire::opcode::{self, Opcode};
 use amber_wire::{BUFFER_LEN, MAX_WRITE};
 
 use crate::backend::{Backing, DirEntry};
-use crate::capture::{self, Attribution, Capture};
+use crate::capture::{stamp_of, Attribution, Capture};
 use crate::collection;
 use crate::history::History;
+use crate::records;
 use crate::store::{Digest, Kind, NewRevision, OperationKind, Published};
 use crate::sys::{self, Stat};
 
@@ -41,10 +44,10 @@ const DT_DIR: u32 = 4;
 const DT_REG: u32 = 8;
 
 /// A descriptor that is closed when it goes out of scope.
-struct Fd<B: Backing>(u32, PhantomData<B>);
+pub struct Fd<B: Backing>(pub u32, PhantomData<B>);
 
 impl<B: Backing> Fd<B> {
-    fn new(fd: u32) -> Fd<B> {
+    pub fn new(fd: u32) -> Fd<B> {
         Fd(fd, PhantomData)
     }
 }
@@ -90,8 +93,36 @@ enum Handle {
     Past { node: u64, bytes: Vec<u8>, digest: Digest },
 }
 
+/// What `prepare_rename` fails with when a restoration's guard refuses the rename. The caller
+/// turns it into `EBUSY`. A guard never answers `ESTALE`: the kernel answers that by asking
+/// again, and the second request would find the step settled and no guard in its way.
+const REFUSED: i32 = -1;
+
+/// One step of the restoration in progress: the file that it may change, and what makes the
+/// change the plan's own.
+pub struct Guard {
+    pub step: u64,
+    pub path: Vec<u8>,
+    /// The name that the step's new bytes are staged under, in the file's own directory.
+    pub staged: Vec<u8>,
+    /// What the file held when the plan was made and approved.
+    pub expected: State,
+    /// What the step puts there.
+    pub target: State,
+    /// Whether the step ran, or was refused. Either way it doesn't run again.
+    pub settled: bool,
+}
+
+/// The restoration in progress. There is at most one.
+pub struct Restoring {
+    pub id: u64,
+    pub guards: Vec<Guard>,
+    /// The process that began it, and its start time. Once it is gone, another may begin.
+    pub owner: (u32, Option<u64>),
+}
+
 pub struct Fs<B: Backing> {
-    root_fd: u32,
+    pub root_fd: u32,
     nodes: HashMap<u64, Node>,
     by_path: HashMap<Vec<u8>, u64>,
     next_index: u64,
@@ -103,8 +134,19 @@ pub struct Fs<B: Backing> {
     gid: u32,
     started: u64,
     initialized: bool,
-    capture: Capture,
-    history: History,
+    pub capture: Capture,
+    pub history: History,
+    /// The steps that a restoration may take, while one is in progress.
+    pub restoring: Option<Restoring>,
+    /// Whether the mount shows no `.amber`, so that nothing that reads the tree finds history.
+    pub hide_history: bool,
+    /// Whether a kernel mount serves this tree. An offline command has none.
+    pub mounted: bool,
+    /// The row of this mount in the index's list of mounts.
+    pub epoch: u64,
+    /// Whether the user asked the daemon to end after its mount was detached. A copy of the mount in
+    /// another mount namespace would otherwise keep it serving.
+    pub stopping: bool,
     backing: PhantomData<B>,
 }
 
@@ -193,6 +235,11 @@ impl<B: Backing> Fs<B> {
             initialized: false,
             capture,
             history,
+            restoring: None,
+            stopping: false,
+            hide_history: false,
+            mounted: false,
+            epoch: 0,
             backing: PhantomData,
         }
     }
@@ -241,6 +288,19 @@ impl<B: Backing> Fs<B> {
         (files, dirs, past)
     }
 
+    /// The paths of the files that are open for writing, sorted.
+    pub fn writer_paths(&self) -> Vec<Vec<u8>> {
+        let mut paths: Vec<Vec<u8>> = self.writers.keys().filter_map(|node| self.path_of(*node).ok()).collect();
+        paths.sort();
+        paths
+    }
+
+    /// Adds revisions that a command committed to the history views.
+    pub fn add_history(&mut self, committed: &[crate::store::Revision]) {
+        let store = &self.capture.store;
+        self.history.add(committed, |digest| store.logical_size(digest));
+    }
+
     /// Whether a failed commit suspended tracked changes until the next mount.
     pub fn is_suspended(&self) -> bool {
         self.capture.suspended
@@ -248,6 +308,17 @@ impl<B: Backing> Fs<B> {
 
     /// Runs retention and collection between two requests, and takes what it dropped out of `.amber`.
     /// Open history handles hold their bytes already, and their objects stay pinned.
+    /// Removes a path's history at the user's request. An object that an open history handle
+    /// reads stays until the handle closes and the next collection runs.
+    pub fn forget_history(&mut self, path: &[u8]) -> Result<(Vec<u64>, u64, u64), i32> {
+        let pinned = self.capture.pinned();
+        let forgotten = self.capture.store.forget_path(path, &pinned)?;
+        self.history.remove(&forgotten.0);
+        // Deleting the queued objects can wait for the next collection if it fails here.
+        let _ = self.capture.store.replay_deletions();
+        Ok(forgotten)
+    }
+
     pub fn collect(&mut self, max_bytes: Option<u64>, grace: u64) -> Result<collection::Report, i32> {
         let pinned = self.capture.pinned();
         let report = collection::run(&mut self.capture.store, max_bytes, grace, &pinned)?;
@@ -514,6 +585,9 @@ impl<B: Backing> Fs<B> {
         let name = decode::only_name(body).map_err(bad)?;
         let parent = h.nodeid;
         if let Space::Virtual = route::space_of_child(parent, name) {
+            if self.hide_history {
+                return Err(sys::ENOENT);
+            }
             let (id, found) = self.history.lookup(parent, name).ok_or(sys::ENOENT)?;
             let attr = self.past_attr(id, found).ok_or(sys::ENOENT)?;
             self.history.remember(id);
@@ -649,8 +723,8 @@ impl<B: Backing> Fs<B> {
             return B::ftruncate(fd.0, size);
         }
         self.capture.check_open()?;
-        let who = capture::observe(pid);
-        let (preimage, _) = self.capture.publish_path::<B>(self.root_fd, path)?;
+        let who = self.capture.observe(pid);
+        let (preimage, _, _) = self.capture.publish_path::<B>(self.root_fd, path)?;
         let operation = self.capture.store.begin_operation(OperationKind::Truncate, &[path], &[preimage]).map_err(|_| sys::EIO)?;
         let fd = match self.open_path(path, sys::O_RDWR, 0) {
             Ok(fd) => fd,
@@ -664,13 +738,20 @@ impl<B: Backing> Fs<B> {
             return Err(errno);
         }
         let after = B::fsync(fd.0, false).and_then(|()| Capture::snapshot::<B>(fd.0)).and_then(|bytes| self.capture.store.publish(&bytes));
+        let stamp = B::fstat(fd.0).ok().map(|stat| stamp_of(&stat));
         let result = match after {
             Ok(postimage) => {
                 let mut revisions = Vec::new();
-                if self.capture.store.latest(path) != Some(preimage.digest) {
-                    revisions.push(revision(Kind::Preimage, path, Some(preimage.digest), &who, Some(true)));
+                let latest = self.capture.store.latest(path);
+                if latest != Some(preimage.digest) {
+                    let mut before = revision(Kind::Preimage, path, Some(preimage.digest), &who, Some(true), State::Present(preimage.digest));
+                    // The index held other bytes: the file changed without Amber recording it.
+                    before.external = latest.is_some();
+                    revisions.push(before);
                 }
-                revisions.push(revision(Kind::Truncate, path, Some(postimage.digest), &who, Some(true)));
+                let mut truncated = revision(Kind::Truncate, path, Some(postimage.digest), &who, Some(true), State::Present(preimage.digest));
+                truncated.stamp = stamp;
+                revisions.push(truncated);
                 self.commit(Some(operation), OperationKind::Truncate, &[preimage, postimage], &revisions)
             }
             Err(errno) => Err(errno),
@@ -711,7 +792,8 @@ impl<B: Backing> Fs<B> {
                 }
                 Err(errno) => return Err(errno),
             };
-            let committed = self.capture.record_content(None, &path, &bytes, Kind::Preimage, &who).map_err(|_| sys::EIO)?;
+            let stamp = B::fstat(fd).ok().map(|stat| stamp_of(&stat));
+            let committed = self.capture.record_content(None, &path, &bytes, Kind::Preimage, &who, stamp).map_err(|_| sys::EIO)?;
             let store = &self.capture.store;
             self.history.add(&committed, |digest| store.logical_size(digest));
             if let Some(Handle::File { batch: Some(batch), .. }) = self.handles.get_mut(&fh) {
@@ -793,7 +875,8 @@ impl<B: Backing> Fs<B> {
             }
             Err(errno) => return Err(errno),
         };
-        let committed = self.capture.record_content(operation, &path, &bytes, Kind::Capture, &who)?;
+        let stamp = B::fstat(fd).ok().map(|stat| stamp_of(&stat));
+        let committed = self.capture.record_content(operation, &path, &bytes, Kind::Capture, &who, stamp)?;
         let store = &self.capture.store;
         self.history.add(&committed, |digest| store.logical_size(digest));
         if let Some(Handle::File { batch: Some(batch), .. }) = self.handles.get_mut(&fh) {
@@ -844,16 +927,25 @@ impl<B: Backing> Fs<B> {
             Err(sys::ENOENT) => false,
             Err(errno) => return Err(errno),
         };
+        let stage = match &self.restoring {
+            Some(r) => match r.guards.iter().find(|g| g.staged == path) {
+                Some(g) if !existed && !g.settled && g.target != State::Absent && h.pid == r.owner.0
+                    && create.flags & sys::O_EXCL != 0 => Some((r.id, g.step)),
+                Some(_) => return Err(sys::EBUSY),
+                None => None,
+            },
+            None => None,
+        };
         let truncating = existed && writable && create.flags & sys::O_TRUNC != 0;
         if tracked {
             self.capture.check_open()?;
         }
-        let who = if tracked { capture::observe(h.pid) } else { Attribution::unknown() };
+        let who = if tracked { self.capture.observe(h.pid) } else { Attribution::unknown() };
         if tracked && truncating {
             // The existing bytes are the preimage of this truncate.
-            let (preimage, bytes) = self.capture.publish_path::<B>(self.root_fd, &path)?;
+            let (preimage, bytes, stamp) = self.capture.publish_path::<B>(self.root_fd, &path)?;
             let _ = preimage;
-            let committed = self.capture.record_content(None, &path, &bytes, Kind::Preimage, &who).map_err(|_| sys::EIO)?;
+            let committed = self.capture.record_content(None, &path, &bytes, Kind::Preimage, &who, Some(stamp)).map_err(|_| sys::EIO)?;
             let store = &self.capture.store;
             self.history.add(&committed, |digest| store.logical_size(digest));
         }
@@ -889,6 +981,13 @@ impl<B: Backing> Fs<B> {
                 return Err(errno);
             }
         };
+        if let Some((restore, step)) = stage {
+            if let Err(errno) = self.capture.store.own_stage(restore, step, &path, &stat) {
+                B::close(fd);
+                let _ = B::unlink_at(dir.0, name, false);
+                return Err(errno);
+            }
+        }
         if !existed && tracked && B::fsync(dir.0, false).is_err() {
             B::close(fd);
             self.capture.fail_after_mutation(operation, OperationKind::Write, &[&path], "couldn't sync the new directory entry");
@@ -944,8 +1043,23 @@ impl<B: Backing> Fs<B> {
 
         // A tracked unlink: the intent and its preimage are durable before the backing tree changes.
         self.capture.check_open()?;
-        let who = capture::observe(h.pid);
-        let (preimage, _) = self.capture.publish_path::<B>(self.root_fd, &path)?;
+        let who = self.capture.observe(h.pid);
+        let (preimage, _, _) = self.capture.publish_path::<B>(self.root_fd, &path)?;
+        // A restoration's step removes the file only if it still holds what the plan saw.
+        let guard = self.pending_guard(&path);
+        if let Some(index) = guard {
+            let allowed = match &self.restoring {
+                Some(restoring) => {
+                    let guard = &restoring.guards[index];
+                    planner::may_swap(true, guard.target == State::Absent, guard.expected == State::Present(preimage.digest))
+                }
+                None => false,
+            };
+            if !allowed {
+                self.settle_guard(index, records::STEP_REFUSED);
+                return Err(sys::EBUSY);
+            }
+        }
         let operation = self.capture.store.begin_operation(OperationKind::Unlink, &[&path], &[preimage]).map_err(|_| sys::EIO)?;
         if let Err(errno) = B::unlink_at(dir.0, name, false) {
             let _ = self.capture.store.finish(Some(operation), OperationKind::Unlink, &[], &[]);
@@ -956,10 +1070,14 @@ impl<B: Backing> Fs<B> {
             self.capture.fail_after_mutation(Some(operation), OperationKind::Unlink, &[&path], "couldn't sync the unlink");
             return Err(sys::EIO);
         }
-        let deletion = revision(Kind::Delete, &path, Some(preimage.digest), &who, Some(false));
+        let mut deletion = revision(Kind::Delete, &path, Some(preimage.digest), &who, Some(false), State::Present(preimage.digest));
+        deletion.restore = guard.and_then(|_| self.restoring.as_ref().map(|it| it.id));
         if self.commit(Some(operation), OperationKind::Unlink, &[preimage], &[deletion]).is_err() {
             self.capture.fail_after_mutation(Some(operation), OperationKind::Unlink, &[&path], "an unlink's history couldn't be recorded");
             return Err(sys::EIO);
+        }
+        if let Some(index) = guard {
+            self.settle_guard(index, records::STEP_APPLIED);
         }
         Ok(encode::finish(encode::begin(h.unique)))
     }
@@ -1006,11 +1124,29 @@ impl<B: Backing> Fs<B> {
         }
 
         let plan = coalesce::plan_rename(self.capture.is_tracked(&from_path, false), self.capture.is_tracked(&to_path, false));
+        // While a restoration is in progress, a file that it has a step for changes only by that
+        // step, and a staging name goes only to its own file.
+        let guard = self.pending_guard(&to_path);
+        if guard.is_none() && self.is_staged(&from_path) {
+            return Err(sys::EBUSY);
+        }
+        if guard.is_some() && !matches!(plan, RenamePlan::AtomicSave) {
+            return Err(sys::EBUSY);
+        }
         let operation = match plan {
             RenamePlan::Untracked => None,
             _ => {
                 self.capture.check_open()?;
-                Some(self.prepare_rename(plan, &from_path, &to_path, destination, h.pid)?)
+                match self.prepare_rename(plan, &from_path, &to_path, destination, h.pid, guard) {
+                    Ok(prepared) => Some(prepared),
+                    Err(REFUSED) => {
+                        if let Some(index) = guard {
+                            self.settle_guard(index, records::STEP_REFUSED);
+                        }
+                        return Err(sys::EBUSY);
+                    }
+                    Err(errno) => return Err(errno),
+                }
             }
         };
 
@@ -1039,36 +1175,107 @@ impl<B: Backing> Fs<B> {
                 return Err(sys::EIO);
             }
         }
+        if let Some(index) = guard {
+            self.settle_guard(index, records::STEP_APPLIED);
+        }
         Ok(encode::finish(encode::begin(h.unique)))
+    }
+
+    /// The step of the restoration in progress that may still change `path`, as an index.
+    fn pending_guard(&self, path: &[u8]) -> Option<usize> {
+        self.restoring.as_ref()?.guards.iter().position(|guard| !guard.settled && guard.path == path)
+    }
+
+    /// Whether `path` is a staging name of the restoration in progress.
+    fn is_staged(&self, path: &[u8]) -> bool {
+        match &self.restoring {
+            Some(restoring) => restoring.guards.iter().any(|guard| guard.staged == path),
+            None => false,
+        }
+    }
+
+    /// Records how a step ended. It doesn't run again. If the journal can't be written, the file's
+    /// own revision still says what happened, and tracked changes stop until a remount.
+    fn settle_guard(&mut self, index: usize, outcome: i64) {
+        let (id, step) = match &mut self.restoring {
+            Some(restoring) => {
+                restoring.guards[index].settled = true;
+                (restoring.id, restoring.guards[index].step)
+            }
+            None => return,
+        };
+        if outcome != records::STEP_APPLIED && self.capture.store.settle_step(id, step, outcome).is_err() {
+            self.capture.suspended = true;
+        }
     }
 
     /// Publishes a tracked rename's bytes, records its intent, and plans its revisions, per section 7
     /// of the spec.
-    fn prepare_rename(&mut self, plan: RenamePlan, from: &[u8], to: &[u8], destination: bool, pid: u32) -> Result<(i64, Vec<Published>, Vec<NewRevision>), i32> {
-        let who = capture::observe(pid);
-        let (moved, _) = self.capture.publish_path::<B>(self.root_fd, from)?;
+    ///
+    /// With `guard`, the rename is a step of the restoration in progress. It goes ahead only if the
+    /// bytes arrive from the step's staging name, are the step's target, and replace what the plan
+    /// saw; otherwise it fails with `REFUSED` before anything is recorded or changed.
+    fn prepare_rename(
+        &mut self,
+        plan: RenamePlan,
+        from: &[u8],
+        to: &[u8],
+        destination: bool,
+        pid: u32,
+        guard: Option<usize>,
+    ) -> Result<(i64, Vec<Published>, Vec<NewRevision>), i32> {
+        let who = self.capture.observe(pid);
+        let (moved, _, stamp) = self.capture.publish_path::<B>(self.root_fd, from)?;
         let mut objects = vec![moved];
         let mut revisions = Vec::new();
         let replaced = if destination && coalesce::records_destination(plan) {
-            let (preimage, _) = self.capture.publish_path::<B>(self.root_fd, to)?;
+            let (preimage, _, _) = self.capture.publish_path::<B>(self.root_fd, to)?;
             objects.push(preimage);
             Some(preimage)
         } else {
             None
         };
+        // What the destination held before, where the plan records the destination.
+        let before = match replaced {
+            Some(preimage) => State::Present(preimage.digest),
+            None => State::Absent,
+        };
+        let mut restore = None;
+        if let (Some(index), Some(restoring)) = (guard, &self.restoring) {
+            let guard = &restoring.guards[index];
+            let staged = Fd::<B>::new(B::open_beneath(self.root_fd, from, sys::O_PATH | sys::O_NOFOLLOW, 0)?);
+            let owned = match (self.capture.store.stage(restoring.id, guard.step), B::fstat(staged.0)) {
+                (Some((path, dev, ino)), Ok(stat)) => path == from && dev == stat.dev && ino == stat.ino,
+                _ => false,
+            };
+            if !planner::may_swap(owned && guard.staged == from, guard.target == State::Present(moved.digest), guard.expected == before) {
+                return Err(REFUSED);
+            }
+            restore = Some(restoring.id);
+        }
         if let Some(preimage) = replaced {
-            revisions.push(revision(Kind::Replaced, to, Some(preimage.digest), &who, None));
+            revisions.push(revision(Kind::Replaced, to, Some(preimage.digest), &who, None, State::Present(preimage.digest)));
         }
         match plan {
             RenamePlan::Move => {
-                revisions.push(revision(Kind::Depart, from, Some(moved.digest), &who, Some(false)));
-                let mut arrival = revision(Kind::Arrive, to, Some(moved.digest), &who, Some(true));
+                revisions.push(revision(Kind::Depart, from, Some(moved.digest), &who, Some(false), State::Present(moved.digest)));
+                let mut arrival = revision(Kind::Arrive, to, Some(moved.digest), &who, Some(true), before);
                 arrival.source = Some(from.to_vec());
+                arrival.stamp = Some(stamp);
                 revisions.push(arrival);
             }
-            RenamePlan::AtomicSave => revisions.push(revision(Kind::Capture, to, Some(moved.digest), &who, Some(true))),
-            RenamePlan::Departure => revisions.push(revision(Kind::Depart, from, Some(moved.digest), &who, Some(false))),
+            RenamePlan::AtomicSave => {
+                let mut saved = revision(Kind::Capture, to, Some(moved.digest), &who, Some(true), before);
+                saved.stamp = Some(stamp);
+                revisions.push(saved);
+            }
+            RenamePlan::Departure => {
+                revisions.push(revision(Kind::Depart, from, Some(moved.digest), &who, Some(false), State::Present(moved.digest)))
+            }
             RenamePlan::Untracked => {}
+        }
+        for revision in revisions.iter_mut() {
+            revision.restore = restore;
         }
         let operation = self.capture.store.begin_operation(OperationKind::Rename, &[from, to], &objects).map_err(|_| sys::EIO)?;
         Ok((operation, objects, revisions))
@@ -1121,7 +1328,7 @@ impl<B: Backing> Fs<B> {
             return Err(errno);
         }
         let batch = if writable {
-            let who = if tracked { capture::observe(h.pid) } else { Attribution::unknown() };
+            let who = if tracked { self.capture.observe(h.pid) } else { Attribution::unknown() };
             Some(Batch { path, tracked, preimage_done: false, dirty: false, wrote: false, who, operation: None })
         } else {
             None
@@ -1318,7 +1525,7 @@ impl<B: Backing> Fs<B> {
                 let ino = self.by_path.get(&child_path(&path, &entry.name)).copied().unwrap_or(0);
                 entries.push((ino, entry));
             }
-            if id == nodes::ROOT {
+            if id == nodes::ROOT && !self.hide_history {
                 entries.push((crate::history::TOP, DirEntry { name: names::RESERVED.to_vec(), kind: DT_DIR }));
             }
         }
@@ -1392,9 +1599,23 @@ impl<B: Backing> Fs<B> {
     }
 }
 
-/// A revision to commit at `path`.
-fn revision(kind: Kind, path: &[u8], object: Option<Digest>, who: &Attribution, live: Option<bool>) -> NewRevision {
-    NewRevision { kind, path: path.to_vec(), source: None, object, comm: who.comm.clone(), pid: who.pid, live }
+/// A revision to commit at `path`, which held `prior` before it.
+fn revision(kind: Kind, path: &[u8], object: Option<Digest>, who: &Attribution, live: Option<bool>, prior: State) -> NewRevision {
+    NewRevision {
+        kind,
+        path: path.to_vec(),
+        source: None,
+        object,
+        comm: who.comm.clone(),
+        pid: who.pid,
+        live,
+        prior,
+        start: who.start,
+        session: who.session,
+        restore: None,
+        external: false,
+        stamp: None,
+    }
 }
 
 /// Splits a node's path into its parent's path and its own name.

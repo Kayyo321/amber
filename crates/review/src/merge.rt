@@ -1,0 +1,258 @@
+//! A three-way merge of lines, as `diff3` does it: what one side changed from the base is kept where
+//! the other side left the base alone, and a place that both changed differently is a conflict.
+//!
+//! Amber uses it in two ways. To undo a session's change to a file that someone edited afterwards,
+//! the base is the file as the session left it, one side is the file now, and the other is the file
+//! before the session: the result is the file now without the session's change. To import an
+//! experiment, the base is the baseline, one side is the main workspace now, and the other is the
+//! experiment. Changes that touch, with no unchanged line between them, count as overlapping, so a
+//! clean merge never guesses an order.
+
+#![dialect(Rust)]
+
+use crate::diff::{self, Hunk};
+
+pub enum Merged {
+    /// Both sides' changes, with no overlap.
+    Clean(Vec<u8>),
+    /// The merged text with each conflict marked in it, and how many there are. It is for a person
+    /// to read and edit; Amber never writes it over a file.
+    Conflicts { text: Vec<u8>, count: usize },
+    /// A side isn't text, or is too large to merge by lines.
+    Unmergeable,
+}
+
+fn push_lines(out: &mut Vec<u8>, lines: &[&[u8]]) {
+    for line in lines {
+        out.extend_from_slice(line);
+    }
+}
+
+/// Ends the text's last line, so that a marker starts its own.
+fn end_line(out: &mut Vec<u8>) {
+    if !out.is_empty() && out.last() != Some(&b'\n') {
+        out.push(b'\n');
+    }
+}
+
+fn shifted(at: usize, by: i64) -> usize {
+    (at as i64 + by) as usize
+}
+
+/// Merges `ours` and `theirs`, which both come from `base`. The labels name the sides in a conflict's
+/// markers.
+pub fn merge(base: &[u8], ours: &[u8], theirs: &[u8], ours_label: &str, theirs_label: &str) -> Merged {
+    if ours == theirs || theirs == base {
+        return Merged::Clean(ours.to_vec());
+    }
+    if ours == base {
+        return Merged::Clean(theirs.to_vec());
+    }
+    if !diff::is_text(base) || !diff::is_text(ours) || !diff::is_text(theirs) {
+        return Merged::Unmergeable;
+    }
+    let o = diff::lines(base);
+    let a = diff::lines(ours);
+    let b = diff::lines(theirs);
+    let ha: Vec<Hunk> = diff::hunks(&o, &a);
+    let hb: Vec<Hunk> = diff::hunks(&o, &b);
+
+    let mut out: Vec<u8> = Vec::new();
+    let mut conflicts = 0;
+    let mut at = 0;
+    let (mut i, mut j) = (0, 0);
+    // How far each side's line numbers are from the base's, after the hunks taken so far.
+    let (mut off_a, mut off_b) = (0i64, 0i64);
+    while i < ha.len() || j < hb.len() {
+        let lo = match (ha.get(i), hb.get(j)) {
+            (Some(x), Some(y)) => x.a.min(y.a),
+            (Some(x), None) => x.a,
+            (None, Some(y)) => y.a,
+            (None, None) => break,
+        };
+        push_lines(&mut out, &o[at..lo]);
+        let mut hi = lo;
+        let (from_a, from_b) = (off_a, off_b);
+        let (mut took_a, mut took_b) = (false, false);
+        // Take every hunk of either side that starts inside the region or right at its end.
+        loop {
+            let mut grew = false;
+            if let Some(x) = ha.get(i) {
+                if x.a <= hi {
+                    hi = hi.max(x.a + x.a_len);
+                    off_a += x.b_len as i64 - x.a_len as i64;
+                    took_a = true;
+                    grew = true;
+                    i += 1;
+                }
+            }
+            if let Some(y) = hb.get(j) {
+                if y.a <= hi {
+                    hi = hi.max(y.a + y.a_len);
+                    off_b += y.b_len as i64 - y.a_len as i64;
+                    took_b = true;
+                    grew = true;
+                    j += 1;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        let ours_part = &a[shifted(lo, from_a)..shifted(hi, off_a)];
+        let theirs_part = &b[shifted(lo, from_b)..shifted(hi, off_b)];
+        if took_a && !took_b {
+            push_lines(&mut out, ours_part);
+        } else if took_b && !took_a {
+            push_lines(&mut out, theirs_part);
+        } else if ours_part == theirs_part {
+            push_lines(&mut out, ours_part);
+        } else {
+            conflicts += 1;
+            end_line(&mut out);
+            out.extend_from_slice(b"<<<<<<< ");
+            out.extend_from_slice(ours_label.as_bytes());
+            out.push(b'\n');
+            push_lines(&mut out, ours_part);
+            end_line(&mut out);
+            out.extend_from_slice(b"=======\n");
+            push_lines(&mut out, theirs_part);
+            end_line(&mut out);
+            out.extend_from_slice(b">>>>>>> ");
+            out.extend_from_slice(theirs_label.as_bytes());
+            out.push(b'\n');
+        }
+        at = hi;
+    }
+    push_lines(&mut out, &o[at..]);
+    if conflicts > 0 { Merged::Conflicts { text: out, count: conflicts } } else { Merged::Clean(out) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clean(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
+        match merge(base, ours, theirs, "current", "earlier") {
+            Merged::Clean(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+
+    fn conflicts(base: &[u8], ours: &[u8], theirs: &[u8]) -> usize {
+        match merge(base, ours, theirs, "current", "earlier") {
+            Merged::Conflicts { count, .. } => count,
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn takes_the_side_that_changed() {
+        let base = b"a\nb\nc\n";
+        assert!(clean(base, base, b"a\nB\nc\n").unwrap().as_slice() == b"a\nB\nc\n");
+        assert!(clean(base, b"a\nB\nc\n", base).unwrap().as_slice() == b"a\nB\nc\n");
+        assert!(clean(base, b"x\n", b"x\n").unwrap().as_slice() == b"x\n");
+        assert!(clean(b"", b"", b"").unwrap().is_empty());
+    }
+
+    #[test]
+    fn merges_changes_that_are_apart() {
+        let base = b"1\n2\n3\n4\n5\n6\n7\n";
+        let ours = b"1\ntwo\n3\n4\n5\n6\n7\n";
+        let theirs = b"1\n2\n3\n4\n5\nsix\n7\n";
+        assert!(clean(base, ours, theirs).unwrap().as_slice() == b"1\ntwo\n3\n4\n5\nsix\n7\n");
+        // Insertions and deletions on each side.
+        let ours = b"0\n1\n2\n3\n4\n5\n6\n7\n";
+        let theirs = b"1\n2\n3\n4\n5\n6\n";
+        assert!(clean(base, ours, theirs).unwrap().as_slice() == b"0\n1\n2\n3\n4\n5\n6\n");
+    }
+
+    #[test]
+    fn undoes_a_change_under_a_later_edit() {
+        // Before the session, as the session left it, and now, after the user edited another part.
+        let before = b"fn a() {}\n\nfn b() { old }\n\nfn c() {}\n";
+        let after = b"fn a() {}\n\nfn b() { agent }\n\nfn c() {}\n";
+        let now = b"fn a() { mine }\n\nfn b() { agent }\n\nfn c() {}\n";
+        let merged = clean(after, now, before).unwrap();
+        assert!(merged.as_slice() == b"fn a() { mine }\n\nfn b() { old }\n\nfn c() {}\n");
+        // The user edited the very line that the session changed: that is theirs to decide.
+        let now = b"fn a() {}\n\nfn b() { agent, and mine }\n\nfn c() {}\n";
+        assert!(conflicts(after, now, before) == 1);
+    }
+
+    #[test]
+    fn marks_overlapping_changes() {
+        let base = b"a\nb\nc\n";
+        match merge(base, b"a\nours\nc\n", b"a\ntheirs\nc\n", "current", "earlier") {
+            Merged::Conflicts { text, count } => {
+                assert!(count == 1);
+                assert!(text.as_slice() == b"a\n<<<<<<< current\nours\n=======\ntheirs\n>>>>>>> earlier\nc\n");
+            }
+            _ => assert!(false),
+        }
+        // Changes on lines that touch are a conflict too, not a guess.
+        assert!(conflicts(b"a\nb\nc\nd\n", b"a\nB\nc\nd\n", b"a\nb\nC\nd\n") == 1);
+        // Both inserted at the same place.
+        assert!(conflicts(b"a\nb\n", b"a\nx\nb\n", b"a\ny\nb\n") == 1);
+        // One deleted what the other changed.
+        assert!(conflicts(b"a\nb\nc\n", b"a\nc\n", b"a\nB\nc\n") == 1);
+        // Two conflicts in one file, with a missing final newline on one side.
+        match merge(b"a\nb\nc\nd\ne", b"A1\nb\nc\nd\nE1", b"A2\nb\nc\nd\nE2\n", "current", "earlier") {
+            Merged::Conflicts { text, count } => {
+                assert!(count == 2);
+                assert!(text.ends_with(b"<<<<<<< current\nE1\n=======\nE2\n>>>>>>> earlier\n"));
+            }
+            _ => assert!(false),
+        }
+    }
+
+    #[test]
+    fn takes_the_same_change_once() {
+        assert!(clean(b"a\nb\nc\n", b"a\nX\nc\n", b"a\nX\nc\nd\n").unwrap().as_slice() == b"a\nX\nc\nd\n");
+        assert!(clean(b"a\nb\nc\nd\ne\nf\n", b"a\nX\nc\nd\ne\nF\n", b"a\nX\nc\nd\ne\nf\n").unwrap().as_slice() == b"a\nX\nc\nd\ne\nF\n");
+    }
+
+    #[test]
+    fn refuses_what_is_not_text() {
+        assert!(matches!(merge(b"a\0", b"b\0", b"c\0", "x", "y"), Merged::Unmergeable));
+        // Equal sides need no merge, whatever they hold.
+        assert!(clean(b"a\0", b"b\0", b"b\0").is_some());
+        assert!(clean(b"a\0", b"a\0", b"c\0").unwrap().as_slice() == b"c\0");
+    }
+
+    #[test]
+    fn agrees_with_its_definition_on_many_inputs() {
+        let letters: [&[u8]; 3] = [b"x\n", b"y\n", b"z\n"];
+        let build = |mut code: usize| -> Vec<u8> {
+            let mut out = Vec::new();
+            while code > 0 {
+                if code % 4 != 0 {
+                    out.extend_from_slice(letters[code % 4 - 1]);
+                }
+                code /= 4;
+            }
+            out
+        };
+        for i in 0..64 {
+            for j in 0..64 {
+                for k in 0..64 {
+                    let (base, ours, theirs) = (build(i), build(j), build(k));
+                    let found = merge(&base, &ours, &theirs, "a", "b");
+                    if ours == base {
+                        assert!(matches!(&found, Merged::Clean(it) if *it == theirs));
+                    }
+                    if theirs == base || ours == theirs {
+                        assert!(matches!(&found, Merged::Clean(it) if *it == ours));
+                    }
+                    // Merging is the same from either side, apart from which side a conflict names first.
+                    let mirror = merge(&base, &theirs, &ours, "a", "b");
+                    match (&found, &mirror) {
+                        (Merged::Clean(x), Merged::Clean(y)) => assert!(x == y),
+                        (Merged::Conflicts { count: x, .. }, Merged::Conflicts { count: y, .. }) => assert!(x == y),
+                        _ => assert!(false),
+                    }
+                }
+            }
+        }
+    }
+}

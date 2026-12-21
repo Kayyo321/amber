@@ -1,0 +1,249 @@
+//! `amber participant` and `amber profile`: who changed a workspace's files, as far as the evidence
+//! goes, and the user's labels for the programs that did.
+
+#![dialect(Rust)]
+
+use amber_review::profiles::{self, Profile};
+use amber_review::{registry, text, when};
+use amber_term::render;
+
+use crate::client::{self, Args};
+use crate::participants::{self, Participant};
+use crate::view::{self, View};
+
+/// This family's lines of `amber`'s usage.
+pub const USAGE: &str = "  amber participant list                 who changed the workspace's files, and how Amber knows
+  amber participant show ID              one participant (pN): its application, processes and revisions
+  amber profile list                     the application profiles: labels for process names
+  amber profile add NAME --type TYPE [--executable NAME]... [--integration NAME] [--no-grouping]
+                    [--title TEXT] [--color WORD]
+                                         label an application; TYPE is agent, editor, ide, terminal, tool or other
+  amber profile remove NAME";
+
+pub fn run(command: &[u8], args: &[Vec<u8>]) -> Option<u8> {
+    let result = match command {
+        b"participant" => participant(args),
+        b"profile" => profile(args),
+        _ => return None,
+    };
+    Some(match result {
+        Ok(code) => code,
+        Err((code, message)) => {
+            eprintln!("amber: {}", message);
+            if code == 2 {
+                eprintln!("usage:\n{}", USAGE);
+            }
+            code
+        }
+    })
+}
+
+type Outcome = Result<u8, (u8, String)>;
+
+fn usage(message: &str) -> (u8, String) {
+    (2, message.to_string())
+}
+
+fn failed(message: String) -> (u8, String) {
+    (1, message)
+}
+
+/// The number that `word` gives a participant: `p4` or `4`.
+fn participant_number(word: &[u8]) -> Option<u64> {
+    text::number(word.strip_prefix(b"p").unwrap_or(word))
+}
+
+fn id_words(it: Option<u64>) -> String {
+    it.map(|id| format!("p{}", id)).unwrap_or("p?".to_string())
+}
+
+fn participant(args: &[Vec<u8>]) -> Outcome {
+    let (verb, rest) = match args.split_first() {
+        Some(it) => it,
+        None => return Err(usage("participant needs list or show")),
+    };
+    let args = Args::parse(rest, &[], &[]).map_err(|message| usage(&message))?;
+    let offset = args.offset().map_err(|message| usage(&message))?;
+    let wanted = match (verb.as_slice(), args.positional.as_slice()) {
+        (b"list", []) => None,
+        (b"show", [id]) => Some(participant_number(id).ok_or(usage("participant show takes an ID such as p3"))?),
+        _ => return Err(usage("expected: amber participant list, or amber participant show ID")),
+    };
+    let target = client::resolve(&args, None).map_err(failed)?;
+    let apart = target.entry.as_ref().map(|it| it.parent.is_some()).unwrap_or(false);
+    let view = View::load(&target).map_err(failed)?;
+    let workspace = target.name.clone().unwrap_or(target.state.clone());
+    let all = participants::participants(&view, &workspace, apart, client::now_ns());
+    let style = args.style();
+    match wanted {
+        None => {
+            if all.is_empty() {
+                println!("No participants: nothing has changed a tracked file through the mount, and no session was recorded.");
+                return Ok(0);
+            }
+            let rows: Vec<Vec<String>> = all
+                .iter()
+                .map(|it| {
+                    vec![
+                        id_words(it.participant_id),
+                        it.application_id.as_ref().map(|name| text::display(name)).unwrap_or("-".to_string()),
+                        participants::method_words(it.attribution_method).to_string(),
+                        view::confidence_words(it.attribution_confidence).to_string(),
+                        it.session_id.map(|id| format!("s{}", id)).unwrap_or("-".to_string()),
+                        it.revisions.len().to_string(),
+                        if it.revisions.is_empty() && it.first_seen == 0 { "-".to_string() } else { View::stamp(it.last_seen, offset) },
+                    ]
+                })
+                .collect();
+            println!("Participants of {}, oldest first. Times are in {}.", text::display(&workspace), when::zone(offset));
+            print!("{}", render::table(&["ID", "APPLICATION", "METHOD", "ATTRIBUTION", "SESSION", "REVISIONS", "LAST SEEN"], &rows, &style));
+            println!("A process name or a profile is a label: only a registered integration's own process tree, or a dedicated workspace, is confirmed.");
+            Ok(0)
+        }
+        Some(id) => {
+            let found = all.iter().find(|it| it.participant_id == Some(id)).ok_or(failed(format!("no participant p{} in this workspace; `amber participant list` shows them", id)))?;
+            show(found, offset);
+            Ok(0)
+        }
+    }
+}
+
+fn show(it: &Participant, offset: i64) {
+    let fact = |label: &str, value: String| println!("{:<14}{}", format!("{}:", label), value);
+    println!("{}", id_words(it.participant_id));
+    fact("workspace", text::display(&it.workspace));
+    let application = match (&it.application_id, &it.application_type) {
+        (Some(name), Some(kind)) => format!("{} ({}, from your profile: a label)", text::display(name), text::display(kind)),
+        (Some(name), None) => format!("{} (a label, not an identity)", text::display(name)),
+        (None, _) => "-".to_string(),
+    };
+    fact("application", application);
+    fact("instance", it.application_instance_id.as_ref().map(|it| text::display(it)).unwrap_or("-".to_string()));
+    fact("session", it.session_id.map(|id| format!("s{}", id)).unwrap_or("-".to_string()));
+    fact("context", it.execution_context_id.as_ref().map(|it| text::display(it)).unwrap_or("-".to_string()));
+    fact("method", participants::method_words(it.attribution_method).to_string());
+    fact("attribution", view::confidence_words(it.attribution_confidence).to_string());
+    fact("seen", format!("{} to {} ({})", View::stamp(it.first_seen, offset), View::stamp(it.last_seen, offset), when::zone(offset)));
+    fact("revisions", it.revisions.iter().map(|id| format!("v{}", id)).collect::<Vec<String>>().join(" "));
+    if !it.shared_with.is_empty() {
+        fact("shares with", it.shared_with.iter().map(|id| format!("p{}", id)).collect::<Vec<String>>().join(" "));
+    }
+    for note in &it.notes {
+        println!("  {}", note);
+    }
+    if !it.process_observations.is_empty() {
+        println!("processes observed:");
+        for seen in &it.process_observations {
+            println!(
+                "  {} · {} · {} {} · {} to {}",
+                seen.comm.as_ref().map(|it| text::display(it)).unwrap_or("no name".to_string()),
+                participants::instance_words(seen.pid, seen.start),
+                seen.revisions,
+                if seen.revisions == 1 { "revision" } else { "revisions" },
+                View::stamp(seen.first_ns, offset),
+                View::stamp(seen.last_ns, offset)
+            );
+        }
+    }
+}
+
+fn profile(args: &[Vec<u8>]) -> Outcome {
+    let (verb, rest) = match args.split_first() {
+        Some(it) => it,
+        None => return Err(usage("profile needs list, add or remove")),
+    };
+    match verb.as_slice() {
+        b"list" => {
+            let args = Args::parse(rest, &[], &[]).map_err(|message| usage(&message))?;
+            if !args.positional.is_empty() {
+                return Err(usage("profile list takes no arguments"));
+            }
+            let all = crate::workspace::read_profiles().map_err(failed)?;
+            if all.is_empty() {
+                println!("No application profiles. `amber profile add NAME --type TYPE --executable NAME` adds one.");
+                return Ok(0);
+            }
+            let rows: Vec<Vec<String>> = all
+                .iter()
+                .map(|it| {
+                    vec![
+                        text::display(&it.name),
+                        text::display(&it.kind),
+                        it.executables.iter().map(|name| text::display(name)).collect::<Vec<String>>().join(" "),
+                        it.integration.as_ref().map(|name| text::display(name)).unwrap_or("-".to_string()),
+                        if it.grouping { "on" } else { "off" }.to_string(),
+                        it.title.as_ref().map(|title| text::display(title)).unwrap_or("-".to_string()),
+                    ]
+                })
+                .collect();
+            print!("{}", render::table(&["NAME", "TYPE", "EXECUTABLES", "INTEGRATION", "GROUPING", "TITLE"], &rows, &args.style()));
+            println!("Profiles are labels: a matching name is observed, never confirmed, and never makes a restoration exact.");
+            Ok(0)
+        }
+        b"add" => {
+            let args = Args::parse(rest, &[b"--type", b"--executable", b"--integration", b"--title", b"--color"], &[b"--no-grouping"])
+                .map_err(|message| usage(&message))?;
+            let name = match args.positional.as_slice() {
+                [name] if registry::valid_name(name) => name.clone(),
+                [_] => return Err(usage("a profile's name is 1 to 64 letters, digits, '.', '_' and '-', starting with a letter or a digit")),
+                _ => return Err(usage("profile add takes one NAME")),
+            };
+            let kind = match args.value(b"--type") {
+                Some(kind) if profiles::valid_type(kind) => kind.to_vec(),
+                Some(_) => return Err(usage("--type is agent, editor, ide, terminal, tool or other")),
+                None => return Err(usage("profile add needs --type TYPE")),
+            };
+            let mut executables: Vec<Vec<u8>> = Vec::new();
+            for executable in args.values(b"--executable") {
+                if !profiles::valid_executable(executable) {
+                    return Err(usage("an executable name is the process name that procfs gives: 1 to 15 bytes, with no '/'"));
+                }
+                if !executables.iter().any(|it| it.as_slice() == executable) {
+                    executables.push(executable.to_vec());
+                }
+            }
+            let profile = Profile {
+                name: name.clone(),
+                kind,
+                executables,
+                grouping: !args.has(b"--no-grouping"),
+                integration: args.value(b"--integration").map(|it| it.to_vec()),
+                title: args.value(b"--title").map(|it| it.to_vec()),
+                color: args.value(b"--color").map(|it| it.to_vec()),
+            };
+            let registry = crate::workspace::lock_registry().map_err(failed)?;
+            let result = registry.profiles().and_then(|mut all| {
+                if profiles::find(&all, &name).is_some() {
+                    return Err(format!("a profile is already named {}; `amber profile remove {}` first", text::display(&name), text::display(&name)));
+                }
+                all.push(profile);
+                registry.write_profiles(&all)
+            });
+            registry.close();
+            result.map_err(failed)?;
+            println!("Added the profile {}. It labels and groups; it never confirms who made a change.", text::display(&name));
+            Ok(0)
+        }
+        b"remove" => {
+            let args = Args::parse(rest, &[], &[]).map_err(|message| usage(&message))?;
+            let name = match args.positional.as_slice() {
+                [name] => name.clone(),
+                _ => return Err(usage("profile remove takes one NAME")),
+            };
+            let registry = crate::workspace::lock_registry().map_err(failed)?;
+            let result = registry.profiles().and_then(|mut all| {
+                let before = all.len();
+                all.retain(|it| it.name != name);
+                if all.len() == before {
+                    return Err(format!("no profile is named {}", text::display(&name)));
+                }
+                registry.write_profiles(&all)
+            });
+            registry.close();
+            result.map_err(failed)?;
+            println!("Removed the profile {}.", text::display(&name));
+            Ok(0)
+        }
+        _ => Err(usage("profile needs list, add or remove")),
+    }
+}

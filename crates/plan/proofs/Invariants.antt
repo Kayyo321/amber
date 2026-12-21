@@ -1,0 +1,13 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.amber_plan.crate.given use evidence-group-given
+from Rattle.amber_plan.specs use all_confirmed
+from Rattle.amber_plan.types use Confirmed
+from RattleGenerated.Prelude use true, ◌≡◌
+
+-- While the group is still confirmed, every member seen so far was, so the members left decide.
+abbrev pub evidence-group {𝓁} : evidence-group-given {𝓁, _}
+evidence-group = record {
+  loop-member = λ now. now.so_far ≡ Confirmed → all_confirmed now.member-iterator ≡ all_confirmed now.members.now;
+}

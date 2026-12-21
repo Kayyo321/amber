@@ -9,7 +9,16 @@ Amber is a design for a mountable versioning filesystem. The canonical spec is [
 - Put AnTT `requires` / `ensures` contracts on core functions. Specs live in `specs/`; proofs live in `proofs/`.
 - Depend only on Rattle's minimal stdlib: `core`, `os`, `alloc`, `std`, `heap` (plus `access` / `global` when the allocator requires them).
 - `--proved` builds target **x86-64 Linux**. That is the primary verification target.
-- Do not add Cargo, `Cargo.toml`, crates.io dependencies, or a Rust package manager workflow.
+- Do not add Cargo, `Cargo.toml`, crates.io dependencies, or a Rust package manager workflow, except in `gui/` (below).
+
+### The graphical client (`gui/`)
+
+By the owner's decision, the graphical client is written in Rust, built with Cargo, and lives in `gui/` in this repository. It is outside the trusted computing base, and it stays there:
+
+- It talks only to `amber client` ([`docs/client-protocol.md`](docs/client-protocol.md)). It never opens the state directory, the index or the control socket, and never writes a workspace's files.
+- It renders what the protocol gives it. Protection, attribution, coverage and what a restoration may do are decided in Rattle; do not recompute them in the client.
+- It may start processes that Rattle can't: the `amber` binary, `systemctl --user`, `git worktree add` when the user asks for a worktree, `git status` and `git show` to read Git's state, and the application that opens a folder. It never changes the Git index, commits, branches or remotes.
+- Nothing under `crates/` may depend on `gui/`, and the Bazel build does not build it.
 
 Iterate with `rattle build --unproved` or Bazel `proved = False` only for local speed. Before claiming a verified-core change, run the pinned proved target, name the checked contracts, and separately test the Linux/FFI behaviors those contracts assume.
 
@@ -22,6 +31,7 @@ Keep these in **pure Rattle** with contracts:
 - Ignore matching
 - Atomic-save coalescing
 - GC mark-and-sweep reachability
+- Attribution, coverage and restore planning (`crates/plan`)
 - `/dev/fuse` wire parser
 - BLAKE3 hashing
 
@@ -40,6 +50,8 @@ Isolate C FFI behind **narrow, explicitly audited shims**:
 1. **The backing directory owns live data.** After `amber unmount`, the backing directory is an ordinary filesystem tree with the user's files intact. Amber state (CAS objects, SQLite) lives outside that tree. Unmount must not require replaying Amber state to recover live bytes.
 2. **`.amber/` is virtual and read-only.** Reject mutations against virtual nodes and both operands of cross-namespace operations with `EROFS`; lexical normalization is not proof of backing-root confinement.
 3. **Virtual inodes are tagged.** Allocate low-range backing FUSE identities and high-range virtual identities; do not forward raw host inode numbers.
+
+4. **Only the user applies a restoration.** Every restoration starts as a preview, and no integration, MCP tool or process tied to a registered session can apply one. Attribution labels, process names and timing never decide what is restored without review; `crates/plan` does.
 
 Reject any change that weakens these invariants. For capture and GC changes, test crash recovery, durable reference publication, deletion preimages and open-handle pins. Do not describe v1 as POSIX-transparent, crash-atomic across stores, or a backup.
 

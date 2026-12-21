@@ -8,6 +8,7 @@
 #![dialect(Rust)]
 
 use amber_blake3 as blake3;
+use amber_review::activity::{self, Change, State, What};
 
 use crate::sqlite::{blob_at, int_at, is_null_at, Db, DbError, Value};
 use crate::sys;
@@ -15,9 +16,13 @@ use crate::zstd;
 
 pub type Digest = [u8; 32];
 
-/// The format of the state directory, and of the schema below. A state directory with another
-/// version is refused, not changed.
-pub const FORMAT: i64 = 1;
+/// The format of the state directory, and of the schema below. A writable open upgrades a state
+/// directory of an older format, in one transaction. One of a newer or unknown format is refused,
+/// not changed.
+pub const FORMAT: i64 = 2;
+
+/// The oldest format that this version reads and upgrades.
+pub const OLDEST_FORMAT: i64 = 1;
 
 /// The largest file that Amber records, in bytes. A larger one is passed through, and its history
 /// gets a gap that says why.
@@ -71,6 +76,132 @@ CREATE TABLE IF NOT EXISTS deletion_queue (
     digest BLOB PRIMARY KEY
 );
 ";
+
+/// What format 2 adds to format 1. A new state directory gets format 1's schema and then this, so
+/// there is one path to format 2 and every test of a new state directory tests the upgrade.
+///
+/// `revisions.prior` says what a path held before a revision. It has no foreign key, since a
+/// column added to a table can't have one that is enforced, but collection counts it as a reference
+/// like `checkpoint_files.object`: while a revision is kept, so are the bytes that undoing it needs.
+const UPGRADE_2: &str = "
+ALTER TABLE revisions ADD COLUMN prior_state INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE revisions ADD COLUMN prior BLOB;
+ALTER TABLE revisions ADD COLUMN start_ticks INTEGER;
+ALTER TABLE revisions ADD COLUMN session INTEGER;
+ALTER TABLE revisions ADD COLUMN restore INTEGER;
+ALTER TABLE revisions ADD COLUMN external INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE revisions ADD COLUMN branch BLOB;
+ALTER TABLE live_paths ADD COLUMN size INTEGER;
+ALTER TABLE live_paths ADD COLUMN mtime_ns INTEGER;
+CREATE INDEX revisions_by_session ON revisions(session, id);
+CREATE TABLE mounts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    start_ns INTEGER NOT NULL,
+    end_ns INTEGER,
+    clean INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE adapters (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name BLOB NOT NULL,
+    capabilities BLOB NOT NULL,
+    token BLOB NOT NULL,
+    pid INTEGER,
+    start_ticks INTEGER,
+    verified INTEGER NOT NULL,
+    connected INTEGER NOT NULL,
+    time_ns INTEGER NOT NULL
+);
+CREATE TABLE sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind INTEGER NOT NULL,
+    name BLOB NOT NULL,
+    from_ns INTEGER NOT NULL,
+    to_ns INTEGER,
+    comm BLOB,
+    adapter INTEGER REFERENCES adapters(id) ON DELETE SET NULL,
+    pid INTEGER,
+    start_ticks INTEGER,
+    verified INTEGER NOT NULL DEFAULT 0,
+    task BLOB,
+    note BLOB,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    outcome INTEGER,
+    created_ns INTEGER NOT NULL
+);
+CREATE TABLE checkpoints (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind INTEGER NOT NULL,
+    name BLOB,
+    time_ns INTEGER NOT NULL,
+    watermark INTEGER NOT NULL,
+    scoped INTEGER NOT NULL,
+    complete INTEGER NOT NULL,
+    gaps INTEGER NOT NULL,
+    branch BLOB
+);
+CREATE TABLE checkpoint_files (
+    checkpoint INTEGER NOT NULL REFERENCES checkpoints(id) ON DELETE CASCADE,
+    path BLOB NOT NULL,
+    state INTEGER NOT NULL,
+    object BLOB REFERENCES objects(digest) ON DELETE RESTRICT,
+    reason BLOB,
+    PRIMARY KEY (checkpoint, path)
+);
+CREATE INDEX checkpoint_files_by_object ON checkpoint_files(object);
+CREATE TABLE restores (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind INTEGER NOT NULL,
+    source BLOB NOT NULL,
+    time_ns INTEGER NOT NULL,
+    checkpoint INTEGER REFERENCES checkpoints(id) ON DELETE SET NULL,
+    state INTEGER NOT NULL,
+    finished_ns INTEGER
+);
+CREATE TABLE restore_steps (
+    restore INTEGER NOT NULL REFERENCES restores(id) ON DELETE CASCADE,
+    step INTEGER NOT NULL,
+    path BLOB NOT NULL,
+    expected_state INTEGER NOT NULL,
+    expected BLOB,
+    target_state INTEGER NOT NULL,
+    target BLOB,
+    outcome INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (restore, step)
+);
+CREATE TABLE results (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind INTEGER NOT NULL,
+    time_ns INTEGER NOT NULL,
+    passed INTEGER,
+    name BLOB,
+    value BLOB,
+    summary BLOB,
+    session INTEGER,
+    adapter INTEGER,
+    checkpoint INTEGER
+);
+CREATE TABLE proposals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    time_ns INTEGER NOT NULL,
+    proposer INTEGER NOT NULL,
+    adapter INTEGER,
+    target BLOB NOT NULL,
+    note BLOB,
+    state INTEGER NOT NULL
+);
+CREATE TABLE participants (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    key BLOB NOT NULL UNIQUE,
+    first_ns INTEGER NOT NULL
+);
+";
+
+/// Every reference to an object, for collection and verification. A table that names objects has to
+/// be here, or collection would delete what it names.
+const REFERENCES: &str = "SELECT object FROM revisions WHERE object IS NOT NULL
+    UNION SELECT prior FROM revisions WHERE prior IS NOT NULL
+    UNION SELECT object FROM intent_refs
+    UNION SELECT object FROM checkpoint_files WHERE object IS NOT NULL";
 
 /// What a revision records. The numbers are stored, so they never change.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -141,6 +272,36 @@ pub struct NewRevision {
     pub pid: Option<u32>,
     /// What the path holds now: `Some(true)` if present, `Some(false)` if absent, `None` to leave it.
     pub live: Option<bool>,
+    /// What the path held before this revision.
+    pub prior: State,
+    /// The writer's start time in clock ticks, which tells it from a later process with its PID.
+    pub start: Option<u64>,
+    /// The registered session whose process tree the writer is in.
+    pub session: Option<u64>,
+    /// The restoration that this change is a step of.
+    pub restore: Option<u64>,
+    /// Whether the change was made outside the mount and found afterwards.
+    pub external: bool,
+    /// The file's size and modification time after the change, to tell later whether it changed
+    /// outside the mount.
+    pub stamp: Option<(u64, i64)>,
+}
+
+/// The stored form of a prior state: its number and its digest.
+fn prior_values(prior: State) -> (Value, Value) {
+    match prior {
+        State::Unknown => (Value::Int(0), Value::Null),
+        State::Absent => (Value::Int(1), Value::Null),
+        State::Present(digest) => (Value::Int(2), Value::Blob(digest.to_vec())),
+    }
+}
+
+pub fn state_from(number: i64, digest: Option<Vec<u8>>) -> State {
+    match (number, digest.and_then(|bytes| digest_of(&bytes))) {
+        (1, _) => State::Absent,
+        (2, Some(digest)) => State::Present(digest),
+        _ => State::Unknown,
+    }
 }
 
 /// A committed revision.
@@ -154,11 +315,11 @@ pub struct Revision {
     pub comm: Option<Vec<u8>>,
 }
 
-fn db_error(_: DbError) -> i32 {
+pub fn db_error(_: DbError) -> i32 {
     sys::EIO
 }
 
-fn digest_of(bytes: &[u8]) -> Option<Digest> {
+pub fn digest_of(bytes: &[u8]) -> Option<Digest> {
     if bytes.len() != 32 {
         return None;
     }
@@ -262,9 +423,15 @@ fn final_digest(name: &[u8]) -> Option<Digest> {
 }
 
 pub struct Store {
-    db: Db,
+    pub db: Db,
     state_fd: u32,
     temps: u64,
+    /// The format that the state directory has. A read-only open leaves an older one as it is, and
+    /// then only what that format holds can be read.
+    pub format: i64,
+    /// Reads the workspace's Git `HEAD`, so that each change and checkpoint records its branch. Only
+    /// a store opened for a workspace's backing directory has one.
+    pub head: Option<crate::branch::HeadReader>,
 }
 
 impl Store {
@@ -272,6 +439,7 @@ impl Store {
     pub fn open(state_fd: u32, state_path: &[u8], initialize: bool, read_only: bool) -> Result<Store, String> {
         let mut path = state_path.to_vec();
         path.extend_from_slice(b"/amber.db");
+        let mut found = 1;
         let new = match sys::stat_at(state_fd, b"amber.db") {
             Err(sys::ENOENT) if initialize => true,
             Ok(stat) if stat.mode & sys::S_IFMT == sys::S_IFREG && stat.nlink == 1 => {
@@ -281,11 +449,18 @@ impl Store {
                 if !empty || !initialize {
                     let rows = db.query("SELECT value FROM meta WHERE key = ?1", &[Value::Blob(b"format".to_vec())], 1)
                         .map_err(|_| "unrecognized amber.db schema")?;
-                    if rows.len() != 1 || int_at(&rows[0], 0) != FORMAT {
+                    if rows.len() != 1 {
+                        return Err("unsupported amber.db format".to_string());
+                    }
+                    found = int_at(&rows[0], 0);
+                    if found > FORMAT {
+                        return Err(format!("amber.db has format {}, which a newer Amber wrote; this one reads up to {}", found, FORMAT));
+                    }
+                    if found < OLDEST_FORMAT {
                         return Err("unsupported amber.db format".to_string());
                     }
                     if read_only {
-                        return Ok(Store { db, state_fd, temps: 0 });
+                        return Ok(Store { db, state_fd, temps: 0, format: found, head: None });
                     }
                 }
                 empty
@@ -298,27 +473,51 @@ impl Store {
         }
         let db = Db::open(&path, true).map_err(|error| format!("can't open amber.db (SQLite error {})", error.0))?;
 
+        // The GUI can inspect the new, empty index while this connection changes
+        // its journal mode. Let a short-lived reader finish before taking EXCLUSIVE.
+        // Restore fail-fast locking before serving filesystem operations.
+        db.exec("PRAGMA busy_timeout=1000").map_err(|_| "can't set the WAL startup timeout")?;
         let mode = db.query("PRAGMA journal_mode=WAL", &[], 1).map_err(|_| "can't set WAL mode".to_string())?;
         let is_wal = mode.first().and_then(|row| blob_at(row, 0)).map(|it| it.eq_ignore_ascii_case(b"wal")).unwrap_or(false);
         if !is_wal {
             return Err("amber.db isn't in WAL mode, which Amber needs".to_string());
         }
-        db.exec("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;").map_err(|_| "can't set amber.db's pragmas".to_string())?;
-        let mut store = Store { db, state_fd, temps: 0 };
+        db.exec("PRAGMA busy_timeout=0; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;").map_err(|_| "can't set amber.db's pragmas".to_string())?;
+        let mut store = Store { db, state_fd, temps: 0, format: found, head: None };
         if new {
             store.transaction(|store| {
                 store.db.exec(SCHEMA).map_err(db_error)?;
                 store.db.execute("INSERT INTO meta (key, value) VALUES (?1, ?2)",
-                    &[Value::Blob(b"format".to_vec()), Value::Int(FORMAT)]).map_err(db_error)?;
+                    &[Value::Blob(b"format".to_vec()), Value::Int(1)]).map_err(db_error)?;
                 Ok(())
             }).map_err(|_| "can't initialize amber.db")?;
+            store.format = 1;
         }
+        if store.format == 1 {
+            store.upgrade_to_2().map_err(|_| "can't upgrade amber.db from format 1")?;
+            if !new {
+                eprintln!("amber: upgraded the state directory from format 1 to format 2");
+            }
+        }
+        // Additive format 2 journal. Old unfinished steps have no proof of stage ownership.
+        store.db.exec("CREATE TABLE IF NOT EXISTS restore_stages (
+            restore INTEGER NOT NULL, step INTEGER NOT NULL, path BLOB NOT NULL, dev INTEGER NOT NULL, ino INTEGER NOT NULL,
+            PRIMARY KEY (restore, step), FOREIGN KEY (restore, step) REFERENCES restore_steps(restore, step) ON DELETE CASCADE
+        )").map_err(|_| "can't open the staging journal")?;
         match sys::mkdir_at(state_fd, b"objects", 0o700) {
             Ok(()) | Err(sys::EEXIST) => {}
             Err(_) => return Err("can't make the objects directory".to_string()),
         }
         sync_dir(state_fd, b".").map_err(|_| "can't sync the state directory")?;
         Ok(store)
+    }
+
+    /// Both directories identify the workspace. Moving a directory preserves its identity.
+    pub fn identity(&self) -> Result<Vec<u8>, String> {
+        let (fsid, ino, _) = self.backing().ok().flatten().ok_or("missing backing identity".to_string())?;
+        let state = sys::fstat(self.state_fd).map_err(|_| "missing state directory".to_string())?;
+        let device = sys::fstatfs(self.state_fd).map_err(|_| "missing state filesystem".to_string())?;
+        Ok(format!("{}-{}-{}-{}", fsid, ino, device.fsid, state.ino).into_bytes())
     }
 
     /// The backing tree that this state directory records history for, if a mount recorded one: its
@@ -336,6 +535,136 @@ impl Store {
         }
     }
 
+    /// A number that the index keeps under `key`, if it holds one.
+    pub fn meta_int(&self, key: &[u8]) -> Option<i64> {
+        self.db.query("SELECT value FROM meta WHERE key = ?1", &[Value::Blob(key.to_vec())], 1).ok()?.first().map(|row| int_at(row, 0))
+    }
+
+    pub fn set_meta_int(&mut self, key: &[u8], value: i64) -> Result<(), i32> {
+        let key = key.to_vec();
+        self.transaction(|store| {
+            store.db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)", &[Value::Blob(key.clone()), Value::Int(value)]).map_err(db_error)?;
+            Ok(())
+        })
+    }
+
+    /// The newest revision's ID, or 0.
+    pub fn latest_revision(&self) -> Result<u64, i32> {
+        let rows = self.db.query("SELECT coalesce(max(id), 0) FROM revisions", &[], 1).map_err(db_error)?;
+        Ok(rows.first().map(|row| int_at(row, 0) as u64).unwrap_or(0))
+    }
+
+    /// Whether the text that integrations send with their tasks is stored: a session's name and
+    /// task, a result's summary, a proposal's note. It is, unless the user turned it off.
+    pub fn keeps_task_text(&self) -> bool {
+        match self.db.query("SELECT value FROM meta WHERE key = ?1", &[Value::Blob(b"task_text".to_vec())], 1) {
+            Ok(rows) => rows.first().map(|row| int_at(row, 0) != 0).unwrap_or(true),
+            Err(_) => false,
+        }
+    }
+
+    pub fn set_task_text(&mut self, keep: bool) -> Result<(), i32> {
+        self.need_current()?;
+        self.transaction(|store| {
+            store
+                .db
+                .execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)", &[Value::Blob(b"task_text".to_vec()), Value::Int(keep as i64)])
+                .map_err(db_error)?;
+            Ok(())
+        })
+    }
+
+    /// What `forget_path` would drop: the path's revisions other than a present file's latest, and
+    /// how many checkpoints hold a version of it.
+    pub fn forgettable(&self, path: &[u8]) -> Result<(Vec<u64>, u64), i32> {
+        self.need_current()?;
+        let rows = self
+            .db
+            .query(
+                "SELECT id FROM revisions WHERE path = ?1
+                 AND id NOT IN (SELECT revision FROM live_paths WHERE path = ?1 AND present = 1 AND revision IS NOT NULL)
+                 ORDER BY id",
+                &[Value::Blob(path.to_vec())],
+                1,
+            )
+            .map_err(db_error)?;
+        let held = self
+            .db
+            .query("SELECT count(*) FROM checkpoint_files WHERE path = ?1 AND object IS NOT NULL", &[Value::Blob(path.to_vec())], 1)
+            .map_err(db_error)?;
+        Ok((rows.iter().map(|row| int_at(row, 0) as u64).collect(), held.first().map(|row| int_at(row, 0) as u64).unwrap_or(0)))
+    }
+
+    /// Bind the exact rows reviewed, including the retained revision and all checkpoint IDs.
+    pub fn forget_plan(&self, path: &[u8], live: State) -> Result<(usize, usize, Vec<u8>), String> {
+        let error = |_| "cannot read the history to forget".to_string();
+        let arg = [Value::Blob(path.to_vec())];
+        let rows = self.db.query(
+            "SELECT r.id, r.object, coalesce(l.present, 0) FROM revisions r
+             LEFT JOIN live_paths l ON l.path = r.path AND l.revision = r.id WHERE r.path = ?1 ORDER BY r.id",
+            &arg, 3).map_err(error)?;
+        if rows.is_empty() {
+            return Err("history holds nothing of this path".to_string());
+        }
+        let mut bytes = self.identity()?;
+        bytes.push(0);
+        bytes.extend_from_slice(&(path.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(path);
+        let mut retained = State::Absent;
+        let mut removed = 0;
+        for row in &rows {
+            bytes.extend_from_slice(&int_at(row, 0).to_le_bytes());
+            if int_at(row, 2) == 1 {
+                retained = state_from(2, blob_at(row, 1));
+                bytes.push(1);
+            } else {
+                removed += 1;
+                bytes.push(0);
+            }
+        }
+        if live == State::Unknown || retained != live {
+            return Err("the current file differs from history; run amber check --full and preview again".to_string());
+        }
+        bytes.extend_from_slice(&amber_review::protocol::state_word(live));
+        let held = self.db.query("SELECT checkpoint, object FROM checkpoint_files WHERE path = ?1 AND object IS NOT NULL ORDER BY checkpoint",
+            &arg, 2).map_err(error)?;
+        for row in &held {
+            bytes.extend_from_slice(&int_at(row, 0).to_le_bytes());
+            bytes.extend_from_slice(&blob_at(row, 1).unwrap_or_default());
+        }
+        Ok((removed, held.len(), hex(&amber_blake3::hash(&bytes))))
+    }
+
+    /// Removes a path's history at the user's request: its revisions, and the versions that
+    /// checkpoints hold of it, which they then list as not held. A file that is there keeps the one
+    /// revision that says what it holds now. Objects that nothing else references are queued for
+    /// deletion; `roots` are the objects that open handles read. Returns the revisions dropped,
+    /// and the objects queued with their bytes.
+    pub fn forget_path(&mut self, path: &[u8], roots: &[Digest]) -> Result<(Vec<u64>, u64, u64), i32> {
+        let (revisions, _) = self.forgettable(path)?;
+        let owned = path.to_vec();
+        let (objects, bytes) = self.transaction(|store| {
+            store
+                .db
+                .execute(
+                    "UPDATE checkpoints SET complete = 0 WHERE id IN (SELECT checkpoint FROM checkpoint_files WHERE path = ?1 AND object IS NOT NULL)",
+                    &[Value::Blob(owned.clone())],
+                )
+                .map_err(db_error)?;
+            store
+                .db
+                .execute(
+                    "UPDATE checkpoint_files SET state = 3, object = NULL, reason = ?2 WHERE path = ?1 AND object IS NOT NULL",
+                    &[Value::Blob(owned.clone()), Value::Blob(b"its history was removed on request".to_vec())],
+                )
+                .map_err(db_error)?;
+            // The revision that stays, if one does, no longer says what the file held before it.
+            store.db.execute("UPDATE revisions SET prior_state = 0, prior = NULL WHERE path = ?1", &[Value::Blob(owned.clone())]).map_err(db_error)?;
+            store.queue_in_transaction(&revisions, roots)
+        })?;
+        Ok((revisions, objects, bytes))
+    }
+
     /// Records the backing tree's identity and path, in one transaction.
     pub fn set_backing(&mut self, fsid: u64, ino: u64, path: &[u8]) -> Result<(), i32> {
         let path = path.to_vec();
@@ -351,6 +680,56 @@ impl Store {
         })
     }
 
+    /// Adds what format 2 holds, and says so, in one transaction: after a crash the state directory
+    /// has one format or the other, whole.
+    fn upgrade_to_2(&mut self) -> Result<(), i32> {
+        self.transaction(|store| {
+            store.db.exec(UPGRADE_2).map_err(db_error)?;
+            // Format 1's revisions get their participants' numbers now, in the order they were
+            // recorded, as the daemon gives a new revision's participant one.
+            for change in store.changes()? {
+                if let Some(key) = activity::key_of(&change, activity::is_first_record(&change)) {
+                    store.note_participant(&key, change.time_ns)?;
+                }
+            }
+            store
+                .db
+                .execute("UPDATE meta SET value = ?2 WHERE key = ?1", &[Value::Blob(b"format".to_vec()), Value::Int(2)])
+                .map_err(db_error)?;
+            Ok(())
+        })?;
+        self.format = 2;
+        Ok(())
+    }
+
+    /// The branch that the workspace's `HEAD` names now, if this store reads one and it can be read.
+    pub fn branch_now(&mut self) -> Option<Vec<u8>> {
+        self.head.as_mut().and_then(|head| head.current())
+    }
+
+    /// Gives the participant that `key` names a number, if it has none yet. Numbers are never reused.
+    pub fn note_participant(&self, key: &[u8], time_ns: i64) -> Result<(), i32> {
+        self.db
+            .execute(
+                "INSERT INTO participants (key, first_ns) SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM participants WHERE key = ?1)",
+                &[Value::Blob(key.to_vec()), Value::Int(time_ns)],
+            )
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    /// Every participant's number and key. A format 1 index read as it is has none.
+    pub fn participant_keys(&self) -> Result<Vec<(u64, Vec<u8>)>, i32> {
+        self.need_current()?;
+        let rows = self.db.query("SELECT id, key FROM participants ORDER BY id", &[], 2).map_err(db_error)?;
+        Ok(rows.iter().map(|row| (int_at(row, 0) as u64, blob_at(row, 1).unwrap_or_default())).collect())
+    }
+
+    /// Fails unless the state directory has this version's format, which the newer tables need.
+    pub fn need_current(&self) -> Result<(), i32> {
+        if self.format == FORMAT { Ok(()) } else { Err(sys::EPROTO) }
+    }
+
     fn begin(&self) -> Result<(), i32> {
         self.db.exec("BEGIN IMMEDIATE").map_err(db_error)
     }
@@ -364,7 +743,7 @@ impl Store {
     }
 
     /// Runs `body` in one transaction, which commits only if it succeeds.
-    fn transaction<T>(&mut self, body: impl FnOnce(&mut Store) -> Result<T, i32>) -> Result<T, i32> {
+    pub fn transaction<T>(&mut self, body: impl FnOnce(&mut Store) -> Result<T, i32>) -> Result<T, i32> {
         self.begin()?;
         match body(self) {
             Ok(value) => match self.commit() {
@@ -501,7 +880,7 @@ impl Store {
         }
     }
 
-    fn insert_object(&self, object: &Published) -> Result<(), i32> {
+    pub fn insert_object(&self, object: &Published) -> Result<(), i32> {
         self.db
             .execute(
                 "INSERT OR IGNORE INTO objects (digest, logical_size, stored_size, encoding) VALUES (?1, ?2, ?3, ?4)",
@@ -557,6 +936,8 @@ impl Store {
     /// operation, it makes one that is done at once, as for a capture at sync.
     pub fn finish(&mut self, operation: Option<i64>, kind: OperationKind, objects: &[Published], revisions: &[NewRevision]) -> Result<Vec<Revision>, i32> {
         let time_ns = now_ns();
+        // Read once for the operation, before its transaction: a failure means none is recorded.
+        let branch = if revisions.is_empty() { None } else { self.branch_now() };
         self.transaction(|store| {
             let operation = match operation {
                 Some(id) => id,
@@ -580,8 +961,9 @@ impl Store {
                 store
                     .db
                     .execute(
-                        "INSERT INTO revisions (operation, kind, path, time_ns, source_path, object, comm, pid)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                        "INSERT INTO revisions (operation, kind, path, time_ns, source_path, object, comm, pid,
+                                                prior_state, prior, start_ticks, session, restore, external, branch)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                         &[
                             Value::Int(operation),
                             Value::Int(revision.kind as i64),
@@ -591,18 +973,61 @@ impl Store {
                             revision.object.map(|it| Value::Blob(it.to_vec())).unwrap_or(Value::Null),
                             revision.comm.clone().map(Value::Blob).unwrap_or(Value::Null),
                             revision.pid.map(|it| Value::Int(it as i64)).unwrap_or(Value::Null),
+                            prior_values(revision.prior).0,
+                            prior_values(revision.prior).1,
+                            revision.start.map(|it| Value::Int(it as i64)).unwrap_or(Value::Null),
+                            revision.session.map(|it| Value::Int(it as i64)).unwrap_or(Value::Null),
+                            revision.restore.map(|it| Value::Int(it as i64)).unwrap_or(Value::Null),
+                            Value::Int(if revision.external { 1 } else { 0 }),
+                            branch.clone().map(Value::Blob).unwrap_or(Value::Null),
                         ],
                     )
                     .map_err(db_error)?;
                 let id = store.db.last_id();
+                // Only the live transition settles the step. A replacement can also have a
+                // preimage row, which carries the same restoration ID.
+                if let (Some(restore), Some(_)) = (revision.restore, revision.live) {
+                    let changed = store.db.execute(
+                        "UPDATE restore_steps SET outcome = ?3 WHERE restore = ?1 AND path = ?2 AND outcome = 0",
+                        &[Value::Int(restore as i64), Value::Blob(revision.path.clone()), Value::Int(crate::records::STEP_APPLIED)],
+                    ).map_err(db_error)?;
+                    if changed != 1 {
+                        return Err(sys::EIO);
+                    }
+                }
+                let first_record = revision.kind == Kind::Capture
+                    && revision.prior == State::Unknown
+                    && revision.comm.is_none()
+                    && revision.pid.is_none()
+                    && !revision.external
+                    && revision.restore.is_none()
+                    && revision.session.is_none();
+                let key = activity::participant_key(
+                    revision.session,
+                    revision.restore,
+                    revision.external,
+                    first_record,
+                    revision.comm.as_deref(),
+                    revision.pid,
+                    revision.start,
+                );
+                if let Some(key) = key {
+                    store.note_participant(&key, time_ns)?;
+                }
                 match revision.live {
                     Some(true) => {
                         store
                             .db
                             .execute(
-                                "INSERT INTO live_paths (path, present, revision) VALUES (?1, 1, ?2)
-                                 ON CONFLICT (path) DO UPDATE SET present = 1, revision = excluded.revision",
-                                &[Value::Blob(revision.path.clone()), Value::Int(id)],
+                                "INSERT INTO live_paths (path, present, revision, size, mtime_ns) VALUES (?1, 1, ?2, ?3, ?4)
+                                 ON CONFLICT (path) DO UPDATE SET present = 1, revision = excluded.revision,
+                                     size = excluded.size, mtime_ns = excluded.mtime_ns",
+                                &[
+                                    Value::Blob(revision.path.clone()),
+                                    Value::Int(id),
+                                    revision.stamp.map(|it| Value::Int(it.0 as i64)).unwrap_or(Value::Null),
+                                    revision.stamp.map(|it| Value::Int(it.1)).unwrap_or(Value::Null),
+                                ],
                             )
                             .map_err(db_error)?;
                     }
@@ -611,7 +1036,7 @@ impl Store {
                             .db
                             .execute(
                                 "INSERT INTO live_paths (path, present, revision) VALUES (?1, 0, NULL)
-                                 ON CONFLICT (path) DO UPDATE SET present = 0, revision = NULL",
+                                 ON CONFLICT (path) DO UPDATE SET present = 0, revision = NULL, size = NULL, mtime_ns = NULL",
                                 &[Value::Blob(revision.path.clone())],
                             )
                             .map_err(db_error)?;
@@ -783,6 +1208,37 @@ impl Store {
             .collect())
     }
 
+    /// Every committed revision, as the review code reads it, in ID order. A format 1 state directory
+    /// read without upgrading has no prior states, sessions or restorations to give.
+    pub fn changes(&self) -> Result<Vec<Change>, i32> {
+        let extra = if self.format >= 2 { "prior_state, prior, session, restore, external, start_ticks, branch" } else { "0, NULL, NULL, NULL, 0, NULL, NULL" };
+        let sql = format!("SELECT id, operation, kind, path, time_ns, source_path, object, comm, pid, {} FROM revisions ORDER BY id", extra);
+        let rows = self.db.query(&sql, &[], 16).map_err(db_error)?;
+        let optional = |row: &Vec<Value>, at: usize| if is_null_at(row, at) { None } else { Some(int_at(row, at) as u64) };
+        Ok(rows
+            .iter()
+            .map(|row| {
+                Change {
+                    id: int_at(row, 0) as u64,
+                    operation: int_at(row, 1) as u64,
+                    what: What::from_number(int_at(row, 2)),
+                    path: blob_at(row, 3).unwrap_or_default(),
+                    time_ns: int_at(row, 4),
+                    source: if is_null_at(row, 5) { None } else { blob_at(row, 5) },
+                    object: blob_at(row, 6).and_then(|bytes| digest_of(&bytes)),
+                    comm: if is_null_at(row, 7) { None } else { blob_at(row, 7) },
+                    pid: optional(row, 8).map(|it| it as u32),
+                    prior: state_from(int_at(row, 9), if is_null_at(row, 10) { None } else { blob_at(row, 10) }),
+                    session: optional(row, 11),
+                    restore: optional(row, 12),
+                    external: int_at(row, 13) != 0,
+                    start: optional(row, 14),
+                    branch: if is_null_at(row, 15) { None } else { blob_at(row, 15) },
+                }
+            })
+            .collect())
+    }
+
     /// The revisions that live paths name as their latest content. Retention always keeps them.
     pub fn live_revisions(&self) -> Result<Vec<u64>, i32> {
         let rows = self.db.query("SELECT revision FROM live_paths WHERE present = 1 AND revision IS NOT NULL", &[], 1).map_err(db_error)?;
@@ -807,35 +1263,36 @@ impl Store {
     /// Drops revisions and queues the objects that nothing references any more, in one transaction.
     /// `roots` are the objects that something outside the index pins, such as an open handle.
     pub fn drop_and_queue(&mut self, revisions: &[u64], roots: &[Digest]) -> Result<(u64, u64), i32> {
-        let roots = roots.to_vec();
-        self.transaction(|store| {
-            for id in revisions {
-                store.db.execute("DELETE FROM revisions WHERE id = ?1", &[Value::Int(*id as i64)]).map_err(db_error)?;
-            }
-            let mut referenced = store
-                .db
-                .query("SELECT object FROM revisions WHERE object IS NOT NULL UNION SELECT object FROM intent_refs", &[], 1)
-                .map_err(db_error)?
-                .iter()
-                .filter_map(|row| blob_at(row, 0).and_then(|bytes| digest_of(&bytes)))
-                .collect::<Vec<Digest>>();
-            referenced.extend_from_slice(&roots);
-            let objects = store.objects()?;
-            let unreferenced = amber_core::gc::unreferenced(&objects, &referenced);
-            let mut bytes = 0;
-            for digest in &unreferenced {
-                bytes += objects.iter().find(|it| it.digest == *digest).map(|it| it.stored_bytes).unwrap_or(0);
-                store.db.execute("INSERT OR IGNORE INTO deletion_queue (digest) VALUES (?1)", &[Value::Blob(digest.to_vec())]).map_err(db_error)?;
-                store.db.execute("DELETE FROM objects WHERE digest = ?1", &[Value::Blob(digest.to_vec())]).map_err(db_error)?;
-            }
-            Ok((unreferenced.len() as u64, bytes))
-        })
+        self.transaction(|store| store.queue_in_transaction(revisions, roots))
+    }
+
+    fn queue_in_transaction(&mut self, revisions: &[u64], roots: &[Digest]) -> Result<(u64, u64), i32> {
+        for id in revisions {
+            self.db.execute("DELETE FROM revisions WHERE id = ?1", &[Value::Int(*id as i64)]).map_err(db_error)?;
+        }
+        let mut referenced = self
+            .db
+            .query(REFERENCES, &[], 1)
+            .map_err(db_error)?
+            .iter()
+            .filter_map(|row| blob_at(row, 0).and_then(|bytes| digest_of(&bytes)))
+            .collect::<Vec<Digest>>();
+        referenced.extend_from_slice(roots);
+        let objects = self.objects()?;
+        let unreferenced = amber_core::gc::unreferenced(&objects, &referenced);
+        let mut bytes = 0;
+        for digest in &unreferenced {
+            bytes += objects.iter().find(|it| it.digest == *digest).map(|it| it.stored_bytes).unwrap_or(0);
+            self.db.execute("INSERT OR IGNORE INTO deletion_queue (digest) VALUES (?1)", &[Value::Blob(digest.to_vec())]).map_err(db_error)?;
+            self.db.execute("DELETE FROM objects WHERE digest = ?1", &[Value::Blob(digest.to_vec())]).map_err(db_error)?;
+        }
+        Ok((unreferenced.len() as u64, bytes))
     }
 
     /// Checks that every referenced object is on disk and intact. Returns the digests that aren't.
     pub fn verify(&self) -> Result<Vec<Digest>, i32> {
         let mut broken = Vec::new();
-        let rows = self.db.query("SELECT object FROM revisions WHERE object IS NOT NULL UNION SELECT object FROM intent_refs", &[], 1).map_err(db_error)?;
+        let rows = self.db.query(REFERENCES, &[], 1).map_err(db_error)?;
         for row in rows {
             let digest = blob_at(&row, 0).and_then(|bytes| digest_of(&bytes)).ok_or(sys::EIO)?;
             if self.read_object(&digest).is_err() {
@@ -894,7 +1351,7 @@ impl Store {
 }
 
 /// The names in a directory below `dir`, other than `.` and `..`.
-fn list_dir(dir: u32, path: &[u8]) -> Result<Vec<Vec<u8>>, i32> {
+pub fn list_dir(dir: u32, path: &[u8]) -> Result<Vec<Vec<u8>>, i32> {
     let fd = match sys::open_beneath(dir, path, sys::O_RDONLY | sys::O_DIRECTORY, 0) {
         Ok(fd) => fd,
         Err(sys::ENOENT) => return Ok(Vec::new()),

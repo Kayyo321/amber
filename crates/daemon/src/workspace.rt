@@ -1,0 +1,1618 @@
+//! Workspaces and the login service: `amber workspace ...` and `amber service ...`.
+//!
+//! A workspace is a backing directory with a name, a mountpoint and a state directory. They are kept
+//! in the registry, the file `workspaces` beside the default state directories, in the format of
+//! `amber_review::registry`. Every change to it is made under an exclusive lock on `workspaces.lock`
+//! and replaces the file by a rename, so a reader sees the old registry or the new one. A registry
+//! that doesn't parse is reported and never written over.
+//!
+//! Amber can't start a process, so it can't run `systemctl`. `amber service install` writes systemd
+//! user units and the links that enable them, and prints the command that makes systemd read them.
+
+#![dialect(Rust)]
+
+use amber_core::control::Request;
+use amber_core::{names, paths};
+use amber_plan::coverage::{self, Protection};
+use amber_review::git;
+use amber_review::profiles::{self, Profile};
+use amber_review::registry::{self, ParseError, Workspace};
+use amber_review::text::display;
+
+use crate::{canonical, check_filesystem, default_state, describe, fail, state_of_mount, Options, DEFAULT_GRACE, USAGE};
+use crate::{control, store, sys};
+
+/// The registry's file and its lock, in the registry's directory.
+const REGISTRY: &[u8] = b"workspaces";
+const LOCK: &[u8] = b"workspaces.lock";
+
+/// The user's application profiles, beside the registry and changed under the registry's lock.
+const PROFILES: &[u8] = b"profiles";
+
+/// The line that keeps the virtual history directory out of Git's untracked files.
+const EXCLUDE: &[u8] = b"/.amber/";
+
+/// The link that enables a user unit at login lives in this directory, beside the units.
+const WANTS: &[u8] = b"default.target.wants";
+
+/// The largest registry, unit file or Git file that is read.
+const FILE_LIMIT: u64 = 1 << 22;
+
+fn usage(message: &str) -> u8 {
+    eprintln!("amber: {}\n{}", message, USAGE);
+    2
+}
+
+/// An error number in words, or the number itself where `describe` has no words for it.
+fn why(errno: i32) -> String {
+    let words = describe(errno);
+    if words == "system error" { format!("system error {}", errno) } else { words.to_string() }
+}
+
+/// `name` in the directory `dir`.
+fn join(dir: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut out = dir.to_vec();
+    if out.last() != Some(&b'/') {
+        out.push(b'/');
+    }
+    out.extend_from_slice(name);
+    out
+}
+
+/// An environment variable, if it holds an absolute path.
+fn absolute_var(name: &[u8]) -> Option<Vec<u8>> {
+    match std::env::var_bytes(name) {
+        Some(value) if value.first() == Some(&b'/') => Some(value.to_vec()),
+        _ => None,
+    }
+}
+
+/// `$XDG_STATE_HOME/amber`, or `$HOME/.local/state/amber`: the directory that `default_state` puts
+/// state directories in.
+fn registry_dir() -> Option<Vec<u8>> {
+    let base = match absolute_var(b"XDG_STATE_HOME") {
+        Some(dir) => dir,
+        None => join(&absolute_var(b"HOME")?, b".local/state"),
+    };
+    Some(join(&base, b"amber"))
+}
+
+/// `$XDG_CONFIG_HOME/systemd/user`, or `$HOME/.config/systemd/user`: where systemd reads a user's
+/// own units.
+fn unit_dir() -> Option<Vec<u8>> {
+    let base = match absolute_var(b"XDG_CONFIG_HOME") {
+        Some(dir) => dir,
+        None => join(&absolute_var(b"HOME")?, b".config"),
+    };
+    Some(join(&base, b"systemd/user"))
+}
+
+/// The directory that holds `path`.
+pub fn parent_of(path: &[u8]) -> Vec<u8> {
+    let mut end = path.len();
+    while end > 0 && path[end - 1] != b'/' {
+        end -= 1;
+    }
+    if end > 1 { path[..end - 1].to_vec() } else { b"/".to_vec() }
+}
+
+fn sync_dir(path: &[u8]) -> Result<(), i32> {
+    let fd = sys::open_absolute(path, sys::O_RDONLY | sys::O_DIRECTORY, 0)?;
+    let result = sys::fsync(fd, false);
+    sys::close(fd);
+    result
+}
+
+/// Makes the absolute directory `path` and each directory above it that is missing, with `mode`, and
+/// syncs the parent of each new one.
+pub fn make_dirs(path: &[u8], mode: u32) -> Result<(), i32> {
+    let mut at = 1;
+    while at <= path.len() {
+        if (at == path.len() || path[at] == b'/') && path[at - 1] != b'/' {
+            let prefix = &path[..at];
+            match sys::stat_at(sys::AT_FDCWD, prefix) {
+                Ok(_) => {}
+                Err(sys::ENOENT) => match sys::mkdir_at(sys::AT_FDCWD, prefix, mode) {
+                    Ok(()) => sync_dir(&parent_of(prefix))?,
+                    // Another command made it first.
+                    Err(sys::EEXIST) => {}
+                    Err(errno) => return Err(errno),
+                },
+                Err(errno) => return Err(errno),
+            }
+        }
+        at += 1;
+    }
+    Ok(())
+}
+
+/// All of the regular file behind `fd`, which is closed. Anything but a regular file is `EINVAL`.
+fn read_regular(fd: u32) -> Result<Vec<u8>, i32> {
+    let result = match sys::fstat(fd) {
+        Ok(stat) if stat.mode & sys::S_IFMT == sys::S_IFREG => store::read_all(fd, FILE_LIMIT),
+        Ok(_) => Err(sys::EINVAL),
+        Err(errno) => Err(errno),
+    };
+    sys::close(fd);
+    result
+}
+
+/// The regular file `name` in the directory `dir`, or `None` if there is none. A symlink is refused.
+fn read_in(dir: u32, name: &[u8]) -> Result<Option<Vec<u8>>, i32> {
+    match sys::open_beneath(dir, name, sys::O_RDONLY | sys::O_NONBLOCK, 0) {
+        Ok(fd) => read_regular(fd).map(Some),
+        Err(sys::ENOENT) => Ok(None),
+        Err(errno) => Err(errno),
+    }
+}
+
+/// The regular file at `path`, or `None` if there is none.
+fn read_path(path: &[u8]) -> Result<Option<Vec<u8>>, i32> {
+    match sys::open_absolute(path, sys::O_RDONLY | sys::O_NONBLOCK, 0) {
+        Ok(fd) => read_regular(fd).map(Some),
+        Err(sys::ENOENT) | Err(sys::ENOTDIR) => Ok(None),
+        Err(errno) => Err(errno),
+    }
+}
+
+fn write_all(fd: u32, bytes: &[u8]) -> Result<(), i32> {
+    let mut done = 0;
+    while done < bytes.len() {
+        let count = sys::write(fd, &bytes[done..])?;
+        if count == 0 {
+            return Err(sys::EIO);
+        }
+        done += count;
+    }
+    Ok(())
+}
+
+/// Replaces the file `name` in the directory `dir` with `bytes`, so that a reader, or a crash, finds
+/// the old file or the whole new one: a temp file named by this process is written and synced, then
+/// renamed over `name`, and the directory is synced.
+fn replace_file(dir: u32, name: &[u8], bytes: &[u8], mode: u32) -> Result<(), i32> {
+    let mut temp = name.to_vec();
+    temp.extend_from_slice(b".tmp-");
+    temp.extend_from_slice(sys::pid().to_string().as_bytes());
+    // A temp file with this name was left by an earlier process with the same ID.
+    match sys::unlink_at(dir, &temp, false) {
+        Ok(()) | Err(sys::ENOENT) => {}
+        Err(errno) => return Err(errno),
+    }
+    let fd = sys::open_beneath(dir, &temp, sys::O_WRONLY | sys::O_CREAT | sys::O_EXCL, mode)?;
+    // The mode is set again, since the process's umask may have taken bits from it.
+    let written = write_all(fd, bytes).and_then(|()| sys::fchmod(fd, mode)).and_then(|()| sys::fsync(fd, false));
+    sys::close(fd);
+    let replaced = written.and_then(|()| sys::rename_at(dir, &temp, dir, name, false));
+    if replaced.is_err() {
+        let _ = sys::unlink_at(dir, &temp, false);
+        return replaced;
+    }
+    sys::fsync(dir, false)
+}
+
+/// Whether the directory behind `fd` has no entries but `.` and `..`.
+fn is_empty_dir(fd: u32) -> Result<bool, i32> {
+    let mut buffer = [0u8; 32768];
+    loop {
+        let count = sys::getdents(fd, &mut buffer)?;
+        if count == 0 {
+            return Ok(true);
+        }
+        // Each `linux_dirent64` has its length at byte 16 and its name, with a NUL, from byte 19.
+        let mut at = 0;
+        while at + 19 <= count {
+            let reclen = u16::from_le_bytes([buffer[at + 16], buffer[at + 17]]) as usize;
+            if reclen < 20 || at + reclen > count {
+                return Err(sys::EIO);
+            }
+            let raw = &buffer[at + 19..at + reclen];
+            let len = raw.iter().position(|byte| *byte == 0).unwrap_or(raw.len());
+            if &raw[..len] != b"." && &raw[..len] != b".." {
+                return Ok(false);
+            }
+            at += reclen;
+        }
+    }
+}
+
+// The registry.
+
+/// The registry, open for a change. The lock is held until `close`.
+pub struct Registry {
+    dir: u32,
+    lock: u32,
+    /// The registry's directory, as the kernel resolves it.
+    home: Vec<u8>,
+    pub workspaces: Vec<Workspace>,
+}
+
+const NO_HOME: &str = "set HOME or XDG_STATE_HOME, so Amber can find its registry of workspaces";
+
+/// Reads a registry file's bytes. One that doesn't parse is named with its line, and left alone.
+fn parse_registry(file: &[u8], bytes: &[u8]) -> Result<Vec<Workspace>, String> {
+    let (line, what) = match registry::parse(bytes) {
+        Ok(workspaces) => return Ok(workspaces),
+        Err(ParseError::Format) => (1, "isn't the header of a registry that this version of Amber reads"),
+        Err(ParseError::Line(line)) => (line, "isn't a workspace"),
+        Err(ParseError::Duplicate(line)) => (line, "repeats the name of an earlier workspace"),
+    };
+    Err(format!("line {} of the registry {} {}; Amber left the file as it is, so mend or move it first", line, display(file), what))
+}
+
+/// Opens the registry's directory, or says that there is none. The registry decides what is mounted
+/// where, and what a login service runs, so a directory that another user owns is refused.
+fn open_registry_dir(home: &[u8]) -> Result<Option<u32>, String> {
+    let dir = match sys::open_absolute(home, sys::O_RDONLY | sys::O_DIRECTORY, 0) {
+        Ok(fd) => fd,
+        Err(sys::ENOENT) => return Ok(None),
+        Err(errno) => return Err(format!("can't open {}: {}", display(home), why(errno))),
+    };
+    match sys::fstat(dir) {
+        Ok(stat) if stat.uid == sys::uid() => Ok(Some(dir)),
+        Ok(_) => {
+            sys::close(dir);
+            Err(format!("Amber's directory {} belongs to another user", display(home)))
+        }
+        Err(errno) => {
+            sys::close(dir);
+            Err(format!("can't read {}: {}", display(home), why(errno)))
+        }
+    }
+}
+
+/// The registered workspaces, without changing anything. A registry that was never written has none.
+pub fn read_registry() -> Result<Vec<Workspace>, String> {
+    let home = registry_dir().ok_or(NO_HOME)?;
+    let file = join(&home, REGISTRY);
+    let dir = match open_registry_dir(&home)? {
+        Some(fd) => fd,
+        None => return Ok(Vec::new()),
+    };
+    let bytes = read_in(dir, REGISTRY);
+    sys::close(dir);
+    match bytes {
+        Ok(Some(bytes)) => parse_registry(&file, &bytes),
+        Ok(None) => Ok(Vec::new()),
+        Err(errno) => Err(format!("can't read the registry {}: {}", display(&file), why(errno))),
+    }
+}
+
+/// Reads a profiles file's bytes. One that doesn't parse is named with its line, and left alone.
+fn parse_profiles(file: &[u8], bytes: &[u8]) -> Result<Vec<Profile>, String> {
+    let (line, what) = match profiles::parse(bytes) {
+        Ok(found) => return Ok(found),
+        Err(profiles::ParseError::Format) => (1, "isn't the header of a profiles file that this version of Amber reads"),
+        Err(profiles::ParseError::Line(line)) => (line, "isn't a profile"),
+        Err(profiles::ParseError::Duplicate(line)) => (line, "repeats the name of an earlier profile"),
+    };
+    Err(format!("line {} of the profiles file {} {}; Amber left the file as it is, so mend or move it first", line, display(file), what))
+}
+
+/// The user's application profiles, without changing anything. None if the file doesn't exist.
+pub fn read_profiles() -> Result<Vec<Profile>, String> {
+    let home = registry_dir().ok_or(NO_HOME)?;
+    let file = join(&home, PROFILES);
+    let dir = match open_registry_dir(&home)? {
+        Some(fd) => fd,
+        None => return Ok(Vec::new()),
+    };
+    let bytes = read_in(dir, PROFILES);
+    sys::close(dir);
+    match bytes {
+        Ok(Some(bytes)) => parse_profiles(&file, &bytes),
+        Ok(None) => Ok(Vec::new()),
+        Err(errno) => Err(format!("can't read the profiles file {}: {}", display(&file), why(errno))),
+    }
+}
+
+/// Makes the registry's directory if it is missing, takes the lock and reads the registry.
+pub fn lock_registry() -> Result<Registry, String> {
+    let given = registry_dir().ok_or(NO_HOME)?;
+    make_dirs(&given, 0o700).map_err(|errno| format!("can't make {}: {}", display(&given), why(errno)))?;
+    let (path_fd, home) = canonical(&given).map_err(|errno| format!("can't open {}: {}", display(&given), why(errno)))?;
+    sys::close(path_fd);
+    let dir = open_registry_dir(&home)?.ok_or_else(|| format!("{} was removed while Amber opened it", display(&home)))?;
+    let lock = match sys::open_beneath(dir, LOCK, sys::O_RDWR | sys::O_CREAT, 0o600) {
+        Ok(fd) => fd,
+        Err(errno) => {
+            sys::close(dir);
+            return Err(format!("can't open the registry's lock in {}: {}", display(&home), why(errno)));
+        }
+    };
+    let mut registry = Registry { dir, lock, home, workspaces: Vec::new() };
+    // Another command holds the lock only while it reads and replaces one small file.
+    let mut tries = 0;
+    loop {
+        match sys::lock_exclusive(registry.lock) {
+            Ok(()) => break,
+            Err(sys::EAGAIN) if tries < 200 => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                tries += 1;
+            }
+            Err(errno) => {
+                registry.close();
+                return Err(if errno == sys::EAGAIN {
+                    "another amber command has held the registry's lock for 10 seconds; try again".to_string()
+                } else {
+                    format!("can't lock the registry: {}", why(errno))
+                });
+            }
+        }
+    }
+    let file = registry.file();
+    let read = match read_in(registry.dir, REGISTRY) {
+        Ok(Some(bytes)) => parse_registry(&file, &bytes),
+        Ok(None) => Ok(Vec::new()),
+        Err(errno) => Err(format!("can't read the registry {}: {}", display(&file), why(errno))),
+    };
+    match read {
+        Ok(workspaces) => {
+            registry.workspaces = workspaces;
+            Ok(registry)
+        }
+        Err(message) => {
+            registry.close();
+            Err(message)
+        }
+    }
+}
+
+impl Registry {
+    fn file(&self) -> Vec<u8> {
+        join(&self.home, REGISTRY)
+    }
+
+    /// Replaces the registry file with `self.workspaces`.
+    pub fn write(&self) -> Result<(), String> {
+        replace_file(self.dir, REGISTRY, &registry::encode(&self.workspaces), 0o600)
+            .map_err(|errno| format!("can't write the registry {}: {}", display(&self.file()), why(errno)))
+    }
+
+    /// The profiles, as the file holds them while the lock is held.
+    pub fn profiles(&self) -> Result<Vec<Profile>, String> {
+        let file = join(&self.home, PROFILES);
+        match read_in(self.dir, PROFILES) {
+            Ok(Some(bytes)) => parse_profiles(&file, &bytes),
+            Ok(None) => Ok(Vec::new()),
+            Err(errno) => Err(format!("can't read the profiles file {}: {}", display(&file), why(errno))),
+        }
+    }
+
+    /// Replaces the profiles file, as the registry is replaced.
+    pub fn write_profiles(&self, all: &[Profile]) -> Result<(), String> {
+        replace_file(self.dir, PROFILES, &profiles::encode(all), 0o600)
+            .map_err(|errno| format!("can't write the profiles file {}: {}", display(&join(&self.home, PROFILES)), why(errno)))
+    }
+
+    /// Lets go of the lock.
+    pub fn close(self) {
+        sys::close(self.lock);
+        sys::close(self.dir);
+    }
+}
+
+fn unknown(name: &[u8]) -> String {
+    format!("no workspace is named {}; `amber workspace list` shows the names", display(name))
+}
+
+/// The registered workspace `name`.
+fn lookup(name: &[u8]) -> Result<Workspace, String> {
+    let workspaces = read_registry()?;
+    match registry::find(&workspaces, name) {
+        Some(workspace) => Ok(workspace.clone()),
+        None => Err(unknown(name)),
+    }
+}
+
+// Places.
+
+/// A directory that exists, or that is still to be made.
+struct Place {
+    /// Its canonical path: the kernel's path of its deepest directory that exists, then the names
+    /// that are missing.
+    path: Vec<u8>,
+    /// That deepest directory, as an `O_PATH` descriptor.
+    fd: u32,
+    /// How many directories at the end of `path` don't exist yet.
+    missing: usize,
+}
+
+/// Where `path` is, or would be once its missing directories are made. Nothing is created. The
+/// kernel resolves what exists, so a symlink on the way can't hide an overlap; what is missing has to
+/// be plain names.
+fn place(path: &[u8], what: &str) -> Result<Place, String> {
+    let mut current = path.to_vec();
+    let mut missing: Vec<Vec<u8>> = Vec::new();
+    loop {
+        match canonical(&current) {
+            Ok((fd, resolved)) => {
+                let mut path = resolved;
+                let count = missing.len();
+                while let Some(name) = missing.pop() {
+                    path = join(&path, &name);
+                }
+                return Ok(Place { path, fd, missing: count });
+            }
+            Err(sys::ENOENT) => {
+                while current.len() > 1 && current.last() == Some(&b'/') {
+                    current.pop();
+                }
+                let mut cut = current.len();
+                while cut > 0 && current[cut - 1] != b'/' {
+                    cut -= 1;
+                }
+                let name = current[cut..].to_vec();
+                if !names::is_valid_name(&name) {
+                    return Err(format!("{} {} doesn't exist, and isn't a path that Amber can make", what, display(path)));
+                }
+                if sys::stat_at(sys::AT_FDCWD, &current).is_ok() {
+                    return Err(format!("{} {} is a symlink that leads nowhere", what, display(&current)));
+                }
+                missing.push(name);
+                current = if cut == 0 {
+                    b".".to_vec()
+                } else if cut == 1 {
+                    b"/".to_vec()
+                } else {
+                    current[..cut - 1].to_vec()
+                };
+            }
+            Err(errno) => return Err(format!("can't use {} {}: {}", what, display(&current), why(errno))),
+        }
+    }
+}
+
+/// The Amber mount that `path` is at or below, if it is in one.
+fn amber_mount_over(path: &[u8]) -> Option<Vec<u8>> {
+    let mut end = path.len();
+    loop {
+        let prefix = if end == 0 { &b"/"[..] } else { &path[..end] };
+        if state_of_mount(prefix).is_some() {
+            return Some(prefix.to_vec());
+        }
+        if end == 0 {
+            return None;
+        }
+        end -= 1;
+        while end > 0 && path[end] != b'/' {
+            end -= 1;
+        }
+    }
+}
+
+/// Whether two canonical paths are the same or one is below the other. A path that can't be split
+/// into names can't be shown to be apart from another, so it overlaps.
+fn overlap(a: &[u8], b: &[u8]) -> bool {
+    match (paths::components(a), paths::components(b)) {
+        (Some(a), Some(b)) => paths::overlaps(&a, &b),
+        _ => true,
+    }
+}
+
+// Git.
+
+fn trimmed(content: &[u8]) -> &[u8] {
+    let mut end = content.len();
+    while end > 0 && matches!(content[end - 1], b'\n' | b'\r' | b' ' | b'\t') {
+        end -= 1;
+    }
+    &content[..end]
+}
+
+/// The Git directory of the work tree at `backing`, and what its `HEAD` names: `backing/.git` if that
+/// is a directory, or where a `.git` file of a linked worktree or a submodule points. `None` if
+/// `backing` isn't the top of a work tree.
+pub fn git_dir(backing: &[u8]) -> Option<(Vec<u8>, git::Head)> {
+    let dot = join(backing, b".git");
+    let kind = sys::stat_at(sys::AT_FDCWD, &dot).ok()?.mode & sys::S_IFMT;
+    let dir = if kind == sys::S_IFDIR {
+        dot
+    } else if kind == sys::S_IFREG {
+        // A relative path in the file is from the work tree.
+        git::resolve(backing, &git::parse_gitfile(&read_path(&dot).ok()??)?)
+    } else {
+        return None;
+    };
+    // A directory without a `HEAD` that Git would read isn't a Git directory.
+    let head = git::parse_head(&read_path(&join(&dir, b"HEAD")).ok()??)?;
+    Some((dir, head))
+}
+
+/// The other work trees of the repository that the work tree at `backing` belongs to: the main one
+/// and the linked ones, without `backing` itself. Empty if `backing` isn't a Git work tree.
+pub fn other_worktrees(backing: &[u8]) -> Vec<Vec<u8>> {
+    let dir = match git_dir(backing) {
+        Some((dir, _)) => dir,
+        None => return Vec::new(),
+    };
+    let common = match read_path(&join(&dir, b"commondir")) {
+        Ok(Some(content)) if !trimmed(&content).is_empty() => git::resolve(&dir, trimmed(&content)),
+        _ => dir,
+    };
+    let mut trees = Vec::new();
+    // The main work tree holds the repository, unless the repository is bare.
+    if common.ends_with(b"/.git") {
+        trees.push(common[..common.len() - 5].to_vec());
+    }
+    let linked = join(&common, b"worktrees");
+    if let Ok(fd) = sys::open_absolute(&linked, sys::O_PATH | sys::O_DIRECTORY, 0) {
+        for name in crate::store::list_dir(fd, b".").unwrap_or_default() {
+            // `gitdir` names the `.git` file of the linked work tree.
+            if let Ok(Some(content)) = read_path(&join(&join(&linked, &name), b"gitdir")) {
+                let file = git::resolve(&linked, trimmed(&content));
+                if file.ends_with(b"/.git") {
+                    trees.push(file[..file.len() - 5].to_vec());
+                }
+            }
+        }
+        sys::close(fd);
+    }
+    trees.retain(|tree| tree.as_slice() != backing);
+    trees.sort();
+    trees.dedup();
+    trees
+}
+
+/// The `info/exclude` file that Git reads for the Git directory `dir`. A linked worktree shares the
+/// file of the repository that it belongs to, which its `commondir` file names, from `dir`.
+fn exclude_file(dir: &[u8]) -> Result<Vec<u8>, String> {
+    let common = match read_path(&join(dir, b"commondir")) {
+        Ok(Some(content)) if !trimmed(&content).is_empty() => git::resolve(dir, trimmed(&content)),
+        Ok(_) => dir.to_vec(),
+        Err(errno) => return Err(format!("can't read {}: {}", display(&join(dir, b"commondir")), why(errno))),
+    };
+    Ok(join(&common, b"info/exclude"))
+}
+
+/// Appends the exclude line to `file`, which holds `existing`, after ending its last line.
+fn append_exclude(file: &[u8], existing: &[u8]) -> Result<(), i32> {
+    match sys::mkdir_at(sys::AT_FDCWD, &parent_of(file), 0o755) {
+        Ok(()) | Err(sys::EEXIST) => {}
+        Err(errno) => return Err(errno),
+    }
+    let mut line = Vec::new();
+    if !existing.is_empty() && existing.last() != Some(&b'\n') {
+        line.push(b'\n');
+    }
+    line.extend_from_slice(EXCLUDE);
+    line.push(b'\n');
+    let fd = sys::open_absolute(file, sys::O_WRONLY | sys::O_APPEND | sys::O_CREAT, 0o644)?;
+    let written = write_all(fd, &line).and_then(|()| sys::fsync(fd, false));
+    sys::close(fd);
+    written
+}
+
+// The workspace commands.
+
+pub fn workspace(args: &[Vec<u8>]) -> u8 {
+    let (command, rest) = match args.split_first() {
+        Some(it) => it,
+        None => return usage("workspace needs a command"),
+    };
+    if command.as_slice() == b"add" {
+        return add(rest);
+    }
+    if rest.iter().any(|word| word.starts_with(b"-")) {
+        return usage(&format!("workspace {} takes no options", display(command)));
+    }
+    match (command.as_slice(), rest.len()) {
+        (b"list", 0) => list(),
+        (b"status", 0) => status(None),
+        (b"status", 1) => status(Some(&rest[0])),
+        (b"open", 1) => open(&rest[0]),
+        (b"close", 1) => close(&rest[0]),
+        (b"remove", 1) => remove(&rest[0]),
+        (b"list", _) => usage("workspace list takes no arguments"),
+        (b"status", _) => usage("workspace status takes at most one NAME"),
+        (b"open", _) | (b"close", _) | (b"remove", _) => usage(&format!("workspace {} needs one NAME", display(command))),
+        _ => usage(&format!("unknown workspace command {}", display(command))),
+    }
+}
+
+/// `workspace add`: checks everything first, and only then makes the mountpoint, writes the registry
+/// and, if asked, Git's exclude line. A refusal changes nothing but the registry's own directory and
+/// lock file, which may be made on the way.
+fn add(args: &[Vec<u8>]) -> u8 {
+    let mut dir: Option<Vec<u8>> = None;
+    let mut name: Option<Vec<u8>> = None;
+    let mut mountpoint: Option<Vec<u8>> = None;
+    let mut state: Option<Vec<u8>> = None;
+    let mut application: Option<Vec<u8>> = None;
+    let mut automount = false;
+    let mut hide_history = false;
+    let mut git_exclude = false;
+    let mut only_directories = false;
+    let mut i = 0;
+    while i < args.len() {
+        let word = args[i].as_slice();
+        i += 1;
+        if only_directories || !word.starts_with(b"--") {
+            if dir.is_some() {
+                return usage("workspace add takes one DIR");
+            }
+            dir = Some(word.to_vec());
+            continue;
+        }
+        match word {
+            b"--" => only_directories = true,
+            b"--automount" => automount = true,
+            b"--hide-history" => hide_history = true,
+            b"--git-exclude" => git_exclude = true,
+            b"--name" | b"--mountpoint" | b"--state" | b"--application" => {
+                if i >= args.len() {
+                    return usage(&format!("{} needs a value", display(word)));
+                }
+                let value = Some(args[i].clone());
+                i += 1;
+                match word {
+                    b"--name" => name = value,
+                    b"--mountpoint" => mountpoint = value,
+                    b"--state" => state = value,
+                    _ => application = value,
+                }
+            }
+            _ => return usage(&format!("unknown option {}", display(word))),
+        }
+    }
+    let dir = match dir {
+        Some(it) => it,
+        None => return usage("workspace add needs a DIR"),
+    };
+    enroll(NewWorkspace { dir, name, mountpoint, state, application, automount, hide_history, git_exclude, parent: None })
+}
+
+/// A workspace to register.
+pub struct NewWorkspace {
+    pub dir: Vec<u8>,
+    pub name: Option<Vec<u8>>,
+    pub mountpoint: Option<Vec<u8>>,
+    pub state: Option<Vec<u8>>,
+    pub application: Option<Vec<u8>>,
+    pub automount: bool,
+    pub hide_history: bool,
+    pub git_exclude: bool,
+    /// For an experiment, the workspace that it was made from.
+    pub parent: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+/// Checks a new workspace and registers it. A refusal changes nothing.
+pub fn enroll(new: NewWorkspace) -> u8 {
+    let NewWorkspace { dir, name, mountpoint, state, application, automount, hide_history, git_exclude, parent } = new;
+    let (backing_fd, backing) = match canonical(&dir) {
+        Ok(it) => it,
+        Err(errno) => return fail(&format!("can't open the directory {}: {}", display(&dir), why(errno))),
+    };
+    let named = name.is_some();
+    let name = name.unwrap_or_else(|| registry::name_from(&backing));
+    if !registry::valid_name(&name) {
+        return fail(&format!(
+            "{} can't name a workspace: a name is 1 to {} letters, digits, '.', '_' and '-', and starts with a letter or a digit",
+            display(&name),
+            registry::NAME_MAX
+        ));
+    }
+    match sys::stat_at(backing_fd, names::RESERVED) {
+        Err(sys::ENOENT) => {}
+        Ok(_) => {
+            return fail(&format!("{} has its own .amber, which Amber reserves for history; rename it first", display(&backing)));
+        }
+        Err(errno) => return fail(&format!("can't check for .amber in {}: {}", display(&backing), why(errno))),
+    }
+    if let Some(mount) = amber_mount_over(&backing) {
+        return fail(&format!(
+            "{} is inside the Amber mount at {}; register the directory behind that mount instead",
+            display(&backing),
+            display(&mount)
+        ));
+    }
+    if let Err(message) = check_filesystem(backing_fd, "the backing directory") {
+        return fail(&message);
+    }
+    sys::close(backing_fd);
+
+    let mut registry = match lock_registry() {
+        Ok(it) => it,
+        Err(message) => return fail(&message),
+    };
+    let (parent, parent_id) = match parent {
+        Some((name, id)) => {
+            let current = registry::find(&registry.workspaces, &name).and_then(|it| identity(it).ok());
+            if current.as_ref() != Some(&id) {
+                registry.close();
+                return fail("the parent workspace changed while creating the experiment");
+            }
+            (Some(name), Some(id))
+        }
+        None => (None, None),
+    };
+    let refusal = match plan(&registry, &backing, &name, named, mountpoint, state) {
+        Ok((mountpoint, state)) => {
+            let excluding = if git_exclude { exclusion(&backing) } else { Ok(None) };
+            match excluding {
+                Ok(excluding) => {
+                    let workspace = Workspace {
+                        name,
+                        backing,
+                        mountpoint: mountpoint.path.clone(),
+                        state,
+                        automount,
+                        hide_history,
+                        parent,
+                        parent_id,
+                        baseline: None,
+                        application,
+                    };
+                    let code = register(&mut registry, workspace, mountpoint.missing > 0, git_exclude, excluding);
+                    registry.close();
+                    return code;
+                }
+                Err(message) => message,
+            }
+        }
+        Err(message) => message,
+    };
+    registry.close();
+    fail(&refusal)
+}
+
+/// Checks a new workspace against the registry and settles its mountpoint and state directory.
+/// Nothing is created.
+fn plan(
+    registry: &Registry,
+    backing: &[u8],
+    name: &[u8],
+    named: bool,
+    mountpoint: Option<Vec<u8>>,
+    state: Option<Vec<u8>>,
+) -> Result<(Place, Vec<u8>), String> {
+    if let Some(other) = registry.workspaces.iter().find(|it| it.backing.as_slice() == backing) {
+        return Err(format!("{} is already registered, as the workspace {}", display(backing), display(&other.name)));
+    }
+    if let Some(other) = registry::find(&registry.workspaces, name) {
+        return Err(if named {
+            format!("the name {} is taken by the workspace for {}; choose another --name", display(name), display(&other.backing))
+        } else {
+            format!(
+                "{} would be named {}, which is taken by the workspace for {}; give this one its own name with --name NAME",
+                display(backing),
+                display(name),
+                display(&other.backing)
+            )
+        });
+    }
+
+    let mountpoint = match mountpoint {
+        Some(given) => {
+            let found = place(&given, "the mountpoint")?;
+            if found.missing > 1 {
+                return Err(format!("the mountpoint {} has no directory to be made in; make its parent first", display(&found.path)));
+            }
+            found
+        }
+        None => {
+            let home = absolute_var(b"HOME").ok_or("set --mountpoint, or HOME for the default mountpoint")?;
+            let found = place(&join(&join(&home, b"Amber"), name), "the mountpoint")?;
+            if found.missing > 2 {
+                return Err(format!("the home directory {} doesn't exist; set --mountpoint", display(&home)));
+            }
+            found
+        }
+    };
+    if let Some(mount) = amber_mount_over(&mountpoint.path) {
+        return Err(if mount == mountpoint.path {
+            format!("an Amber mount is attached at {} already; unmount it or choose another --mountpoint", display(&mount))
+        } else {
+            format!("the mountpoint {} is inside the Amber mount at {}", display(&mountpoint.path), display(&mount))
+        });
+    }
+    match sys::fstatfs(mountpoint.fd) {
+        Ok(info) if info.kind == amber_core::filesystems::FUSE => {
+            return Err(format!("the mountpoint {} is on a FUSE filesystem, which may be another Amber mount", display(&mountpoint.path)));
+        }
+        Ok(_) => {}
+        Err(errno) => return Err(format!("can't read the mountpoint's filesystem: {}", why(errno))),
+    }
+    if mountpoint.missing == 0 {
+        let fd = sys::open_absolute(&mountpoint.path, sys::O_RDONLY | sys::O_DIRECTORY, 0)
+            .map_err(|errno| format!("can't read the mountpoint {}: {}", display(&mountpoint.path), why(errno)))?;
+        let empty = is_empty_dir(fd);
+        sys::close(fd);
+        match empty {
+            Ok(true) => {}
+            Ok(false) => return Err(format!("the mountpoint {} isn't empty; choose an empty directory", display(&mountpoint.path))),
+            Err(errno) => return Err(format!("can't read the mountpoint {}: {}", display(&mountpoint.path), why(errno))),
+        }
+    }
+
+    let state = match state {
+        Some(given) if given.first() == Some(&b'/') => given,
+        Some(_) => return Err("--state has to be an absolute path".to_string()),
+        None => default_state(backing).ok_or("set --state, or HOME or XDG_STATE_HOME for the default")?,
+    };
+    let state = place(&state, "the state directory")?;
+    if let Some(mount) = amber_mount_over(&state.path) {
+        return Err(format!("the state directory {} is inside the Amber mount at {}", display(&state.path), display(&mount)));
+    }
+    check_filesystem(state.fd, "the state directory")?;
+
+    match paths::check_layout(backing, &state.path, &mountpoint.path) {
+        Ok(()) => {}
+        Err(paths::LayoutError::NotAbsolute) => return Err("a path didn't resolve to an absolute path".to_string()),
+        Err(paths::LayoutError::BackingAndState) => {
+            return Err(format!("the state directory {} and the backing directory {} overlap", display(&state.path), display(backing)));
+        }
+        Err(paths::LayoutError::BackingAndMountpoint) => {
+            return Err(format!("the mountpoint {} and the backing directory {} overlap", display(&mountpoint.path), display(backing)));
+        }
+        Err(paths::LayoutError::StateAndMountpoint) => {
+            return Err(format!("the state directory {} and the mountpoint {} overlap", display(&state.path), display(&mountpoint.path)));
+        }
+    }
+    let new = [("backing directory", backing), ("mountpoint", mountpoint.path.as_slice()), ("state directory", state.path.as_slice())];
+    for other in &registry.workspaces {
+        let old = [("backing directory", &other.backing), ("mountpoint", &other.mountpoint), ("state directory", &other.state)];
+        for (new_role, new_path) in new {
+            for (old_role, old_path) in old {
+                if overlap(new_path, old_path) {
+                    return Err(format!(
+                        "the {} {} overlaps the {} of the workspace {}, {}",
+                        new_role,
+                        display(new_path),
+                        old_role,
+                        display(&other.name),
+                        display(old_path)
+                    ));
+                }
+            }
+        }
+    }
+    // The registry's directory holds the registry and the default state directories. A workspace may
+    // keep its state in there, but may not hold, shadow or be any other part of it.
+    if overlap(backing, &registry.home) || overlap(&mountpoint.path, &registry.home) {
+        return Err(format!("the backing directory and the mountpoint have to be apart from Amber's own directory, {}", display(&registry.home)));
+    }
+    match (paths::components(&state.path), paths::components(&registry.home)) {
+        (Some(state_parts), Some(home_parts)) if !paths::contains(&state_parts, &home_parts) => {}
+        _ => return Err(format!("the state directory can't hold Amber's own directory, {}", display(&registry.home))),
+    }
+    sys::close(state.fd);
+    Ok((mountpoint, state.path))
+}
+
+/// Where to add Git's exclude line for the work tree at `backing`, and what that file holds now.
+/// `None` if `backing` isn't a work tree, or the line is there already.
+fn exclusion(backing: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>, String> {
+    let dir = match git_dir(backing) {
+        Some((dir, _)) => dir,
+        None => return Ok(None),
+    };
+    let file = exclude_file(&dir)?;
+    let existing = match read_path(&file) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => Vec::new(),
+        Err(errno) => return Err(format!("can't read {}: {}", display(&file), why(errno))),
+    };
+    if git::excludes(&existing, EXCLUDE) { Ok(None) } else { Ok(Some((file, existing))) }
+}
+
+/// Makes what a checked workspace needs and writes it to the registry.
+fn register(
+    registry: &mut Registry,
+    workspace: Workspace,
+    make_mountpoint: bool,
+    git_exclude: bool,
+    excluding: Option<(Vec<u8>, Vec<u8>)>,
+) -> u8 {
+    if make_mountpoint {
+        if let Err(errno) = make_dirs(&workspace.mountpoint, 0o700) {
+            return fail(&format!("can't make the mountpoint {}: {}", display(&workspace.mountpoint), why(errno)));
+        }
+    }
+    registry.workspaces.push(workspace.clone());
+    if let Err(message) = registry.write() {
+        return fail(&message);
+    }
+    println!("registered the workspace {}", display(&workspace.name));
+    println!("  backing directory: {}", display(&workspace.backing));
+    println!("  mountpoint: {}{}", display(&workspace.mountpoint), if make_mountpoint { " (made)" } else { "" });
+    println!("  history: {}", display(&workspace.state));
+    if git_exclude {
+        match excluding {
+            Some((file, existing)) => match append_exclude(&file, &existing) {
+                Ok(()) => println!("  added the line {} to {}", display(EXCLUDE), display(&file)),
+                Err(errno) => {
+                    return fail(&format!(
+                        "the workspace is registered, but the line {} couldn't be added to {}: {}",
+                        display(EXCLUDE),
+                        display(&file),
+                        why(errno)
+                    ));
+                }
+            },
+            None if git_dir(&workspace.backing).is_some() => println!("  Git's exclude file has the line {} already", display(EXCLUDE)),
+            None => println!("  {} isn't a Git work tree, so no exclude line was written", display(&workspace.backing)),
+        }
+    }
+    println!("mount it with: amber workspace open {}", display(&workspace.name));
+    0
+}
+
+fn list() -> u8 {
+    let workspaces = match read_registry() {
+        Ok(it) => it,
+        Err(message) => return fail(&message),
+    };
+    if workspaces.is_empty() {
+        eprintln!("amber: no workspace is registered; `amber workspace add DIR` registers one");
+    }
+    // A tab can't be in a name or a shown path, so it separates them.
+    for workspace in &workspaces {
+        let mut line = format!("{}\t{}\t{}", display(&workspace.name), display(&workspace.backing), display(&workspace.mountpoint));
+        if workspace.automount {
+            line.push_str("\tautomount");
+        }
+        if workspace.hide_history {
+            line.push_str("\thide-history");
+        }
+        if let Some(application) = &workspace.application {
+            line.push_str(&format!("\tapplication={}", display(application)));
+        }
+        println!("{}", line);
+    }
+    0
+}
+
+/// How many files the index says changed outside the workspace's mount since it was mounted. A
+/// change made in the backing directory is found when the daemon next compares the tree with the
+/// index: at the next mount, at `amber check` and at a checkpoint.
+fn changed_outside(workspace: &Workspace) -> u64 {
+    let target = crate::client::Target {
+        name: Some(workspace.name.clone()),
+        state: workspace.state.clone(),
+        backing: Some(workspace.backing.clone()),
+        mountpoint: Some(workspace.mountpoint.clone()),
+        entry: Some(workspace.clone()),
+    };
+    match crate::view::View::load(&target) {
+        Ok(view) => view.outside_since_mount(),
+        Err(_) => 0,
+    }
+}
+
+/// What `workspace status` found out about one workspace: the inputs of `coverage::protection`.
+struct Finding {
+    /// An Amber mount is attached at the registered mountpoint.
+    mounted: bool,
+    /// That mount serves the registered state directory and backing directory.
+    registered: bool,
+    /// Why not, if something else is mounted there.
+    stranger: &'static str,
+    /// A daemon answers on the registered state directory's control socket.
+    answers: bool,
+    /// Its answer doesn't say that capture is on.
+    suspended: bool,
+    /// Operations in the index with no outcome yet.
+    pending: u64,
+    /// Why the index couldn't be read, if it couldn't.
+    unread: Option<String>,
+}
+
+/// Whether the backing tree that a state directory recorded is the directory at `backing` now.
+pub fn is_tree(recorded: Option<(u64, u64, Vec<u8>)>, backing: &[u8]) -> bool {
+    let (fsid, ino, _) = match recorded {
+        Some(it) => it,
+        None => return false,
+    };
+    let (fd, _) = match canonical(backing) {
+        Ok(it) => it,
+        Err(_) => return false,
+    };
+    let same = match (sys::fstatfs(fd), sys::stat_at(fd, b"")) {
+        (Ok(filesystem), Ok(stat)) => filesystem.fsid == fsid && stat.ino == ino,
+        _ => false,
+    };
+    sys::close(fd);
+    same
+}
+
+fn examine(workspace: &Workspace) -> Finding {
+    let mut found = Finding {
+        mounted: false,
+        registered: false,
+        stranger: "another state directory is mounted there",
+        answers: false,
+        suspended: false,
+        pending: 0,
+        unread: None,
+    };
+    // The mountpoint is looked up as it was registered. Resolving it again would look through a live
+    // mount, and fail on one whose daemon is gone.
+    let source = state_of_mount(&workspace.mountpoint);
+    found.mounted = source.is_some();
+    let (state_fd, state) = match canonical(&workspace.state) {
+        Ok(it) => it,
+        // No state directory yet: nothing was mounted with it, so it has no history and nothing pending.
+        Err(sys::ENOENT) => return found,
+        Err(errno) => {
+            found.unread = Some(format!("can't open its state directory {}: {}", display(&workspace.state), why(errno)));
+            return found;
+        }
+    };
+    found.registered = source.as_ref() == Some(&state);
+    if let Some((lines, _)) = control::ask(state_fd, Request::Status) {
+        found.answers = true;
+        found.suspended = !lines.iter().any(|line| line.as_slice() == b"capture: on");
+    }
+    match sys::stat_at(state_fd, b"amber.db") {
+        // A state directory that was never mounted has no index. A mount without one is not to be trusted.
+        Err(sys::ENOENT) => {
+            if found.mounted && found.registered {
+                found.unread = Some(format!("the state directory {} has no amber.db", display(&state)));
+            }
+        }
+        // SQLite's WAL lets this read while a mounted daemon writes.
+        _ => match store::Store::open(state_fd, &state, false, true) {
+            Ok(index) => {
+                match index.counts() {
+                    // While a daemon answers, an operation without an outcome is a write in progress:
+                    // the daemon settled what an earlier run left before it began to serve.
+                    Ok(counts) => found.pending = if counts[3] > 0 && !found.answers { counts[3] as u64 } else { 0 },
+                    Err(errno) => found.unread = Some(format!("can't read amber.db: {}", why(errno))),
+                }
+                // A daemon may have been given this state directory, while it was new, with another
+                // backing directory. The index says which tree it serves.
+                if found.registered {
+                    match index.backing() {
+                        Ok(recorded) => {
+                            if !is_tree(recorded, &workspace.backing) {
+                                found.registered = false;
+                                found.stranger = "the mount there records history for another backing directory";
+                            }
+                        }
+                        Err(errno) => found.unread = Some(format!("can't read amber.db: {}", why(errno))),
+                    }
+                }
+            }
+            Err(message) => found.unread = Some(format!("can't read its history index: {}", message)),
+        },
+    }
+    sys::close(state_fd);
+    found
+}
+
+/// Why a workspace isn't protected, from the same facts that `coverage::protection` was given.
+fn reasons(found: &Finding, changed: u64) -> Vec<String> {
+    let mut out = Vec::new();
+    if !found.mounted {
+        out.push("not mounted".to_string());
+    } else if !found.registered {
+        out.push(found.stranger.to_string());
+    } else if !found.answers {
+        out.push("the daemon does not answer".to_string());
+    } else {
+        if found.suspended {
+            out.push("capture is suspended".to_string());
+        }
+        if found.pending == 1 {
+            out.push("1 interrupted change awaits recovery at the next mount".to_string());
+        } else if found.pending > 1 {
+            out.push(format!("{} interrupted changes await recovery at the next mount", found.pending));
+        }
+        if changed == 1 {
+            out.push("1 file changed outside the mount".to_string());
+        } else if changed > 1 {
+            out.push(format!("{} files changed outside the mount", changed));
+        }
+    }
+    if let Some(message) = &found.unread {
+        out.push(message.clone());
+    }
+    out
+}
+
+/// `workspace status`: one line for each workspace, and its Git branch if it is a work tree. The
+/// exit status is 0 if every one is protected, 3 if one isn't, and 1 if one couldn't be told.
+fn status(name: Option<&Vec<u8>>) -> u8 {
+    let mut workspaces = match read_registry() {
+        Ok(it) => it,
+        Err(message) => return fail(&message),
+    };
+    if let Some(name) = name {
+        workspaces = match registry::find(&workspaces, name) {
+            Some(workspace) => vec![workspace.clone()],
+            None => return fail(&unknown(name)),
+        };
+    }
+    if workspaces.is_empty() {
+        eprintln!("amber: no workspace is registered; `amber workspace add DIR` registers one");
+    }
+    let mut code = 0;
+    for workspace in &workspaces {
+        let found = examine(workspace);
+        let changed = if found.answers { changed_outside(workspace) } else { 0 };
+        let why_not = reasons(&found, changed);
+        let shown = display(&workspace.name);
+        if found.unread.is_some() && found.mounted && found.registered && found.answers {
+            // Its mount is live, but what the index holds is an input that can't be read. Nothing is
+            // claimed either way.
+            println!("{}: unknown ({})", shown, why_not.join("; "));
+            code = 1;
+        } else {
+            // The word, and the exit status, come from the proved function alone.
+            let (label, protected) = match coverage::protection(found.mounted, found.registered, found.answers, found.suspended, found.pending, changed) {
+                Protection::Protected => ("protected", true),
+                Protection::Degraded => ("degraded", false),
+                Protection::Inactive => ("not protected", false),
+            };
+            if why_not.is_empty() {
+                println!("{}: {}", shown, label);
+            } else {
+                println!("{}: {} ({})", shown, label, why_not.join("; "));
+            }
+            if !protected && code == 0 {
+                code = 3;
+            }
+        }
+        if let Some((_, head)) = git_dir(&workspace.backing) {
+            match head {
+                git::Head::Branch(branch) => println!("  git: branch {}", display(&branch)),
+                git::Head::Ref(other) => println!("  git: ref {}", display(&other)),
+                git::Head::Detached(commit) => println!("  git: detached at {}", display(&commit)),
+            }
+        }
+    }
+    code
+}
+
+fn options_of(workspace: &Workspace) -> Options {
+    Options {
+        backing: Some(workspace.backing.clone()),
+        mountpoint: Some(workspace.mountpoint.clone()),
+        state: Some(workspace.state.clone()),
+        max_bytes: None,
+        grace: DEFAULT_GRACE,
+        hide_history: workspace.hide_history,
+        // A workspace's first mount records what it holds, so that it has a known beginning.
+        baseline: true,
+    }
+}
+
+/// `workspace open`: mounts in the foreground, as `amber mount` does, until it is unmounted.
+fn open(name: &[u8]) -> u8 {
+    match lookup(name) {
+        Ok(workspace) => crate::mount(options_of(&workspace), true),
+        Err(message) => fail(&message),
+    }
+}
+
+/// `workspace close`: unmounts, as `amber unmount` does. Giving the registered state directory makes
+/// it refuse a mount of something else at the registered mountpoint.
+fn close(name: &[u8]) -> u8 {
+    let workspace = match lookup(name) {
+        Ok(it) => it,
+        Err(message) => return fail(&message),
+    };
+    if state_of_mount(&workspace.mountpoint).is_none() {
+        return fail(&format!("the workspace {} isn't mounted at {}", display(name), display(&workspace.mountpoint)));
+    }
+    crate::unmount(options_of(&workspace))
+}
+
+/// `workspace remove`: drops the workspace from the registry, and nothing else.
+pub fn remove(name: &[u8]) -> u8 {
+    let mut registry = match lock_registry() {
+        Ok(it) => it,
+        Err(message) => return fail(&message),
+    };
+    let code = drop_workspace(&mut registry, name);
+    registry.close();
+    code
+}
+
+pub fn identity(entry: &Workspace) -> Result<Vec<u8>, String> {
+    let dir = sys::open_absolute(&entry.state, sys::O_PATH | sys::O_DIRECTORY, 0)
+        .map_err(|_| "the workspace history is missing".to_string())?;
+    let handle = crate::fs::Fd::<crate::backend::LinuxBacking>::new(dir);
+    let store = store::Store::open(handle.0, &entry.state, false, true)?;
+    if !is_tree(store.backing().ok().flatten(), &entry.backing) {
+        return Err("the backing directory no longer matches this history".to_string());
+    }
+    store.identity()
+}
+
+/// Check the experiment relationship and remove the entry under the same registry lock.
+pub fn discard(name: &[u8], parent: Option<&[u8]>) -> u8 {
+    let mut registry = match lock_registry() {
+        Ok(it) => it,
+        Err(message) => return fail(&message),
+    };
+    let valid = match registry::find(&registry.workspaces, name) {
+        Some(entry) if entry.parent.is_some() => match parent {
+            Some(parent) => entry.parent.as_deref() == Some(parent) && entry.parent_id.is_some()
+                && registry::find(&registry.workspaces, parent).and_then(|it| identity(it).ok()) == entry.parent_id,
+            None => true,
+        },
+        _ => false,
+    };
+    let code = if valid { drop_workspace(&mut registry, name) } else { fail("not an experiment of this workspace") };
+    registry.close();
+    code
+}
+
+fn drop_workspace(registry: &mut Registry, name: &[u8]) -> u8 {
+    if registry.workspaces.iter().any(|entry| entry.parent.as_deref() == Some(name)) {
+        return fail("this workspace still has experiments; discard their registrations first");
+    }
+    let workspace = match registry::find(&registry.workspaces, name) {
+        Some(it) => it.clone(),
+        None => return fail(&unknown(name)),
+    };
+    if state_of_mount(&workspace.mountpoint).is_some() {
+        return fail(&format!(
+            "the workspace {} is mounted at {}; close it first with `amber workspace close {}`",
+            display(name),
+            display(&workspace.mountpoint),
+            display(name)
+        ));
+    }
+    // A login service that outlives its workspace would fail, and be started again, for ever. Only a
+    // unit that `service remove` would delete counts, so this refusal always has a way out.
+    if let Some(units) = unit_dir() {
+        if let Ok(dir) = sys::open_absolute(&units, sys::O_RDONLY | sys::O_DIRECTORY, 0) {
+            let installed = matches!(read_in(dir, &unit_name(name)), Ok(Some(content)) if content.starts_with(&unit_head(name)));
+            sys::close(dir);
+            if installed {
+                return fail(&format!(
+                    "the workspace {} has a login service, {}; remove that first with `amber service remove {}`",
+                    display(name),
+                    display(&join(&units, &unit_name(name))),
+                    display(name)
+                ));
+            }
+        }
+    }
+    registry.workspaces.retain(|it| it.name.as_slice() != name);
+    if let Err(message) = registry.write() {
+        return fail(&message);
+    }
+    println!("removed the workspace {} from the registry", display(name));
+    println!("  its history remains in {}", display(&workspace.state));
+    println!("  the mountpoint {} and the backing directory {} were left as they are", display(&workspace.mountpoint), display(&workspace.backing));
+    0
+}
+
+// The login service.
+
+pub fn service(args: &[Vec<u8>]) -> u8 {
+    let (command, names) = match args.split_first() {
+        Some(it) => it,
+        None => return usage("service needs a command"),
+    };
+    if names.iter().any(|word| word.starts_with(b"-")) {
+        return usage(&format!("service {} takes workspace names only", display(command)));
+    }
+    let install = match command.as_slice() {
+        b"install" => true,
+        b"remove" => false,
+        _ => return usage(&format!("unknown service command {}", display(command))),
+    };
+    for name in names {
+        if !registry::valid_name(name) {
+            return fail(&format!("{} can't name a workspace", display(name)));
+        }
+    }
+    let units = match unit_dir() {
+        Some(it) => it,
+        None => return fail("set HOME or XDG_CONFIG_HOME, so Amber can find systemd's user units"),
+    };
+    let mut registry = match lock_registry() {
+        Ok(it) => it,
+        Err(message) => return fail(&message),
+    };
+    let code = if install { install_units(&mut registry, &units, names) } else { remove_units(&mut registry, &units, names) };
+    registry.close();
+    code
+}
+
+/// `amber-NAME.service`. A workspace's name needs no escaping in a unit's name or a command line.
+fn unit_name(name: &[u8]) -> Vec<u8> {
+    let mut out = b"amber-".to_vec();
+    out.extend_from_slice(name);
+    out.extend_from_slice(b".service");
+    out
+}
+
+/// How every unit that Amber writes starts. `service remove` deletes only a file that starts so.
+fn unit_head(name: &[u8]) -> Vec<u8> {
+    let mut out = b"[Unit]\nDescription=Amber workspace ".to_vec();
+    out.extend_from_slice(name);
+    out.push(b'\n');
+    out
+}
+
+/// The unit for a workspace. `Type=exec` fits a command that stays in the foreground while mounted.
+fn unit_text(binary: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut out = unit_head(name);
+    out.extend_from_slice(b"\n[Service]\nType=exec\nExecStart=");
+    out.extend_from_slice(binary);
+    out.extend_from_slice(b" workspace open ");
+    out.extend_from_slice(name);
+    // A leading "-" lets a stop pass when the user already closed the workspace by hand; without
+    // it that counts as a failure, and the unit would mount again.
+    out.extend_from_slice(b"\nExecStop=-");
+    out.extend_from_slice(binary);
+    out.extend_from_slice(b" workspace close ");
+    out.extend_from_slice(name);
+    out.extend_from_slice(b"\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n");
+    out
+}
+
+/// This binary's absolute path, for a unit's command lines. A path that systemd would read
+/// differently unless it were quoted is refused.
+fn own_path() -> Result<Vec<u8>, String> {
+    let mut buffer = [0u8; 4096];
+    let count = sys::read_link(b"/proc/self/exe", &mut buffer).map_err(|errno| format!("can't read /proc/self/exe: {}", why(errno)))?;
+    let path = buffer[..count].to_vec();
+    let quoted = path.iter().any(|byte| *byte <= b' ' || *byte == 0x7f || matches!(*byte, b'%' | b'$' | b'"' | b'\'' | b'\\'));
+    if count == 4096 || path.first() != Some(&b'/') || quoted || std::str::from_utf8(&path).is_err() {
+        return Err(format!(
+            "this binary's path, {}, has whitespace, '%', '$', a quote, a backslash or bytes that aren't text, which a systemd unit would need quoted; install amber at a plain path first",
+            display(&path)
+        ));
+    }
+    Ok(path)
+}
+
+/// The link that enables the unit `unit`: 0 if there is none, 1 if it is Amber's and as Amber writes
+/// it, 2 if it is Amber's as `systemctl enable` may have written it, with the unit's whole path.
+/// Anything else there isn't Amber's to replace or remove, and is an error.
+fn link_state(wants: u32, units: &[u8], unit: &[u8]) -> Result<u8, String> {
+    let mut buffer = [0u8; 4096];
+    let foreign = || format!("{} isn't a link that Amber made, so it was left alone", display(&join(&join(units, WANTS), unit)));
+    match sys::read_link_at(wants, unit, &mut buffer) {
+        Ok(count) => {
+            let target = &buffer[..count];
+            if target == join(b"..", unit).as_slice() {
+                Ok(1)
+            } else if target == join(units, unit).as_slice() {
+                Ok(2)
+            } else {
+                Err(foreign())
+            }
+        }
+        Err(sys::ENOENT) => Ok(0),
+        Err(sys::EINVAL) => Err(foreign()),
+        Err(errno) => Err(format!("can't read the link {}: {}", display(&join(&join(units, WANTS), unit)), why(errno))),
+    }
+}
+
+/// What is in the way of writing or removing the unit of the workspace `name`, in the open unit
+/// directory `dir`: a unit file or a link of that name that Amber didn't write.
+fn survey(dir: u32, units: &[u8], name: &[u8]) -> Result<(), String> {
+    let unit = unit_name(name);
+    match read_in(dir, &unit) {
+        Ok(Some(content)) if !content.starts_with(&unit_head(name)) => {
+            return Err(format!("{} wasn't written by Amber, so it was left alone", display(&join(units, &unit))));
+        }
+        Ok(_) => {}
+        Err(errno) => return Err(format!("can't read {}: {}", display(&join(units, &unit)), why(errno))),
+    }
+    match sys::open_beneath(dir, WANTS, sys::O_RDONLY | sys::O_DIRECTORY, 0) {
+        Ok(wants) => {
+            let state = link_state(wants, units, &unit);
+            sys::close(wants);
+            state.map(|_| ())
+        }
+        Err(sys::ENOENT) => Ok(()),
+        Err(errno) => Err(format!("can't open {}: {}", display(&join(units, WANTS)), why(errno))),
+    }
+}
+
+/// `service install`: a user unit and its enabling link for each chosen workspace. Everything is
+/// under the user's own configuration directory; nothing here asks for root or tells systemd.
+fn install_units(registry: &mut Registry, units: &[u8], names: &[Vec<u8>]) -> u8 {
+    let binary = match own_path() {
+        Ok(it) => it,
+        Err(message) => return fail(&message),
+    };
+    let mut chosen: Vec<Vec<u8>> = Vec::new();
+    for name in names {
+        if registry::find(&registry.workspaces, name).is_none() {
+            return fail(&unknown(name));
+        }
+        if !chosen.contains(name) {
+            chosen.push(name.clone());
+        }
+    }
+    if names.is_empty() {
+        chosen = registry.workspaces.iter().filter(|it| it.automount).map(|it| it.name.clone()).collect();
+        if chosen.is_empty() {
+            return fail("no workspace has automount set; name the workspaces to install a login service for");
+        }
+    }
+    // Check every unit and link before writing any.
+    match sys::open_absolute(units, sys::O_RDONLY | sys::O_DIRECTORY, 0) {
+        Ok(dir) => {
+            let mut blocked = None;
+            for name in &chosen {
+                if let Err(message) = survey(dir, units, name) {
+                    blocked = Some(message);
+                    break;
+                }
+            }
+            sys::close(dir);
+            if let Some(message) = blocked {
+                return fail(&message);
+            }
+        }
+        Err(sys::ENOENT) => {}
+        Err(errno) => return fail(&format!("can't open {}: {}", display(units), why(errno))),
+    }
+
+    if let Err(errno) = make_dirs(&join(units, WANTS), 0o700) {
+        return fail(&format!("can't make {}: {}", display(&join(units, WANTS)), why(errno)));
+    }
+    let dir = match sys::open_absolute(units, sys::O_RDONLY | sys::O_DIRECTORY, 0) {
+        Ok(fd) => fd,
+        Err(errno) => return fail(&format!("can't open {}: {}", display(units), why(errno))),
+    };
+    let wants = match sys::open_beneath(dir, WANTS, sys::O_RDONLY | sys::O_DIRECTORY, 0) {
+        Ok(fd) => fd,
+        Err(errno) => return fail(&format!("can't open {}: {}", display(&join(units, WANTS)), why(errno))),
+    };
+    for name in &chosen {
+        let unit = unit_name(name);
+        let file = join(units, &unit);
+        let link = join(&join(units, WANTS), &unit);
+        if let Err(errno) = replace_file(dir, &unit, &unit_text(&binary, name), 0o644) {
+            return fail(&format!("can't write {}: {}", display(&file), why(errno)));
+        }
+        println!("wrote {}", display(&file));
+        // This link is what `systemctl --user enable` makes.
+        let linked = match link_state(wants, units, &unit) {
+            Ok(1) => Ok(()),
+            Ok(0) => sys::symlink_at(&join(b"..", &unit), wants, &unit),
+            Ok(_) => sys::unlink_at(wants, &unit, false).and_then(|()| sys::symlink_at(&join(b"..", &unit), wants, &unit)),
+            Err(message) => return fail(&message),
+        };
+        if let Err(errno) = linked.and_then(|()| sys::fsync(wants, false)) {
+            return fail(&format!("can't make the link {}: {}", display(&link), why(errno)));
+        }
+        println!("linked {} -> {}", display(&link), display(&join(b"..", &unit)));
+        for workspace in registry.workspaces.iter_mut() {
+            if workspace.name == *name {
+                workspace.automount = true;
+            }
+        }
+    }
+    sys::close(wants);
+    sys::close(dir);
+    if let Err(message) = registry.write() {
+        return fail(&message);
+    }
+    println!("set automount for: {}", shown_names(&chosen));
+    println!("systemd hasn't read these files, and nothing was started. To make systemd read them, run:");
+    println!("  systemctl --user daemon-reload");
+    println!("Each workspace is then mounted at login. To mount one now, run:");
+    for name in &chosen {
+        println!("  systemctl --user start {}", display(&unit_name(name)));
+    }
+    if let Some(state_home) = absolute_var(b"XDG_STATE_HOME") {
+        eprintln!(
+            "amber: note: the registry is under XDG_STATE_HOME, {}; the service finds its workspace only if systemd's user manager has the same XDG_STATE_HOME",
+            display(&state_home)
+        );
+    }
+    0
+}
+
+fn shown_names(names: &[Vec<u8>]) -> String {
+    let shown: Vec<String> = names.iter().map(|name| display(name)).collect();
+    shown.join(", ")
+}
+
+/// `service remove`: deletes the links and the unit files that `service install` wrote, and clears
+/// automount. A file that Amber didn't write stays.
+fn remove_units(registry: &mut Registry, units: &[u8], names: &[Vec<u8>]) -> u8 {
+    let mut chosen: Vec<Vec<u8>> = Vec::new();
+    for name in names {
+        if !chosen.contains(name) {
+            chosen.push(name.clone());
+        }
+    }
+    if names.is_empty() {
+        chosen = registry.workspaces.iter().filter(|it| it.automount).map(|it| it.name.clone()).collect();
+        if chosen.is_empty() {
+            eprintln!("amber: no workspace has automount set, so there is nothing to remove");
+            return 0;
+        }
+    }
+    let dir = match sys::open_absolute(units, sys::O_RDONLY | sys::O_DIRECTORY, 0) {
+        Ok(fd) => Some(fd),
+        Err(sys::ENOENT) => None,
+        Err(errno) => return fail(&format!("can't open {}: {}", display(units), why(errno))),
+    };
+    let mut code = 0;
+    let mut removed = false;
+    let mut cleared = false;
+    for name in &chosen {
+        let unit = unit_name(name);
+        let registered = registry::find(&registry.workspaces, name).is_some();
+        let mut found = false;
+        if let Some(dir) = dir {
+            match sys::open_beneath(dir, WANTS, sys::O_RDONLY | sys::O_DIRECTORY, 0) {
+                Ok(wants) => {
+                    match link_state(wants, units, &unit) {
+                        Ok(0) => {}
+                        Ok(_) => {
+                            found = true;
+                            match sys::unlink_at(wants, &unit, false).and_then(|()| sys::fsync(wants, false)) {
+                                Ok(()) => {
+                                    removed = true;
+                                    println!("removed {}", display(&join(&join(units, WANTS), &unit)));
+                                }
+                                Err(errno) => code = fail(&format!("can't remove the link for {}: {}", display(name), why(errno))),
+                            }
+                        }
+                        Err(message) => {
+                            found = true;
+                            code = fail(&message);
+                        }
+                    }
+                    sys::close(wants);
+                }
+                Err(sys::ENOENT) => {}
+                Err(errno) => code = fail(&format!("can't open {}: {}", display(&join(units, WANTS)), why(errno))),
+            }
+            let file = join(units, &unit);
+            match read_in(dir, &unit) {
+                Ok(None) => {}
+                Ok(Some(content)) if content.starts_with(&unit_head(name)) => {
+                    found = true;
+                    match sys::unlink_at(dir, &unit, false).and_then(|()| sys::fsync(dir, false)) {
+                        Ok(()) => {
+                            removed = true;
+                            println!("removed {}", display(&file));
+                        }
+                        Err(errno) => code = fail(&format!("can't remove {}: {}", display(&file), why(errno))),
+                    }
+                }
+                Ok(Some(_)) => {
+                    found = true;
+                    code = fail(&format!("{} wasn't written by Amber, so it was left alone", display(&file)));
+                }
+                Err(errno) => {
+                    found = true;
+                    code = fail(&format!("can't read {}: {}", display(&file), why(errno)));
+                }
+            }
+        }
+        if !registered && !found {
+            code = fail(&format!("no workspace or login service is named {}", display(name)));
+        }
+        for workspace in registry.workspaces.iter_mut() {
+            if workspace.name == *name && workspace.automount {
+                workspace.automount = false;
+                cleared = true;
+            }
+        }
+    }
+    if let Some(dir) = dir {
+        sys::close(dir);
+    }
+    if cleared {
+        if let Err(message) = registry.write() {
+            return fail(&message);
+        }
+    }
+    if removed {
+        println!("systemd hasn't read this change. To make systemd read it, run:");
+        println!("  systemctl --user daemon-reload");
+        println!("A service that is running keeps its mount until it is stopped, with:");
+        for name in &chosen {
+            println!("  systemctl --user stop {}", display(&unit_name(name)));
+        }
+    }
+    code
+}

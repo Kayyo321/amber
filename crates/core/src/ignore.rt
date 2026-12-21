@@ -13,7 +13,7 @@
 use crate::names;
 
 /// The rules that apply even without a file.
-pub const DEFAULTS: &[u8] = b".git/\nnode_modules/\ntarget/\nbazel-*\n*.swp\n.DS_Store\n";
+pub const DEFAULTS: &[u8] = b".git/\nnode_modules/\ntarget/\nbazel-*\n*.swp\n.*.sw?\n.sw?\n*.swpx\n*.kate-swp\n*~\n.DS_Store\n";
 
 /// One element of a component's pattern.
 #[derive(Clone, Copy)]
@@ -66,6 +66,11 @@ pub struct Rules {
     rules: Vec<Rule>,
 }
 
+/// Applies to historical rows as well as to new observations.
+pub fn git_metadata(path: &[u8]) -> bool {
+    path.split(|byte| *byte == b'/').any(|part| part == b".git")
+}
+
 impl Rules {
     /// The built-in defaults, then the rules of `file`, the contents of `.amberignore`.
     pub fn new(file: &[u8]) -> Result<Rules, ParseError> {
@@ -87,6 +92,10 @@ impl Rules {
         }
         if count == 1 && components[0].as_slice() == names::IGNORE_FILE {
             return false;
+        }
+        // Git worktrees use a regular .git file. Neither form is user-negatable.
+        if components.iter().any(|part| part.as_slice() == b".git") {
+            return true;
         }
         let mut depth = 1;
         while depth < count {
@@ -324,12 +333,27 @@ mod tests {
     fn applies_the_defaults() {
         let rules = Rules::new(b"").ok().unwrap();
         assert!(ignored(&rules, b".git", true));
-        assert!(!ignored(&rules, b".git", false));
+        assert!(ignored(&rules, b".git", false));
+        let override_git = Rules::new(b"!.git/\n!.git\n!HEAD\n").ok().unwrap();
+        assert!(ignored(&override_git, b".git", false));
+        assert!(ignored(&override_git, b"nested/.git/HEAD", false));
         assert!(ignored(&rules, b".git/config", false));
         assert!(ignored(&rules, b"web/node_modules/x/y.js", false));
         assert!(ignored(&rules, b"target", true));
         assert!(ignored(&rules, b"bazel-out", true));
         assert!(ignored(&rules, b"src/.main.rt.swp", false));
+        // Vim's other swap names and its probes, Kate's swap, and editors' backup copies.
+        assert!(ignored(&rules, b"src/.main.rt.swo", false));
+        assert!(ignored(&rules, b"src/.main.rt.swx", false));
+        assert!(ignored(&rules, b"src/.main.rt.swpx", false));
+        // The same for a buffer with no name, as when Vim browses a directory.
+        assert!(ignored(&rules, b"src/.swpx", false));
+        assert!(ignored(&rules, b"src/.swo", false));
+        assert!(ignored(&rules, b"src/.main.rt.kate-swp", false));
+        assert!(ignored(&rules, b"src/main.rt~", false));
+        // A name that only looks like one stays tracked.
+        assert!(!ignored(&rules, b"src/movie.swf", false));
+        assert!(!ignored(&rules, b"src/notes.save", false));
         assert!(ignored(&rules, b"photos/.DS_Store", false));
         assert!(!ignored(&rules, b"src/main.rt", false));
     }

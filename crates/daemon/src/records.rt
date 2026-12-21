@@ -1,0 +1,870 @@
+//! What format 2 of the index adds to revisions: mounts, sessions, adapters, checkpoints, restorations,
+//! results and proposals. Like every metadata change, each mutation here is one transaction.
+
+#![dialect(Rust)]
+
+use amber_review::activity::{self, State};
+
+use crate::sqlite::{blob_at, int_at, is_null_at, Value};
+use crate::store::{db_error, digest_of, now_ns, state_from, Digest, Store};
+use crate::sys;
+
+/// A session over a time window, which the user made afterwards or started by hand.
+pub const SESSION_WINDOW: i64 = 1;
+/// A session that an application integration registered for a process tree.
+pub const SESSION_REGISTERED: i64 = 2;
+/// The session of an experiment's workspace: everything in it since its baseline.
+pub const SESSION_EXPERIMENT: i64 = 3;
+
+pub const OUTCOME_COMPLETED: i64 = 1;
+pub const OUTCOME_FAILED: i64 = 2;
+
+#[derive(Clone)]
+pub struct Session {
+    pub id: u64,
+    pub kind: i64,
+    pub name: Vec<u8>,
+    pub from_ns: i64,
+    /// `None` while the session is open.
+    pub to_ns: Option<i64>,
+    pub comm: Option<Vec<u8>>,
+    pub adapter: Option<u64>,
+    pub pid: Option<u32>,
+    pub start: Option<u64>,
+    /// Whether the kernel named the registering peer, and it was the daemon's own user.
+    pub verified: bool,
+    /// Whether the session's adapter is still registered as connected.
+    pub connected: bool,
+    pub task: Option<Vec<u8>>,
+    pub note: Option<Vec<u8>>,
+    pub pinned: bool,
+    pub outcome: Option<i64>,
+    pub created_ns: i64,
+}
+
+#[derive(Clone)]
+pub struct Adapter {
+    pub id: u64,
+    pub name: Vec<u8>,
+    /// The capabilities that it declared, as the protocol's names, separated by spaces.
+    pub capabilities: Vec<u8>,
+    pub token: Vec<u8>,
+    pub pid: Option<u32>,
+    pub start: Option<u64>,
+    pub verified: bool,
+    pub connected: bool,
+    pub time_ns: i64,
+}
+
+pub const CHECKPOINT_MANUAL: i64 = 1;
+pub const CHECKPOINT_BASELINE: i64 = 2;
+pub const CHECKPOINT_BEFORE_RESTORE: i64 = 3;
+pub const CHECKPOINT_TESTS_PASSED: i64 = 4;
+pub const CHECKPOINT_REQUESTED: i64 = 5;
+
+#[derive(Clone)]
+pub struct Checkpoint {
+    pub id: u64,
+    pub kind: i64,
+    pub name: Option<Vec<u8>>,
+    pub time_ns: i64,
+    /// The last revision when it was made.
+    pub watermark: u64,
+    /// Whether it holds only the files that it lists, as one made before a restoration does.
+    pub scoped: bool,
+    /// Whether every tracked file was read and recorded when it was made.
+    pub complete: bool,
+    /// How many history gaps the workspace had then.
+    pub gaps: u64,
+    pub files: u64,
+    pub uncovered: u64,
+    /// The Git branch that the workspace's `HEAD` named when it was made, if one was recorded.
+    pub branch: Option<Vec<u8>>,
+}
+
+pub const FILE_ABSENT: i64 = 1;
+pub const FILE_PRESENT: i64 = 2;
+pub const FILE_UNCOVERED: i64 = 3;
+
+/// One file of a checkpoint.
+#[derive(Clone)]
+pub struct CheckpointFile {
+    pub path: Vec<u8>,
+    /// `Unknown` for a file that the checkpoint couldn't cover.
+    pub state: State,
+    pub reason: Option<Vec<u8>>,
+}
+
+pub const RESTORE_UNDO: i64 = 1;
+pub const RESTORE_CHECKPOINT: i64 = 2;
+pub const RESTORE_FILE: i64 = 3;
+pub const RESTORE_IMPORT: i64 = 4;
+
+pub const RESTORE_PREPARED: i64 = 0;
+pub const RESTORE_FINISHED: i64 = 1;
+pub const RESTORE_INTERRUPTED: i64 = 2;
+
+pub const STEP_PENDING: i64 = 0;
+pub const STEP_APPLIED: i64 = 1;
+pub const STEP_REFUSED: i64 = 2;
+
+#[derive(Clone)]
+pub struct Restore {
+    pub id: u64,
+    pub kind: i64,
+    pub source: Vec<u8>,
+    pub time_ns: i64,
+    pub checkpoint: Option<u64>,
+    pub state: i64,
+    pub steps: u64,
+    pub applied: u64,
+    pub refused: u64,
+}
+
+#[derive(Clone)]
+pub struct Step {
+    pub step: u64,
+    pub path: Vec<u8>,
+    pub expected: State,
+    pub target: State,
+    pub outcome: i64,
+}
+
+pub const RESULT_TESTS: i64 = 1;
+pub const RESULT_BENCHMARK: i64 = 2;
+
+#[derive(Clone)]
+pub struct Outcome {
+    pub id: u64,
+    pub kind: i64,
+    pub time_ns: i64,
+    pub passed: Option<bool>,
+    pub name: Option<Vec<u8>>,
+    pub value: Option<Vec<u8>>,
+    pub summary: Option<Vec<u8>>,
+    pub session: Option<u64>,
+    pub adapter: Option<u64>,
+    pub checkpoint: Option<u64>,
+}
+
+/// Who proposed a restoration: a tool acting for an agent, or a registered integration.
+pub const PROPOSER_TOOL: i64 = 2;
+pub const PROPOSER_ADAPTER: i64 = 3;
+
+pub const PROPOSAL_OPEN: i64 = 0;
+pub const PROPOSAL_DISMISSED: i64 = 1;
+pub const PROPOSAL_APPLIED: i64 = 2;
+
+#[derive(Clone)]
+pub struct Proposal {
+    pub id: u64,
+    pub time_ns: i64,
+    /// 2 for an agent, 3 for an adapter. The user needs no proposal.
+    pub proposer: i64,
+    pub adapter: Option<u64>,
+    pub target: Vec<u8>,
+    pub note: Option<Vec<u8>>,
+    pub state: i64,
+}
+
+fn opt_int(row: &[Value], at: usize) -> Option<i64> {
+    if is_null_at(row, at) { None } else { Some(int_at(row, at)) }
+}
+
+fn opt_blob(row: &[Value], at: usize) -> Option<Vec<u8>> {
+    if is_null_at(row, at) { None } else { blob_at(row, at) }
+}
+
+fn blob_or_null(value: &Option<Vec<u8>>) -> Value {
+    match value {
+        Some(bytes) => Value::Blob(bytes.clone()),
+        None => Value::Null,
+    }
+}
+
+fn int_or_null(value: Option<i64>) -> Value {
+    match value {
+        Some(it) => Value::Int(it),
+        None => Value::Null,
+    }
+}
+
+fn state_values(state: State) -> (Value, Value) {
+    match state {
+        State::Unknown => (Value::Int(0), Value::Null),
+        State::Absent => (Value::Int(FILE_ABSENT), Value::Null),
+        State::Present(digest) => (Value::Int(FILE_PRESENT), Value::Blob(digest.to_vec())),
+    }
+}
+
+const SESSION_COLUMNS: &str = "sessions.id, sessions.kind, sessions.name, sessions.from_ns, sessions.to_ns, sessions.comm,
+    sessions.adapter, sessions.pid, sessions.start_ticks, sessions.verified, sessions.task, sessions.note, sessions.pinned,
+    sessions.outcome, sessions.created_ns, coalesce(adapters.connected, 0)";
+
+fn session_of(row: &[Value]) -> Session {
+    Session {
+        id: int_at(row, 0) as u64,
+        kind: int_at(row, 1),
+        name: blob_at(row, 2).unwrap_or_default(),
+        from_ns: int_at(row, 3),
+        to_ns: opt_int(row, 4),
+        comm: opt_blob(row, 5),
+        adapter: opt_int(row, 6).map(|it| it as u64),
+        pid: opt_int(row, 7).map(|it| it as u32),
+        start: opt_int(row, 8).map(|it| it as u64),
+        verified: int_at(row, 9) != 0,
+        task: opt_blob(row, 10),
+        note: opt_blob(row, 11),
+        pinned: int_at(row, 12) != 0,
+        outcome: opt_int(row, 13),
+        created_ns: int_at(row, 14),
+        connected: int_at(row, 15) != 0,
+    }
+}
+
+impl Store {
+    // Mounts.
+
+    /// Records that a mount begins, and closes what a daemon that died left open. A mount that never
+    /// recorded its end gets the time of the last operation as its end, and isn't clean: nothing says
+    /// that capture ran after that.
+    pub fn open_mount(&mut self) -> Result<u64, i32> {
+        self.transaction(|store| {
+            store
+                .db
+                .execute(
+                    "UPDATE mounts SET clean = 0,
+                         end_ns = max(start_ns, coalesce((SELECT max(time_ns) FROM operations WHERE time_ns >= mounts.start_ns), start_ns))
+                     WHERE end_ns IS NULL",
+                    &[],
+                )
+                .map_err(db_error)?;
+            store.db.execute("INSERT INTO mounts (start_ns) VALUES (?1)", &[Value::Int(now_ns())]).map_err(db_error)?;
+            Ok(store.db.last_id() as u64)
+        })
+    }
+
+    /// Records a mount's clean end.
+    pub fn close_mount(&mut self, id: u64) -> Result<(), i32> {
+        self.transaction(|store| {
+            store
+                .db
+                .execute("UPDATE mounts SET end_ns = ?2, clean = 1 WHERE id = ?1", &[Value::Int(id as i64), Value::Int(now_ns())])
+                .map_err(db_error)?;
+            Ok(())
+        })
+    }
+
+    /// Every mount: its start, its end if it has one, and whether it ended cleanly.
+    pub fn mounts(&self) -> Result<Vec<(i64, Option<i64>, bool)>, i32> {
+        self.need_current()?;
+        let rows = self.db.query("SELECT start_ns, end_ns, clean FROM mounts ORDER BY id", &[], 3).map_err(db_error)?;
+        Ok(rows.iter().map(|row| (int_at(row, 0), opt_int(row, 1), int_at(row, 2) != 0)).collect())
+    }
+
+    /// When each history gap was recorded.
+    pub fn gap_times(&self) -> Result<Vec<i64>, i32> {
+        let rows = self.db.query("SELECT time_ns FROM operations WHERE outcome = 2 ORDER BY id", &[], 1).map_err(db_error)?;
+        Ok(rows.iter().map(|row| int_at(row, 0)).collect())
+    }
+
+    // Sessions.
+
+    pub fn create_session(&mut self, session: &Session) -> Result<u64, i32> {
+        let session = session.clone();
+        self.transaction(|store| {
+            store
+                .db
+                .execute(
+                    "INSERT INTO sessions (kind, name, from_ns, to_ns, comm, adapter, pid, start_ticks, verified, task, note, pinned, outcome, created_ns)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                    &[
+                        Value::Int(session.kind),
+                        Value::Blob(session.name.clone()),
+                        Value::Int(session.from_ns),
+                        int_or_null(session.to_ns),
+                        blob_or_null(&session.comm),
+                        int_or_null(session.adapter.map(|it| it as i64)),
+                        int_or_null(session.pid.map(|it| it as i64)),
+                        int_or_null(session.start.map(|it| it as i64)),
+                        Value::Int(if session.verified { 1 } else { 0 }),
+                        blob_or_null(&session.task),
+                        blob_or_null(&session.note),
+                        Value::Int(if session.pinned { 1 } else { 0 }),
+                        int_or_null(session.outcome),
+                        Value::Int(now_ns()),
+                    ],
+                )
+                .map_err(db_error)?;
+            let id = store.db.last_id() as u64;
+            store.note_participant(&activity::session_key(id), session.from_ns)?;
+            Ok(id)
+        })
+    }
+
+    pub fn sessions(&self) -> Result<Vec<Session>, i32> {
+        self.need_current()?;
+        let sql = format!("SELECT {} FROM sessions LEFT JOIN adapters ON adapters.id = sessions.adapter ORDER BY sessions.id", SESSION_COLUMNS);
+        let rows = self.db.query(&sql, &[], 16).map_err(db_error)?;
+        Ok(rows.iter().map(|row| session_of(row)).collect())
+    }
+
+    pub fn session(&self, id: u64) -> Result<Option<Session>, i32> {
+        self.need_current()?;
+        let sql = format!("SELECT {} FROM sessions LEFT JOIN adapters ON adapters.id = sessions.adapter WHERE sessions.id = ?1", SESSION_COLUMNS);
+        let rows = self.db.query(&sql, &[Value::Int(id as i64)], 16).map_err(db_error)?;
+        Ok(rows.first().map(|row| session_of(row)))
+    }
+
+    /// Replaces a session's editable fields with those of `session`. Its kind, its adapter and its
+    /// registered process stay as they were recorded.
+    pub fn update_session(&mut self, session: &Session) -> Result<bool, i32> {
+        let session = session.clone();
+        self.transaction(|store| {
+            let changed = store
+                .db
+                .execute(
+                    "UPDATE sessions SET name = ?2, from_ns = ?3, to_ns = ?4, comm = ?5, task = ?6, note = ?7, pinned = ?8, outcome = ?9 WHERE id = ?1",
+                    &[
+                        Value::Int(session.id as i64),
+                        Value::Blob(session.name.clone()),
+                        Value::Int(session.from_ns),
+                        int_or_null(session.to_ns),
+                        blob_or_null(&session.comm),
+                        blob_or_null(&session.task),
+                        blob_or_null(&session.note),
+                        Value::Int(if session.pinned { 1 } else { 0 }),
+                        int_or_null(session.outcome),
+                    ],
+                )
+                .map_err(db_error)?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// Removes a session's record. Its revisions stay.
+    pub fn delete_session(&mut self, id: u64) -> Result<bool, i32> {
+        self.transaction(|store| {
+            let changed = store.db.execute("DELETE FROM sessions WHERE id = ?1", &[Value::Int(id as i64)]).map_err(db_error)?;
+            Ok(changed > 0)
+        })
+    }
+
+    // Adapters.
+
+    pub fn register_adapter(&mut self, adapter: &Adapter) -> Result<u64, i32> {
+        let adapter = adapter.clone();
+        self.transaction(|store| {
+            store
+                .db
+                .execute(
+                    "INSERT INTO adapters (name, capabilities, token, pid, start_ticks, verified, connected, time_ns)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)",
+                    &[
+                        Value::Blob(adapter.name.clone()),
+                        Value::Blob(adapter.capabilities.clone()),
+                        Value::Blob(adapter.token.clone()),
+                        int_or_null(adapter.pid.map(|it| it as i64)),
+                        int_or_null(adapter.start.map(|it| it as i64)),
+                        Value::Int(if adapter.verified { 1 } else { 0 }),
+                        Value::Int(now_ns()),
+                    ],
+                )
+                .map_err(db_error)?;
+            Ok(store.db.last_id() as u64)
+        })
+    }
+
+    pub fn adapters(&self) -> Result<Vec<Adapter>, i32> {
+        self.need_current()?;
+        let rows = self
+            .db
+            .query("SELECT id, name, capabilities, token, pid, start_ticks, verified, connected, time_ns FROM adapters ORDER BY id", &[], 9)
+            .map_err(db_error)?;
+        Ok(rows
+            .iter()
+            .map(|row| Adapter {
+                id: int_at(row, 0) as u64,
+                name: blob_at(row, 1).unwrap_or_default(),
+                capabilities: blob_at(row, 2).unwrap_or_default(),
+                token: blob_at(row, 3).unwrap_or_default(),
+                pid: opt_int(row, 4).map(|it| it as u32),
+                start: opt_int(row, 5).map(|it| it as u64),
+                verified: int_at(row, 6) != 0,
+                connected: int_at(row, 7) != 0,
+                time_ns: int_at(row, 8),
+            })
+            .collect())
+    }
+
+    pub fn adapter(&self, id: u64) -> Result<Option<Adapter>, i32> {
+        Ok(self.adapters()?.into_iter().find(|it| it.id == id))
+    }
+
+    /// Marks an adapter disconnected, or every adapter, as at a mount: none carries over.
+    pub fn disconnect_adapters(&mut self, only: Option<u64>) -> Result<(), i32> {
+        self.transaction(|store| {
+            match only {
+                Some(id) => store.db.execute("UPDATE adapters SET connected = 0 WHERE id = ?1", &[Value::Int(id as i64)]),
+                None => store.db.execute("UPDATE adapters SET connected = 0 WHERE connected != 0", &[]),
+            }
+            .map_err(db_error)?;
+            Ok(())
+        })
+    }
+
+    // Checkpoints.
+
+    /// Records exactly the files held by this walk or by a scoped pre-restore check.
+    pub fn create_checkpoint(
+        &mut self,
+        kind: i64,
+        name: Option<&[u8]>,
+        complete: bool,
+        scoped: bool,
+        files: &[(Vec<u8>, State)],
+        uncovered: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<u64, i32> {
+        let name = name.map(|it| it.to_vec());
+        let branch = self.branch_now();
+        self.transaction(|store| {
+            store
+                .db
+                .execute(
+                    "INSERT INTO checkpoints (kind, name, time_ns, watermark, scoped, complete, gaps, branch)
+                     VALUES (?1, ?2, ?3, coalesce((SELECT max(id) FROM revisions), 0), ?4, ?5,
+                             (SELECT count(*) FROM operations WHERE outcome = 2), ?6)",
+                    &[
+                        Value::Int(kind),
+                        blob_or_null(&name),
+                        Value::Int(now_ns()),
+                        Value::Int(if scoped { 1 } else { 0 }),
+                        Value::Int(if complete && uncovered.is_empty() { 1 } else { 0 }),
+                        blob_or_null(&branch),
+                    ],
+                )
+                .map_err(db_error)?;
+            let id = store.db.last_id();
+            for (path, state) in files {
+                let (number, object) = state_values(*state);
+                if let State::Unknown = state {
+                    return Err(sys::EINVAL);
+                }
+                store
+                    .db
+                    .execute(
+                        "INSERT INTO checkpoint_files (checkpoint, path, state, object) VALUES (?1, ?2, ?3, ?4)",
+                        &[Value::Int(id), Value::Blob(path.clone()), number, object],
+                    )
+                    .map_err(db_error)?;
+            }
+            for (path, reason) in uncovered {
+                store
+                    .db
+                    .execute(
+                        "INSERT INTO checkpoint_files (checkpoint, path, state, reason) VALUES (?1, ?2, 3, ?3)
+                         ON CONFLICT (checkpoint, path) DO UPDATE SET state = 3, object = NULL, reason = excluded.reason",
+                        &[Value::Int(id), Value::Blob(path.clone()), Value::Blob(reason.clone())],
+                    )
+                    .map_err(db_error)?;
+            }
+            Ok(id as u64)
+        })
+    }
+
+    pub fn checkpoints(&self) -> Result<Vec<Checkpoint>, i32> {
+        self.need_current()?;
+        let rows = self
+            .db
+            .query(
+                "SELECT id, kind, name, time_ns, watermark, scoped, complete, gaps,
+                        (SELECT count(*) FROM checkpoint_files WHERE checkpoint = checkpoints.id AND state != 3),
+                        (SELECT count(*) FROM checkpoint_files WHERE checkpoint = checkpoints.id AND state = 3),
+                        branch
+                 FROM checkpoints ORDER BY id",
+                &[],
+                11,
+            )
+            .map_err(db_error)?;
+        Ok(rows
+            .iter()
+            .map(|row| Checkpoint {
+                id: int_at(row, 0) as u64,
+                kind: int_at(row, 1),
+                name: opt_blob(row, 2),
+                time_ns: int_at(row, 3),
+                watermark: int_at(row, 4) as u64,
+                scoped: int_at(row, 5) != 0,
+                complete: int_at(row, 6) != 0,
+                gaps: int_at(row, 7) as u64,
+                files: int_at(row, 8) as u64,
+                uncovered: int_at(row, 9) as u64,
+                branch: opt_blob(row, 10),
+            })
+            .collect())
+    }
+
+    pub fn checkpoint(&self, id: u64) -> Result<Option<Checkpoint>, i32> {
+        Ok(self.checkpoints()?.into_iter().find(|it| it.id == id))
+    }
+
+    /// A checkpoint's files, in path order.
+    pub fn checkpoint_files(&self, id: u64) -> Result<Vec<CheckpointFile>, i32> {
+        self.need_current()?;
+        let rows = self
+            .db
+            .query("SELECT path, state, object, reason FROM checkpoint_files WHERE checkpoint = ?1 ORDER BY path", &[Value::Int(id as i64)], 4)
+            .map_err(db_error)?;
+        Ok(rows
+            .iter()
+            .map(|row| CheckpointFile {
+                path: blob_at(row, 0).unwrap_or_default(),
+                state: state_from(int_at(row, 1), opt_blob(row, 2)),
+                reason: opt_blob(row, 3),
+            })
+            .collect())
+    }
+
+    pub fn rename_checkpoint(&mut self, id: u64, name: Option<&[u8]>) -> Result<bool, i32> {
+        let name = name.map(|it| it.to_vec());
+        self.transaction(|store| {
+            let changed =
+                store.db.execute("UPDATE checkpoints SET name = ?2 WHERE id = ?1", &[Value::Int(id as i64), blob_or_null(&name)]).map_err(db_error)?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// Removes a checkpoint. The objects that only it held go at the next collection.
+    pub fn delete_checkpoint(&mut self, id: u64) -> Result<bool, i32> {
+        self.transaction(|store| {
+            store.db.execute("DELETE FROM checkpoint_files WHERE checkpoint = ?1", &[Value::Int(id as i64)]).map_err(db_error)?;
+            let changed = store.db.execute("DELETE FROM checkpoints WHERE id = ?1", &[Value::Int(id as i64)]).map_err(db_error)?;
+            Ok(changed > 0)
+        })
+    }
+
+    // Restorations.
+
+    /// Journals a restoration and its steps, before any of them runs.
+    pub fn begin_restore(&mut self, kind: i64, source: &[u8], checkpoint: u64, steps: &[(Vec<u8>, State, State)]) -> Result<u64, i32> {
+        let source = source.to_vec();
+        self.transaction(|store| {
+            store
+                .db
+                .execute(
+                    "INSERT INTO restores (kind, source, time_ns, checkpoint, state) VALUES (?1, ?2, ?3, ?4, 0)",
+                    &[Value::Int(kind), Value::Blob(source.clone()), Value::Int(now_ns()), Value::Int(checkpoint as i64)],
+                )
+                .map_err(db_error)?;
+            let id = store.db.last_id();
+            for (index, (path, expected, target)) in steps.iter().enumerate() {
+                let (expected_state, expected) = state_values(*expected);
+                let (target_state, target) = state_values(*target);
+                store
+                    .db
+                    .execute(
+                        "INSERT INTO restore_steps (restore, step, path, expected_state, expected, target_state, target)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        &[Value::Int(id), Value::Int(index as i64), Value::Blob(path.clone()), expected_state, expected, target_state, target],
+                    )
+                    .map_err(db_error)?;
+            }
+            Ok(id as u64)
+        })
+    }
+
+    pub fn own_stage(&mut self, restore: u64, step: u64, path: &[u8], stat: &sys::Stat) -> Result<(), i32> {
+        self.db.execute(
+            "INSERT INTO restore_stages (restore, step, path, dev, ino) VALUES (?1, ?2, ?3, ?4, ?5)",
+            &[Value::Int(restore as i64), Value::Int(step as i64), Value::Blob(path.to_vec()),
+              Value::Int(stat.dev as i64), Value::Int(stat.ino as i64)],
+        ).map_err(db_error)?;
+        Ok(())
+    }
+
+    pub fn stage(&self, restore: u64, step: u64) -> Option<(Vec<u8>, u64, u64)> {
+        let rows = self.db.query("SELECT path, dev, ino FROM restore_stages WHERE restore = ?1 AND step = ?2",
+            &[Value::Int(restore as i64), Value::Int(step as i64)], 3).ok()?;
+        let row = rows.first()?;
+        Some((blob_at(row, 0)?, int_at(row, 1) as u64, int_at(row, 2) as u64))
+    }
+
+    pub fn settle_step(&mut self, restore: u64, step: u64, outcome: i64) -> Result<(), i32> {
+        self.transaction(|store| {
+            store
+                .db
+                .execute(
+                    "UPDATE restore_steps SET outcome = ?3 WHERE restore = ?1 AND step = ?2",
+                    &[Value::Int(restore as i64), Value::Int(step as i64), Value::Int(outcome)],
+                )
+                .map_err(db_error)?;
+            Ok(())
+        })
+    }
+
+    pub fn end_restore(&mut self, id: u64, state: i64) -> Result<(), i32> {
+        self.transaction(|store| {
+            store
+                .db
+                .execute(
+                    "UPDATE restores SET state = ?2, finished_ns = ?3 WHERE id = ?1 AND state = 0",
+                    &[Value::Int(id as i64), Value::Int(state), Value::Int(now_ns())],
+                )
+                .map_err(db_error)?;
+            Ok(())
+        })
+    }
+
+    /// Marks every restoration that never ended as interrupted, as at a mount. Each of its steps
+    /// either ran whole or didn't, and its checkpoint holds what the files held before.
+    pub fn interrupt_restores(&mut self) -> Result<u64, i32> {
+        self.transaction(|store| {
+            let changed = store
+                .db
+                .execute("UPDATE restores SET state = 2, finished_ns = ?1 WHERE state = 0", &[Value::Int(now_ns())])
+                .map_err(db_error)?;
+            Ok(changed as u64)
+        })
+    }
+
+    pub fn restores(&self) -> Result<Vec<Restore>, i32> {
+        self.need_current()?;
+        let rows = self
+            .db
+            .query(
+                "SELECT id, kind, source, time_ns, checkpoint, state,
+                        (SELECT count(*) FROM restore_steps WHERE restore = restores.id),
+                        (SELECT count(*) FROM restore_steps WHERE restore = restores.id AND outcome = 1),
+                        (SELECT count(*) FROM restore_steps WHERE restore = restores.id AND outcome = 2)
+                 FROM restores ORDER BY id",
+                &[],
+                9,
+            )
+            .map_err(db_error)?;
+        Ok(rows
+            .iter()
+            .map(|row| Restore {
+                id: int_at(row, 0) as u64,
+                kind: int_at(row, 1),
+                source: blob_at(row, 2).unwrap_or_default(),
+                time_ns: int_at(row, 3),
+                checkpoint: opt_int(row, 4).map(|it| it as u64),
+                state: int_at(row, 5),
+                steps: int_at(row, 6) as u64,
+                applied: int_at(row, 7) as u64,
+                refused: int_at(row, 8) as u64,
+            })
+            .collect())
+    }
+
+    pub fn restore_steps(&self, id: u64) -> Result<Vec<Step>, i32> {
+        self.need_current()?;
+        let rows = self
+            .db
+            .query(
+                "SELECT step, path, expected_state, expected, target_state, target, outcome FROM restore_steps WHERE restore = ?1 ORDER BY step",
+                &[Value::Int(id as i64)],
+                7,
+            )
+            .map_err(db_error)?;
+        Ok(rows
+            .iter()
+            .map(|row| Step {
+                step: int_at(row, 0) as u64,
+                path: blob_at(row, 1).unwrap_or_default(),
+                expected: state_from(int_at(row, 2), opt_blob(row, 3)),
+                target: state_from(int_at(row, 4), opt_blob(row, 5)),
+                outcome: int_at(row, 6),
+            })
+            .collect())
+    }
+
+    // Results and proposals.
+
+    pub fn add_result(&mut self, result: &Outcome) -> Result<u64, i32> {
+        let result = result.clone();
+        self.transaction(|store| {
+            store
+                .db
+                .execute(
+                    "INSERT INTO results (kind, time_ns, passed, name, value, summary, session, adapter, checkpoint)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    &[
+                        Value::Int(result.kind),
+                        Value::Int(now_ns()),
+                        int_or_null(result.passed.map(|it| if it { 1 } else { 0 })),
+                        blob_or_null(&result.name),
+                        blob_or_null(&result.value),
+                        blob_or_null(&result.summary),
+                        int_or_null(result.session.map(|it| it as i64)),
+                        int_or_null(result.adapter.map(|it| it as i64)),
+                        int_or_null(result.checkpoint.map(|it| it as i64)),
+                    ],
+                )
+                .map_err(db_error)?;
+            Ok(store.db.last_id() as u64)
+        })
+    }
+
+    pub fn results(&self) -> Result<Vec<Outcome>, i32> {
+        self.need_current()?;
+        let rows = self
+            .db
+            .query("SELECT id, kind, time_ns, passed, name, value, summary, session, adapter, checkpoint FROM results ORDER BY id", &[], 10)
+            .map_err(db_error)?;
+        Ok(rows
+            .iter()
+            .map(|row| Outcome {
+                id: int_at(row, 0) as u64,
+                kind: int_at(row, 1),
+                time_ns: int_at(row, 2),
+                passed: opt_int(row, 3).map(|it| it != 0),
+                name: opt_blob(row, 4),
+                value: opt_blob(row, 5),
+                summary: opt_blob(row, 6),
+                session: opt_int(row, 7).map(|it| it as u64),
+                adapter: opt_int(row, 8).map(|it| it as u64),
+                checkpoint: opt_int(row, 9).map(|it| it as u64),
+            })
+            .collect())
+    }
+
+    pub fn add_proposal(&mut self, proposer: i64, adapter: Option<u64>, target: &[u8], note: Option<&[u8]>) -> Result<u64, i32> {
+        let target = target.to_vec();
+        let note = note.map(|it| it.to_vec());
+        self.transaction(|store| {
+            store
+                .db
+                .execute(
+                    "INSERT INTO proposals (time_ns, proposer, adapter, target, note, state) VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+                    &[Value::Int(now_ns()), Value::Int(proposer), int_or_null(adapter.map(|it| it as i64)), Value::Blob(target.clone()), blob_or_null(&note)],
+                )
+                .map_err(db_error)?;
+            Ok(store.db.last_id() as u64)
+        })
+    }
+
+    pub fn proposals(&self) -> Result<Vec<Proposal>, i32> {
+        self.need_current()?;
+        let rows = self.db.query("SELECT id, time_ns, proposer, adapter, target, note, state FROM proposals ORDER BY id", &[], 7).map_err(db_error)?;
+        Ok(rows
+            .iter()
+            .map(|row| Proposal {
+                id: int_at(row, 0) as u64,
+                time_ns: int_at(row, 1),
+                proposer: int_at(row, 2),
+                adapter: opt_int(row, 3).map(|it| it as u64),
+                target: blob_at(row, 4).unwrap_or_default(),
+                note: opt_blob(row, 5),
+                state: int_at(row, 6),
+            })
+            .collect())
+    }
+
+    pub fn settle_proposal(&mut self, id: u64, state: i64) -> Result<bool, i32> {
+        self.transaction(|store| {
+            let changed = store
+                .db
+                .execute("UPDATE proposals SET state = ?2 WHERE id = ?1 AND state = 0", &[Value::Int(id as i64), Value::Int(state)])
+                .map_err(db_error)?;
+            Ok(changed > 0)
+        })
+    }
+
+    // Live paths.
+
+    /// Every path that the index knows: whether it is present, its latest object, and the size and
+    /// modification time that the file had when that was recorded.
+    pub fn live_entries(&self) -> Result<Vec<(Vec<u8>, bool, Option<Digest>, Option<(u64, i64)>)>, i32> {
+        let stamp = if self.format >= 2 { "live_paths.size, live_paths.mtime_ns" } else { "NULL, NULL" };
+        let sql = format!(
+            "SELECT live_paths.path, live_paths.present, revisions.object, {} FROM live_paths
+             LEFT JOIN revisions ON revisions.id = live_paths.revision ORDER BY live_paths.path",
+            stamp
+        );
+        let rows = self.db.query(&sql, &[], 5).map_err(db_error)?;
+        Ok(rows
+            .iter()
+            .map(|row| {
+                let stamp = match (opt_int(row, 3), opt_int(row, 4)) {
+                    (Some(size), Some(mtime)) => Some((size as u64, mtime)),
+                    _ => None,
+                };
+                (blob_at(row, 0).unwrap_or_default(), int_at(row, 1) != 0, opt_blob(row, 2).and_then(|bytes| digest_of(&bytes)), stamp)
+            })
+            .collect())
+    }
+
+    /// Records the size and modification time of a file whose bytes are what the index already holds.
+    pub fn set_stamp(&mut self, path: &[u8], stamp: (u64, i64)) -> Result<(), i32> {
+        let path = path.to_vec();
+        self.transaction(|store| {
+            store
+                .db
+                .execute(
+                    "UPDATE live_paths SET size = ?2, mtime_ns = ?3 WHERE path = ?1 AND present = 1",
+                    &[Value::Blob(path.clone()), Value::Int(stamp.0 as i64), Value::Int(stamp.1)],
+                )
+                .map_err(db_error)?;
+            Ok(())
+        })
+    }
+
+    /// The revisions of pinned sessions, which retention keeps. A registered session's revisions are
+    /// those tied to it; any other session's are those in its window, by its process name if it has one.
+    pub fn pinned_revisions(&self) -> Result<Vec<u64>, i32> {
+        let rows = self
+            .db
+            .query(
+                "SELECT DISTINCT revisions.id FROM revisions JOIN sessions ON sessions.pinned = 1 AND (
+                     (sessions.kind = 2 AND revisions.session = sessions.id)
+                     OR (sessions.kind != 2 AND revisions.time_ns >= sessions.from_ns
+                         AND (sessions.to_ns IS NULL OR revisions.time_ns <= sessions.to_ns)
+                         AND (sessions.comm IS NULL OR revisions.comm = sessions.comm)))
+                 ORDER BY revisions.id",
+                &[],
+                1,
+            )
+            .map_err(db_error)?;
+        Ok(rows.iter().map(|row| int_at(row, 0) as u64).collect())
+    }
+
+    /// Ends the registered sessions that are still open, of one adapter or of all, without an
+    /// outcome: their integration went away before saying how they ended.
+    pub fn abandon_sessions(&mut self, adapter: Option<u64>) -> Result<(), i32> {
+        self.transaction(|store| {
+            match adapter {
+                Some(id) => store.db.execute(
+                    "UPDATE sessions SET to_ns = ?1 WHERE kind = 2 AND to_ns IS NULL AND adapter = ?2",
+                    &[Value::Int(now_ns()), Value::Int(id as i64)],
+                ),
+                None => store.db.execute("UPDATE sessions SET to_ns = ?1 WHERE kind = 2 AND to_ns IS NULL", &[Value::Int(now_ns())]),
+            }
+            .map_err(db_error)?;
+            Ok(())
+        })
+    }
+
+    /// Removes a session's record and its ties. Its revisions stay.
+    pub fn forget_session(&mut self, id: u64) -> Result<bool, i32> {
+        self.transaction(|store| {
+            store.db.execute("UPDATE revisions SET session = NULL WHERE session = ?1", &[Value::Int(id as i64)]).map_err(db_error)?;
+            let changed = store.db.execute("DELETE FROM sessions WHERE id = ?1", &[Value::Int(id as i64)]).map_err(db_error)?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// The registered sessions that are open, for tying writers to them: the session, and its
+    /// process's PID and start time.
+    pub fn open_registrations(&self) -> Result<Vec<(u64, u32, u64)>, i32> {
+        let rows = self
+            .db
+            .query(
+                "SELECT id, pid, start_ticks FROM sessions WHERE kind = 2 AND to_ns IS NULL AND pid IS NOT NULL AND start_ticks IS NOT NULL ORDER BY id",
+                &[],
+                3,
+            )
+            .map_err(db_error)?;
+        Ok(rows.iter().map(|row| (int_at(row, 0) as u64, int_at(row, 1) as u32, int_at(row, 2) as u64)).collect())
+    }
+}

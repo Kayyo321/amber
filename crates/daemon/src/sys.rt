@@ -32,6 +32,7 @@ pub const EBUSY: i32 = 16;
 pub const ESTALE: i32 = 116;
 pub const EPROTO: i32 = 71;
 pub const EMLINK: i32 = 31;
+pub const EPIPE: i32 = 32;
 
 pub const O_RDONLY: u32 = 0;
 pub const O_WRONLY: u32 = 1;
@@ -448,6 +449,63 @@ pub fn read_link(path: &[u8], buffer: &mut [u8; 4096]) -> Result<usize, i32> {
     answer(linux::readlinkat(AT_FDCWD, &string, buffer, 4096))
 }
 
+/// The process and user at the other end of a connected Unix socket, as they were when it connected.
+#[unconfined]
+pub fn peer_of(fd: u32) -> Result<(u32, u32), i32> {
+    // `SOL_SOCKET` is 1 and `SO_PEERCRED` is 17. The answer is a `struct ucred`: pid, uid, gid.
+    let mut buffer = [0u8; 128];
+    let mut length = [128u8, 0, 0, 0];
+    unit(linux::getsockopt_peercred(fd, 1, 17, &mut buffer, &mut length))?;
+    if u32::from_le_bytes(length) < 12 {
+        return Err(EIO);
+    }
+    let pid = u32::from_le_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]);
+    let uid = u32::from_le_bytes([buffer[4], buffer[5], buffer[6], buffer[7]]);
+    Ok((pid, uid))
+}
+
+/// Fills `buffer` from the kernel's random source.
+#[unconfined]
+pub fn random(buffer: &mut [u8; 16]) -> Result<(), i32> {
+    let mut filled = 0;
+    while filled < 16 {
+        let mut part = [0u8; 16];
+        let count = answer(linux::getrandom(&mut part, 0))?;
+        let mut i = 0;
+        while i < count && filled < 16 {
+            buffer[filled] = part[i];
+            filled += 1;
+            i += 1;
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+pub fn pid() -> u32 {
+    linux::getpid() as u32
+}
+
+/// The process that started this one.
+#[unconfined]
+pub fn parent_pid() -> u32 {
+    linux::getppid() as u32
+}
+
+/// How many columns the terminal at `fd` has, or nothing if it isn't a terminal.
+#[unconfined]
+pub fn terminal_columns(fd: u32) -> Option<usize> {
+    // `TIOCGWINSZ` answers a `struct winsize`: rows, columns, and two pixel sizes.
+    if fd > 0x7fff_ffff {
+        return None;
+    }
+    let mut buffer = [0u8; 8];
+    match answer(linux::ioctl_tiocgwinsz(fd, 0x5413, &mut buffer)) {
+        Ok(_) => Some(u16::from_le_bytes([buffer[2], buffer[3]]) as usize),
+        Err(_) => None,
+    }
+}
+
 /// Takes an exclusive advisory lock, or fails with `EAGAIN` if another process holds it.
 #[unconfined]
 pub fn lock_exclusive(fd: u32) -> Result<(), i32> {
@@ -479,4 +537,68 @@ pub fn poll_two(first: u32, second: u32) -> Result<(bool, bool), i32> {
     answer(linux::poll(&mut fds, 2, 0xffff_ffff))?;
     let ready = |at: usize| fds[at + 6] != 0 || fds[at + 7] != 0;
     Ok((ready(0), ready(8)))
+}
+
+/// Wait at most five seconds for POLLOUT. Timeout and error events are not writable.
+#[unconfined]
+pub fn wait_writable(fd: u32, millis: u32) -> Result<bool, i32> {
+    if millis > 5000 {
+        return Err(EINVAL);
+    }
+    let a = fd.to_le_bytes();
+    let mut fds = [a[0], a[1], a[2], a[3], 4, 0, 0, 0];
+    answer(linux::poll(&mut fds, 1, millis))?;
+    Ok(fds[6] == 4 && fds[7] == 0)
+}
+
+/// Makes the symlink `name` in the directory `dir`, pointing at `target`.
+#[unconfined]
+pub fn symlink_at(target: &[u8], dir: u32, name: &[u8]) -> Result<(), i32> {
+    let to = match terminated(target) {
+        Some(it) => it,
+        None => return Err(ENAMETOOLONG),
+    };
+    let string = match terminated(name) {
+        Some(it) => it,
+        None => return Err(ENAMETOOLONG),
+    };
+    unit(linux::symlinkat(&to, dir, &string))
+}
+
+/// Reads the target of the symlink `name` in the directory `dir`. `EINVAL` if it isn't a symlink.
+#[unconfined]
+pub fn read_link_at(dir: u32, name: &[u8], buffer: &mut [u8; 4096]) -> Result<usize, i32> {
+    let string = match terminated(name) {
+        Some(it) => it,
+        None => return Err(ENAMETOOLONG),
+    };
+    answer(linux::readlinkat(dir, &string, buffer, 4096))
+}
+
+/// A new descriptor for what `fd` is.
+#[unconfined]
+pub fn duplicate(fd: u32) -> Result<u32, i32> {
+    match answer(linux::dup(fd)) {
+        Ok(it) => Ok(it as u32),
+        Err(errno) => Err(errno),
+    }
+}
+
+/// Makes `target` a descriptor for what `source` is, closing what `target` was.
+#[unconfined]
+pub fn duplicate_onto(source: u32, target: u32) -> Result<(), i32> {
+    unit(unsafe { linux::dup2(source, target) })
+}
+
+/// An anonymous file in memory, closed on exec.
+#[unconfined]
+pub fn memory_file(name: &[u8]) -> Result<u32, i32> {
+    let string = match terminated(name) {
+        Some(it) => it,
+        None => return Err(ENAMETOOLONG),
+    };
+    match answer(linux::memfd_create(&string, 1)) {
+        Ok(fd) => Ok(fd as u32),
+        Err(errno) => Err(errno),
+    }
 }

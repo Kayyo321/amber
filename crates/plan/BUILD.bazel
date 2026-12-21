@@ -1,0 +1,15 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# The attribution, session and restore planners of the GUI-first amendment. Each is a total function
+# over a few small enums, and its contract says what evidence a dangerous answer needs. Nothing here
+# makes a system call.
+rattle_library(
+    name = "amber_plan",
+    visibility = ["//visibility:public"],
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "amber_plan_test",
+    crate = ":amber_plan",
+)

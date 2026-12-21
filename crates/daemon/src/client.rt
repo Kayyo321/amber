@@ -1,0 +1,357 @@
+//! What every command of the interface shares: reading its arguments, finding the workspace that
+//! it is about, and sending a command to that workspace's daemon, or running it here under the
+//! state lock when nothing is mounted.
+
+#![dialect(Rust)]
+
+use amber_core::mountinfo;
+use amber_review::protocol::Command;
+use amber_review::registry::{self, Workspace};
+use amber_review::{text, when};
+use amber_term::render::Style;
+
+use crate::backend::LinuxBacking;
+use crate::control;
+use crate::ops;
+use crate::store::{self, Store};
+use crate::sys;
+
+/// A command's arguments: what stands alone, and each `--flag` with its value if it takes one.
+pub struct Args {
+    pub positional: Vec<Vec<u8>>,
+    pub flags: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+}
+
+/// The flags that every command of the interface takes, each with a value.
+pub const COMMON_VALUES: [&[u8]; 4] = [b"--workspace", b"--state", b"--utc-offset", b"--width"];
+
+/// And those that stand alone.
+pub const COMMON_SWITCHES: [&[u8]; 2] = [b"--no-color", b"--ascii"];
+
+impl Args {
+    /// Splits `args`. `values` are the flags that take a value and `switches` those that don't, in
+    /// addition to the common ones. After `--`, everything stands alone.
+    pub fn parse(args: &[Vec<u8>], values: &[&[u8]], switches: &[&[u8]]) -> Result<Args, String> {
+        let mut out = Args { positional: Vec::new(), flags: Vec::new() };
+        let mut i = 0;
+        let mut literal = false;
+        while i < args.len() {
+            let arg = args[i].as_slice();
+            i += 1;
+            if literal || !arg.starts_with(b"--") {
+                out.positional.push(arg.to_vec());
+            } else if arg == b"--" {
+                literal = true;
+            } else if values.contains(&arg) || COMMON_VALUES.contains(&arg) {
+                match args.get(i) {
+                    Some(value) => out.flags.push((arg.to_vec(), Some(value.clone()))),
+                    None => return Err(format!("{} needs a value", text::display(arg))),
+                }
+                i += 1;
+            } else if switches.contains(&arg) || COMMON_SWITCHES.contains(&arg) {
+                out.flags.push((arg.to_vec(), None));
+            } else {
+                return Err(format!("unknown option {}", text::display(arg)));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn has(&self, flag: &[u8]) -> bool {
+        self.flags.iter().any(|it| it.0 == flag)
+    }
+
+    /// The last value given for `flag`.
+    pub fn value(&self, flag: &[u8]) -> Option<&[u8]> {
+        self.flags.iter().rev().find(|it| it.0 == flag).and_then(|it| it.1.as_deref())
+    }
+
+    /// Every value given for `flag`, in order.
+    pub fn values(&self, flag: &[u8]) -> Vec<&[u8]> {
+        self.flags.iter().filter(|it| it.0 == flag).filter_map(|it| it.1.as_deref()).collect()
+    }
+
+    /// The UTC offset in seconds that times are read and shown in: `--utc-offset`, or
+    /// `AMBER_UTC_OFFSET`, or UTC. Amber reads no time zone database.
+    pub fn offset(&self) -> Result<i64, String> {
+        let given = match self.value(b"--utc-offset") {
+            Some(value) => Some(value.to_vec()),
+            None => std::env::var_bytes(b"AMBER_UTC_OFFSET").map(|it| it.to_vec()),
+        };
+        match given {
+            Some(value) => when::parse_offset(&value).ok_or(format!("{} isn't a UTC offset such as +02:00", text::display(&value))),
+            None => Ok(0),
+        }
+    }
+
+    /// How to draw on standard output: colour and line drawing only on a terminal that takes them.
+    pub fn style(&self) -> Style {
+        let columns = sys::terminal_columns(1);
+        let dumb = std::env::var_bytes(b"TERM").map(|it| it == b"dumb").unwrap_or(false);
+        let no_color = std::env::var_bytes(b"NO_COLOR").map(|it| !it.is_empty()).unwrap_or(false);
+        let utf8 = [&b"LC_ALL"[..], b"LC_CTYPE", b"LANG"]
+            .iter()
+            .filter_map(|name| std::env::var_bytes(name))
+            .find(|value| !value.is_empty())
+            .map(|value| {
+                let lower = value.to_ascii_lowercase();
+                lower.windows(5).any(|it| it == b"utf-8") || lower.windows(4).any(|it| it == b"utf8")
+            })
+            .unwrap_or(false);
+        let width = match self.value(b"--width").and_then(text::number) {
+            Some(width) => width as usize,
+            None => columns.filter(|it| *it > 0).unwrap_or(80).min(100),
+        };
+        Style { width, color: columns.is_some() && !dumb && !no_color && !self.has(b"--no-color"), unicode: utf8 && !self.has(b"--ascii") }
+    }
+}
+
+/// The workspace that a command is about.
+#[derive(Clone)]
+pub struct Target {
+    /// Its registered name, if it is registered.
+    pub name: Option<Vec<u8>>,
+    pub state: Vec<u8>,
+    /// Its backing directory, if the registry gave one. Otherwise the index says where it was.
+    pub backing: Option<Vec<u8>>,
+    /// Where the registry says it is mounted.
+    pub mountpoint: Option<Vec<u8>>,
+    /// The registered entry, if there is one.
+    pub entry: Option<Workspace>,
+}
+
+/// `$XDG_STATE_HOME/amber`, or `$HOME/.local/state/amber`.
+pub fn state_home() -> Option<Vec<u8>> {
+    let mut base = match std::env::var_bytes(b"XDG_STATE_HOME") {
+        Some(dir) if dir.first() == Some(&b'/') => dir.to_vec(),
+        _ => {
+            let mut home = std::env::var_bytes(b"HOME")?.to_vec();
+            home.extend_from_slice(b"/.local/state");
+            home
+        }
+    };
+    base.extend_from_slice(b"/amber");
+    Some(base)
+}
+
+/// Reads a whole file of at most `limit` bytes. `Ok(None)` if it doesn't exist.
+pub fn read_file(path: &[u8], limit: u64) -> Result<Option<Vec<u8>>, i32> {
+    let fd = match sys::open_absolute(path, sys::O_RDONLY | sys::O_NONBLOCK, 0) {
+        Ok(fd) => fd,
+        Err(sys::ENOENT) | Err(sys::ENOTDIR) => return Ok(None),
+        Err(errno) => return Err(errno),
+    };
+    let bytes = store::read_all(fd, limit);
+    sys::close(fd);
+    bytes.map(Some)
+}
+
+/// The registered workspaces. None are registered if the registry doesn't exist yet.
+pub fn workspaces() -> Result<Vec<Workspace>, String> {
+    crate::workspace::read_registry()
+}
+
+pub fn target_of(workspace: &Workspace) -> Target {
+    Target {
+        name: Some(workspace.name.clone()),
+        state: workspace.state.clone(),
+        backing: Some(workspace.backing.clone()),
+        mountpoint: Some(workspace.mountpoint.clone()),
+        entry: Some(workspace.clone()),
+    }
+}
+
+/// Whether `path` is `root` or lies below it.
+fn is_within(path: &[u8], root: &[u8]) -> bool {
+    path == root || (path.len() > root.len() && path.starts_with(root) && (root == b"/" || path[root.len()] == b'/'))
+}
+
+/// The workspace that the arguments name: `--state DIR`, or `--workspace NAME`, or `named`, a name
+/// that the command took as an argument. With none of those, the registered workspace that the
+/// current directory is in, or the only one registered.
+pub fn resolve(args: &Args, named: Option<&[u8]>) -> Result<Target, String> {
+    if let Some(state) = args.value(b"--state") {
+        let (fd, state) = crate::canonical(state).map_err(|errno| format!("can't open {}: {}", text::display(state), crate::describe(errno)))?;
+        sys::close(fd);
+        let all = workspaces().unwrap_or_default();
+        return Ok(match all.iter().find(|it| it.state == state) {
+            Some(workspace) => target_of(workspace),
+            None => Target { name: None, state, backing: None, mountpoint: None, entry: None },
+        });
+    }
+    let all = workspaces()?;
+    if let Some(name) = args.value(b"--workspace").or(named) {
+        return match registry::find(&all, name) {
+            Some(workspace) => Ok(target_of(workspace)),
+            None => Err(format!("no workspace is named {}; `amber workspace list` shows them", text::display(name))),
+        };
+    }
+    if let Ok((fd, here)) = crate::canonical(b".") {
+        sys::close(fd);
+        // The longest match wins, so an experiment inside another workspace's tree is itself.
+        let mut best: Option<(&Workspace, usize)> = None;
+        for workspace in &all {
+            for root in [&workspace.mountpoint, &workspace.backing] {
+                if is_within(&here, root) && best.map(|it| root.len() > it.1).unwrap_or(true) {
+                    best = Some((workspace, root.len()));
+                }
+            }
+        }
+        if let Some((workspace, _)) = best {
+            return Ok(target_of(workspace));
+        }
+    }
+    match all.as_slice() {
+        [only] => Ok(target_of(only)),
+        [] => Err("no workspace is registered; `amber workspace add DIR` registers one, or pass --state DIR".to_string()),
+        _ => Err("more than one workspace is registered; pass --workspace NAME, or run this inside one".to_string()),
+    }
+}
+
+/// Where the Amber mount whose state directory is `state` is mounted, if it is.
+pub fn mountpoint_of(state: &[u8]) -> Option<Vec<u8>> {
+    let fd = sys::open_absolute(b"/proc/self/mountinfo", sys::O_RDONLY, 0).ok()?;
+    let table = store::read_all(fd, 1 << 22);
+    sys::close(fd);
+    let mut found = None;
+    for line in table.ok()?.split(|byte| *byte == b'\n') {
+        let fields: Vec<&[u8]> = line.split(|byte| *byte == b' ').collect();
+        let separator = match fields.iter().position(|field| *field == b"-") {
+            Some(it) if it >= 6 && it + 2 < fields.len() => it,
+            _ => continue,
+        };
+        if fields[separator + 1] == mountinfo::FSTYPE && mountinfo::unescape(fields[separator + 2]) == state {
+            found = Some(mountinfo::unescape(fields[4]));
+        }
+    }
+    found
+}
+
+/// What a workspace's daemon said, if one answers.
+pub struct Live {
+    /// Where it is mounted.
+    pub mountpoint: Vec<u8>,
+    pub suspended: bool,
+    /// The row of the current mount in the index.
+    pub epoch: Option<u64>,
+    pub restoring: Option<u64>,
+    pub open_files: u64,
+}
+
+/// Asks the daemon of `target` how it is. `None` if nothing is mounted from its state directory
+/// or the daemon doesn't answer.
+pub fn live(target: &Target) -> Option<Live> {
+    let mountpoint = mountpoint_of(&target.state)?;
+    let dir = sys::open_absolute(&target.state, sys::O_PATH | sys::O_DIRECTORY, 0).ok()?;
+    let answer = control::ask(dir, amber_core::control::Request::Status);
+    sys::close(dir);
+    let (lines, _) = answer?;
+    let value = |key: &[u8]| amber_review::protocol::value_of(&lines, key).map(|it| it.to_vec());
+    Some(Live {
+        mountpoint,
+        suspended: value(b"capture").map(|it| it != b"on").unwrap_or(true),
+        epoch: value(b"mount").and_then(|it| text::number(&it)),
+        restoring: value(b"restoring").and_then(|it| text::number(&it)),
+        open_files: value(b"open files").and_then(|it| text::number(&it)).unwrap_or(0),
+    })
+}
+
+/// Sends `command` to the workspace's daemon. With nothing mounted, a command that needs no
+/// daemon runs here, under the same locks that a daemon would hold. Returns the reply's lines and
+/// its exit status.
+pub fn send(target: &Target, command: &Command) -> Result<(Vec<Vec<u8>>, u8), String> {
+    let dir = match sys::open_absolute(&target.state, sys::O_PATH | sys::O_DIRECTORY, 0) {
+        Ok(dir) => Some(dir),
+        Err(sys::ENOENT) => None,
+        Err(errno) => return Err(format!("can't open {}: {}", text::display(&target.state), crate::describe(errno))),
+    };
+    if let Some(dir) = dir {
+        let answer = control::ask_command(dir, command);
+        if let Some(answer) = answer {
+            sys::close(dir);
+            return Ok(answer);
+        }
+        if amber_review::protocol::encode(command).is_none() {
+            sys::close(dir);
+            return Err("the request is too long to send".to_string());
+        }
+    }
+    let lines = |reply: ops::Reply| (reply.0.into_iter().map(|line| line.into_bytes()).collect(), reply.1);
+    let needs_tree = matches!(command.verb.as_slice(), b"check" | b"checkpoint" | b"forget-preview" | b"forget");
+    let needs_mount =
+        matches!(command.verb.as_slice(), b"adapter-register" | b"adapter-disconnect" | b"session-register" | b"restore-begin" | b"restore-end");
+    if needs_mount {
+        if let Some(dir) = dir {
+            sys::close(dir);
+        }
+        return Ok((vec![b"amber: the workspace isn't mounted, and this needs its daemon; `amber workspace open NAME` mounts it".to_vec()], ops::UNMOUNTED));
+    }
+    if needs_tree {
+        if let Some(dir) = dir {
+            sys::close(dir);
+        }
+        // The index says which tree the state belongs to, if the registry doesn't.
+        let backing = match &target.backing {
+            Some(backing) => backing.clone(),
+            None => recorded_backing(&target.state)?,
+        };
+        let mut site = crate::open_site(&backing, None, Some(target.state.clone()))?;
+        if let Err(message) = ops::settle_offline(&mut site.capture.store) {
+            site.close();
+            return Err(message);
+        }
+        let reply = ops::on_site::<LinuxBacking>(&mut site.capture, site.root_fd, &[], command);
+        // A command may send more than one request, so nothing stays held between them.
+        site.close();
+        return match reply {
+            Some((reply, _)) => Ok(lines(reply)),
+            None => Err("unknown request".to_string()),
+        };
+    }
+    let dir = match dir {
+        Some(dir) => dir,
+        None => return Err(format!("{} has no history yet; mount the workspace once", text::display(&target.state))),
+    };
+    sys::close(dir);
+    let (dir, held, lock) = crate::lock_state(&target.state)?;
+    if held {
+        sys::close(lock);
+        return Err("a daemon holds this state directory but doesn't answer on its control socket".to_string());
+    }
+    let reply = Store::open(dir, &target.state, false, false).and_then(|mut store| {
+        ops::settle_offline(&mut store)?;
+        Ok(ops::on_store(&mut store, command))
+    });
+    sys::close(lock);
+    sys::close(dir);
+    match reply? {
+        Some(reply) => Ok(lines(reply)),
+        None => Ok((vec![format!("amber: unknown request {}", text::display(&command.verb)).into_bytes()], 2)),
+    }
+}
+
+/// The backing directory that a state directory's index names.
+pub fn recorded_backing(state: &[u8]) -> Result<Vec<u8>, String> {
+    let dir = sys::open_absolute(state, sys::O_PATH | sys::O_DIRECTORY, 0)
+        .map_err(|errno| format!("can't open {}: {}", text::display(state), crate::describe(errno)))?;
+    let store = Store::open(dir, state, false, true)?;
+    match store.backing() {
+        Ok(Some((_, _, path))) => Ok(path),
+        _ => Err("the state directory doesn't say which backing directory it belongs to".to_string()),
+    }
+}
+
+/// Prints a reply's lines. Lines that start with `amber:` go to standard error.
+pub fn print_reply(lines: &[Vec<u8>]) {
+    for line in lines {
+        if line.starts_with(b"amber:") {
+            eprintln!("{}", text::display_line(line));
+        } else {
+            println!("{}", text::display_line(line));
+        }
+    }
+}
+
+pub fn now_ns() -> i64 {
+    store::now_ns()
+}

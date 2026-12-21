@@ -1,4 +1,4 @@
-//! The seam between Amber's logic and the platform, section 10 of the spec. Two traits make it up:
+//! The seam between Amber's logic and the platform, section 18 of the spec. Two traits make it up:
 //!
 //! - `Backing` is every call that the request handlers and capture make on the backing tree.
 //! - `VfsBackend` is the kernel session: attaching the mount, receiving requests, sending replies and

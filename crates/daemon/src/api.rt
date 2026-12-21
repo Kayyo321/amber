@@ -1,0 +1,3039 @@
+//! `amber client`: protocol 1 of the user interface, on standard input and output. See
+//! docs/client-protocol.md.
+//!
+//! One JSON request on each line, answered in order. Every answer comes from the code that the
+//! commands use: `View` for the timeline, protection, attribution and coverage, `cli_restore` for
+//! plans and their application, `experiment` and `workspace` for the rest. A client renders what it
+//! is given and decides nothing.
+//!
+//! The server holds nothing between requests. Each request loads what it needs, and no `View` is
+//! held while a command is sent, since the process has one connection to an index at a time. A
+//! command that prints is run with standard output and standard error caught, and what it printed
+//! is the answer's `lines`; nothing but protocol lines reaches standard output.
+
+#![dialect(Rust)]
+
+use std::io::Write;
+
+use amber_plan::coverage::Protection;
+use amber_plan::evidence::Confidence;
+use amber_plan::restore::{self as planner, Choice, Decision, Party};
+use amber_plan::session::Coverage;
+use amber_review::activity::{self, Basis, Change, FileChange, State};
+use amber_review::protocol::{self, Command};
+use amber_review::registry::{self, Workspace};
+use amber_review::{diff, git, merge, text, when};
+use amber_term::json::{self, Json};
+use amber_term::render::{Button, Entry, Mark, Style};
+
+use crate::cli_restore::{self, Applying, Choices, Plan, Planned, Problem};
+use crate::cli_status;
+use crate::client::{self, Args, Live, Target};
+use crate::experiment;
+use crate::ops;
+use crate::records;
+use crate::sys;
+use crate::view::{self, Subject, View};
+use crate::workspace;
+
+/// This family's line of `amber`'s usage.
+pub const USAGE: &str = "  amber client [--utc-offset +HH:MM]     protocol 1 of the user interface, on standard input and output";
+
+/// Runs `command` if it is this family's, and returns its exit status.
+pub fn run(command: &[u8], args: &[Vec<u8>]) -> Option<u8> {
+    match command {
+        b"client" => Some(serve(args)),
+        _ => None,
+    }
+}
+
+const PROTOCOL: i64 = 1;
+
+/// What `hello` says of this build of Amber.
+const VERSION: &str = "1";
+
+/// The longest line that is read. A longer one is a parse error.
+const MAX_LINE: usize = json::MAX_BYTES;
+
+/// The most bytes of one side of a difference that are sent as text.
+const MAX_SIDE: usize = 1 << 20;
+
+/// How many bytes are read for a NUL, which marks content as binary.
+const BINARY_PROBE: usize = 8192;
+
+/// Equal lines around each change of a difference.
+const CONTEXT: usize = 3;
+
+const DAY_NS: i64 = 86_400_000_000_000;
+const STATUS_LIMIT: i64 = 200;
+const HISTORY_LIMIT: i64 = 50;
+const MOST: i64 = 100_000;
+
+/// Why a request wasn't answered with a result.
+struct Fail {
+    code: &'static str,
+    message: String,
+    /// More members of the error object.
+    extra: Vec<(String, Json)>,
+}
+
+type Answer = Result<Json, Fail>;
+
+fn failing(code: &'static str, message: String) -> Fail {
+    Fail { code, message, extra: Vec::new() }
+}
+
+fn bad(message: String) -> Fail {
+    failing("usage", message)
+}
+
+fn broke(message: String) -> Fail {
+    failing("failed", message)
+}
+
+fn refusing(message: String) -> Fail {
+    failing("refused", message)
+}
+
+fn not_mounted() -> Fail {
+    failing(
+        "unmounted",
+        "the workspace isn't mounted. Amber changes files only through its mount; `amber workspace open NAME` mounts it.".to_string(),
+    )
+}
+
+/// A string from the client, cut short for a message.
+fn shown(word: &str) -> String {
+    let mut end = word.len().min(64);
+    while !word.is_char_boundary(end) {
+        end -= 1;
+    }
+    text::display(word[..end].as_bytes())
+}
+
+// Paths and text.
+
+/// The first UTF-8 character of `bytes` and its length, or `None` if they don't start with one.
+fn first_char(bytes: &[u8]) -> Option<(u32, usize)> {
+    let first = *bytes.first()? as u32;
+    let (len, mut code, least) = if first < 0x80 {
+        return Some((first, 1));
+    } else if first & 0xe0 == 0xc0 {
+        (2, first & 0x1f, 0x80)
+    } else if first & 0xf0 == 0xe0 {
+        (3, first & 0x0f, 0x800)
+    } else if first & 0xf8 == 0xf0 {
+        (4, first & 0x07, 0x1_0000)
+    } else {
+        return None;
+    };
+    if bytes.len() < len {
+        return None;
+    }
+    for &byte in &bytes[1..len] {
+        if byte & 0xc0 != 0x80 {
+            return None;
+        }
+        code = code << 6 | (byte & 0x3f) as u32;
+    }
+    if code < least || code > 0x10_ffff || (code >= 0xd800 && code <= 0xdfff) {
+        return None;
+    }
+    Some((code, len))
+}
+
+/// Whether a character would change how what follows it is shown: a control character, or one that
+/// shows nothing or turns the text's direction. The same set as `text::display` escapes.
+fn is_hidden(code: u32) -> bool {
+    code < 0x20
+        || code == 0x7f
+        || (code >= 0x80 && code <= 0x9f)
+        || (code >= 0x202a && code <= 0x202e)
+        || (code >= 0x2066 && code <= 0x2069)
+        || code == 0xfffd
+        || code == 0xad
+        || code == 0x61c
+        || (code >= 0x200b && code <= 0x200f)
+        || code == 0x2028
+        || code == 0x2029
+        || (code >= 0x2060 && code <= 0x2064)
+        || (code >= 0x206a && code <= 0x206f)
+        || code == 0xfeff
+        || (code >= 0xfff9 && code <= 0xfffb)
+        || (code >= 0xe0000 && code <= 0xe007f)
+}
+
+/// `bytes` as protocol text: a backslash as `\\`, and every byte of anything that isn't a printable
+/// UTF-8 character as `\xNN`. With `lines`, a newline and a tab stay as they are.
+fn escaped(bytes: &[u8], lines: bool) -> String {
+    let mut out = String::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let (code, len, plain) = match first_char(&bytes[at..]) {
+            Some((code, len)) => (code, len, true),
+            None => (0xfffd, 1, false),
+        };
+        let kept = lines && (code == 0x0a || code == 0x09);
+        match char::from_u32(code) {
+            Some('\\') if plain => out.push_str("\\\\"),
+            Some(c) if plain && (kept || !is_hidden(code)) => out.push(c),
+            _ => {
+                for byte in &bytes[at..at + len] {
+                    out.push_str(&format!("\\x{:02x}", byte));
+                }
+            }
+        }
+        at += len;
+    }
+    out
+}
+
+/// A path as the protocol writes it.
+pub fn path_text(bytes: &[u8]) -> String {
+    escaped(bytes, false)
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// The bytes of a path that `path_text` wrote. `None` for a backslash that starts neither `\\` nor
+/// `\xNN`.
+pub fn path_bytes(word: &str) -> Option<Vec<u8>> {
+    let bytes = word.as_bytes();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] != b'\\' {
+            out.push(bytes[at]);
+            at += 1;
+            continue;
+        }
+        match bytes.get(at + 1) {
+            Some(b'\\') => {
+                out.push(b'\\');
+                at += 2;
+            }
+            Some(b'x') => {
+                let high = hex_value(*bytes.get(at + 2)?)?;
+                let low = hex_value(*bytes.get(at + 3)?)?;
+                out.push(high * 16 + low);
+                at += 4;
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Text from a command or the index, which is UTF-8 or close to it.
+fn line_text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).to_string()
+}
+
+fn texts(lines: &[String]) -> Json {
+    json::list(lines.iter().map(|it| json::text(it)).collect())
+}
+
+fn byte_lines(lines: &[Vec<u8>]) -> Vec<String> {
+    lines.iter().map(|line| text::display_line(line)).collect()
+}
+
+fn maybe_text(value: Option<String>) -> Json {
+    match value {
+        Some(value) => Json::Text(value),
+        None => Json::Null,
+    }
+}
+
+fn maybe_int(value: Option<i64>) -> Json {
+    match value {
+        Some(value) => Json::Int(value),
+        None => Json::Null,
+    }
+}
+
+fn whole(value: u64) -> Json {
+    Json::Int(value.min(i64::MAX as u64) as i64)
+}
+
+/// A time as the protocol gives it: Unix seconds, and the date and clock time in the server's offset.
+fn time_json(ns: i64, offset: i64) -> Json {
+    let seconds = if ns >= 0 { ns / 1_000_000_000 } else { (ns + 1) / 1_000_000_000 - 1 };
+    json::map(vec![("unix", Json::Int(seconds)), ("text", Json::Text(View::stamp(ns, offset)))])
+}
+
+fn reference(subject: &Subject) -> Json {
+    Json::Text(view::subject_name(subject))
+}
+
+fn confidence_word(confidence: Confidence) -> &'static str {
+    match confidence {
+        Confidence::Confirmed => "confirmed",
+        Confidence::Observed => "observed",
+        Confidence::Mixed => "mixed",
+        Confidence::Unattributed => "unattributed",
+    }
+}
+
+fn coverage_word(coverage: Coverage) -> &'static str {
+    match coverage {
+        Coverage::Complete => "complete",
+        Coverage::Partial => "partial",
+        Coverage::NoCoverage => "none",
+    }
+}
+
+fn protection_word(protection: Protection) -> &'static str {
+    match protection {
+        Protection::Protected => "protected",
+        Protection::Degraded => "degraded",
+        Protection::Inactive => "inactive",
+    }
+}
+
+fn decision_word(decision: Decision) -> &'static str {
+    match decision {
+        Decision::Exact => "exact",
+        Decision::Review => "review",
+        Decision::Merged => "merged",
+        Decision::Conflict => "conflict",
+        Decision::AlreadyRestored => "already-restored",
+        Decision::MissingHistory | Decision::OtherWorkspace => "missing-history",
+    }
+}
+
+/// What the daemon or a command said when it refused, without the `amber:` that starts its lines.
+fn refusal(lines: &[Vec<u8>]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for line in lines {
+        let line = match line.strip_prefix(b"amber: ") {
+            Some(rest) => rest,
+            None => line.as_slice(),
+        };
+        out.push(text::display_line(line));
+    }
+    if out.is_empty() { "the request was refused".to_string() } else { out.join("\n") }
+}
+
+/// The error for a command's exit status.
+fn exit_fail(code: u8, lines: &[Vec<u8>]) -> Fail {
+    let kind = match code {
+        ops::STALE => "stale",
+        ops::UNMOUNTED => "unmounted",
+        16 => "busy",
+        _ => "refused",
+    };
+    failing(kind, refusal(lines))
+}
+
+/// Sends a command to the workspace's daemon, or runs it here when nothing is mounted. A status other
+/// than 0 is an error.
+fn send(target: &Target, verb: &[u8], words: &[&[u8]]) -> Result<Vec<Vec<u8>>, Fail> {
+    let (lines, code) = client::send(target, &Command::new(verb, words)).map_err(broke)?;
+    if code != 0 {
+        return Err(exit_fail(code, &lines));
+    }
+    Ok(lines)
+}
+
+fn load(target: &Target) -> Result<View, Fail> {
+    View::load(target).map_err(broke)
+}
+
+fn problem(problem: Problem) -> Fail {
+    match problem {
+        Problem::Usage(message) => bad(message),
+        Problem::Failed(message) if message.contains("isn't a file of this plan") || message.contains("can't take edited text") => bad(message),
+        Problem::Failed(message) => broke(message),
+    }
+}
+
+// Running a command that prints.
+
+/// What a command printed, and its exit status.
+struct Caught {
+    code: u8,
+    out: Vec<String>,
+    err: Vec<String>,
+}
+
+impl Caught {
+    /// What it printed, standard output first, as lines.
+    fn all_lines(&self) -> Vec<String> {
+        let mut lines = self.out.clone();
+        lines.extend(self.err.iter().cloned());
+        lines
+    }
+
+    /// Why it failed, in its own words.
+    fn reason(&self) -> String {
+        let lines: Vec<Vec<u8>> = self.err.iter().filter(|it| !it.starts_with("usage:") && !it.starts_with("  amber ")).map(|it| it.as_bytes().to_vec()).collect();
+        if lines.is_empty() {
+            refusal(&self.out.iter().map(|it| it.as_bytes().to_vec()).collect::<Vec<Vec<u8>>>())
+        } else {
+            refusal(&lines)
+        }
+    }
+}
+
+fn read_memory(fd: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = vec![0u8; 1 << 16];
+    loop {
+        match sys::pread(fd, &mut chunk, out.len() as u64) {
+            Ok(0) => break,
+            Ok(count) => out.extend_from_slice(&chunk[..count]),
+            Err(sys::EINTR) => {}
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+fn split_lines(bytes: &[u8]) -> Vec<String> {
+    let mut lines: Vec<String> = bytes.split(|byte| *byte == b'\n').map(line_text).collect();
+    if lines.last().map(|it| it.is_empty()).unwrap_or(false) {
+        lines.pop();
+    }
+    lines
+}
+
+/// Runs `command` with its standard output and standard error going to files in memory.
+fn caught(command: &mut dyn FnMut() -> u8) -> Result<Caught, Fail> {
+    let broken = |errno: i32| broke(format!("can't catch a command's output: {}", crate::describe(errno)));
+    let _ = std::io::stdout().flush();
+    let out_file = sys::memory_file(b"amber-client-out").map_err(broken)?;
+    let err_file = match sys::memory_file(b"amber-client-err") {
+        Ok(fd) => fd,
+        Err(errno) => {
+            sys::close(out_file);
+            return Err(broken(errno));
+        }
+    };
+    let closing = |fds: &[u32]| {
+        for fd in fds {
+            sys::close(*fd);
+        }
+    };
+    let saved_out = match sys::duplicate(1) {
+        Ok(fd) => fd,
+        Err(errno) => {
+            closing(&[out_file, err_file]);
+            return Err(broken(errno));
+        }
+    };
+    let saved_err = match sys::duplicate(2) {
+        Ok(fd) => fd,
+        Err(errno) => {
+            closing(&[out_file, err_file, saved_out]);
+            return Err(broken(errno));
+        }
+    };
+    if let Err(errno) = sys::duplicate_onto(out_file, 1) {
+        closing(&[out_file, err_file, saved_out, saved_err]);
+        return Err(broken(errno));
+    }
+    if let Err(errno) = sys::duplicate_onto(err_file, 2) {
+        let _ = sys::duplicate_onto(saved_out, 1);
+        closing(&[out_file, err_file, saved_out, saved_err]);
+        return Err(broken(errno));
+    }
+    let code = command();
+    let _ = std::io::stdout().flush();
+    let _ = sys::duplicate_onto(saved_out, 1);
+    let _ = sys::duplicate_onto(saved_err, 2);
+    let out = read_memory(out_file);
+    let err = read_memory(err_file);
+    closing(&[out_file, err_file, saved_out, saved_err]);
+    Ok(Caught { code, out: split_lines(&out), err: split_lines(&err) })
+}
+
+/// Runs one of the interface's commands, as `amber COMMAND ARGS` would, and catches what it prints.
+fn command(name: &[u8], args: Vec<Vec<u8>>) -> Result<Caught, Fail> {
+    caught(&mut || match name {
+        b"experiment" => match experiment::run(&args) {
+            Ok(code) => code,
+            Err(Problem::Usage(message)) => {
+                eprintln!("amber: {}", message);
+                2
+            }
+            Err(Problem::Failed(message)) => crate::fail(&message),
+        },
+        _ => cli_restore::run(name, &args).unwrap_or(2),
+    })
+}
+
+// Requests.
+
+/// A request's parameters.
+struct Params<'a> {
+    map: &'a Json,
+}
+
+impl<'a> Params<'a> {
+    /// A parameter, unless it was left out or is null.
+    fn given(&self, key: &str) -> Option<&'a Json> {
+        match self.map.get(key) {
+            Some(Json::Null) | None => None,
+            Some(value) => Some(value),
+        }
+    }
+
+    fn word(&self, key: &str) -> Result<Option<String>, Fail> {
+        match self.given(key) {
+            None => Ok(None),
+            Some(Json::Text(value)) => Ok(Some(value.clone())),
+            Some(_) => Err(bad(format!("{} has to be a string", key))),
+        }
+    }
+
+    fn need_word(&self, key: &str) -> Result<String, Fail> {
+        match self.word(key)? {
+            Some(value) if !value.is_empty() => Ok(value),
+            _ => Err(bad(format!("this method needs {}", key))),
+        }
+    }
+
+    fn flag(&self, key: &str) -> Result<Option<bool>, Fail> {
+        match self.given(key) {
+            None => Ok(None),
+            Some(Json::Bool(value)) => Ok(Some(*value)),
+            Some(_) => Err(bad(format!("{} has to be true or false", key))),
+        }
+    }
+
+    /// A whole number from 1 to `most`.
+    fn count(&self, key: &str, most: i64) -> Result<Option<i64>, Fail> {
+        match self.given(key) {
+            None => Ok(None),
+            Some(Json::Int(value)) if *value >= 1 && *value <= most => Ok(Some(*value)),
+            Some(_) => Err(bad(format!("{} has to be a whole number from 1 to {}", key, most))),
+        }
+    }
+
+    fn path(&self, key: &str) -> Result<Option<Vec<u8>>, Fail> {
+        match self.word(key)? {
+            None => Ok(None),
+            Some(word) => match path_bytes(&word) {
+                Some(bytes) if !bytes.is_empty() => Ok(Some(bytes)),
+                Some(_) => Err(bad(format!("{} is empty", key))),
+                None => Err(bad(format!("{} has a backslash that isn't \\\\ or \\xNN", key))),
+            },
+        }
+    }
+
+    fn need_path(&self, key: &str) -> Result<Vec<u8>, Fail> {
+        match self.path(key)? {
+            Some(path) => Ok(path),
+            None => Err(bad(format!("this method needs {}", key))),
+        }
+    }
+
+    fn paths(&self, key: &str) -> Result<Vec<Vec<u8>>, Fail> {
+        let items = match self.given(key) {
+            None => return Ok(Vec::new()),
+            Some(Json::List(items)) => items,
+            Some(_) => return Err(bad(format!("{} has to be a list of paths", key))),
+        };
+        let mut out = Vec::new();
+        for item in items {
+            match item {
+                Json::Text(word) => match path_bytes(word) {
+                    Some(bytes) if !bytes.is_empty() => out.push(bytes),
+                    _ => return Err(bad(format!("{} holds a path that isn't written as the protocol writes paths", key))),
+                },
+                _ => return Err(bad(format!("{} has to be a list of paths", key))),
+            }
+        }
+        Ok(out)
+    }
+
+    /// A list of whole numbers from 0.
+    fn numbers(&self, key: &str) -> Result<Option<Vec<usize>>, Fail> {
+        let items = match self.given(key) {
+            None => return Ok(None),
+            Some(Json::List(items)) => items,
+            Some(_) => return Err(bad(format!("{} has to be a list of numbers", key))),
+        };
+        let mut out = Vec::new();
+        for item in items {
+            match item {
+                Json::Int(number) if *number >= 0 && *number < 1 << 32 => out.push(*number as usize),
+                _ => return Err(bad(format!("{} has to be a list of whole numbers from 0", key))),
+            }
+        }
+        Ok(Some(out))
+    }
+
+    fn words(&self, key: &str) -> Result<Option<Vec<String>>, Fail> {
+        let items = match self.given(key) {
+            None => return Ok(None),
+            Some(Json::List(items)) => items,
+            Some(_) => return Err(bad(format!("{} has to be a list of strings", key))),
+        };
+        let mut out = Vec::new();
+        for item in items {
+            match item {
+                Json::Text(word) => out.push(word.clone()),
+                _ => return Err(bad(format!("{} has to be a list of strings", key))),
+            }
+        }
+        Ok(Some(out))
+    }
+}
+
+/// A registered workspace by its name, and what commands take for it.
+fn registered(name: &str) -> Result<(Target, Workspace), Fail> {
+    let all = client::workspaces().map_err(broke)?;
+    match registry::find(&all, name.as_bytes()) {
+        Some(entry) => Ok((client::target_of(entry), entry.clone())),
+        None => Err(bad(format!("no workspace is named {}", shown(name)))),
+    }
+}
+
+fn workspace_of(params: &Params) -> Result<(Target, Workspace), Fail> {
+    registered(&params.need_word("workspace")?)
+}
+
+fn subject_of(word: &str) -> Result<Subject, Fail> {
+    view::parse_subject(word.as_bytes()).ok_or(bad(format!("{} isn't a reference such as s4, g120, c7, r2 or v311", shown(word))))
+}
+
+// What a workspace is.
+
+/// Whether nothing was ever mounted from the state directory.
+fn never_mounted(state: &[u8]) -> bool {
+    let mut path = state.to_vec();
+    path.extend_from_slice(b"/amber.db");
+    matches!(sys::stat_at(sys::AT_FDCWD, &path), Err(sys::ENOENT) | Err(sys::ENOTDIR))
+}
+
+/// The workspace's protection, as `View::protection` gives it, and why it isn't protected.
+fn standing(target: &Target, live: Option<&Live>) -> (Protection, Vec<String>) {
+    match View::load(target) {
+        Ok(index) => index.protection(target, live),
+        Err(_) if never_mounted(&target.state) => (Protection::Inactive, vec!["never mounted: there is no history yet".to_string()]),
+        Err(message) => (Protection::Inactive, vec![message]),
+    }
+}
+
+fn trimmed(bytes: &[u8]) -> &[u8] {
+    let mut end = bytes.len();
+    while end > 0 && matches!(bytes[end - 1], b'\n' | b'\r' | b' ' | b'\t') {
+        end -= 1;
+    }
+    &bytes[..end]
+}
+
+fn is_commit_id(bytes: &[u8]) -> bool {
+    (bytes.len() == 40 || bytes.len() == 64) && bytes.iter().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn joined(dir: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut out = dir.to_vec();
+    out.push(b'/');
+    out.extend_from_slice(name);
+    out
+}
+
+/// The commit that a ref names, read from Git's files: a loose ref, or a line of `packed-refs`, in
+/// the Git directory or in the common directory of a linked worktree.
+fn commit_of(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> {
+    let mut dirs = vec![dir.to_vec()];
+    if let Ok(Some(common)) = client::read_file(&joined(dir, b"commondir"), 4096) {
+        dirs.push(git::resolve(dir, trimmed(&common)));
+    }
+    for dir in &dirs {
+        if let Ok(Some(content)) = client::read_file(&joined(dir, name), 4096) {
+            let id = trimmed(&content);
+            if is_commit_id(id) {
+                return Some(id.to_vec());
+            }
+        }
+        if let Ok(Some(packed)) = client::read_file(&joined(dir, b"packed-refs"), 1 << 24) {
+            for line in packed.split(|byte| *byte == b'\n') {
+                let line = trimmed(line);
+                if let Some(at) = line.iter().position(|byte| *byte == b' ') {
+                    if &line[at + 1..] == name && is_commit_id(&line[..at]) {
+                        return Some(line[..at].to_vec());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn git_json(backing: &[u8]) -> Json {
+    let (dir, head) = match workspace::git_dir(backing) {
+        Some(it) => it,
+        None => return Json::Null,
+    };
+    let (branch, commit) = match head {
+        git::Head::Branch(name) => {
+            let commit = commit_of(&dir, &joined(b"refs/heads", &name));
+            (Some(name), commit)
+        }
+        git::Head::Ref(name) => {
+            let commit = commit_of(&dir, &name);
+            (Some(name), commit)
+        }
+        git::Head::Detached(id) => (None, Some(id)),
+    };
+    json::map(vec![("branch", maybe_text(branch.map(|it| text::display(&it)))), ("commit", maybe_text(commit.map(|it| line_text(&it))))])
+}
+
+fn workspace_json(entry: &Workspace) -> Json {
+    let target = client::target_of(entry);
+    let live = client::live(&target);
+    let (protection, notes) = standing(&target, live.as_ref());
+    json::map(vec![
+        ("name", Json::Text(text::display(&entry.name))),
+        ("backing", Json::Text(path_text(&entry.backing))),
+        ("mountpoint", Json::Text(path_text(&entry.mountpoint))),
+        ("state", Json::Text(path_text(&entry.state))),
+        ("automount", Json::Bool(entry.automount)),
+        ("hide_history", Json::Bool(entry.hide_history)),
+        ("application", maybe_text(entry.application.as_ref().map(|it| text::display(it)))),
+        ("experiment_of", maybe_text(entry.parent.as_ref().map(|it| text::display(it)))),
+        ("mounted", Json::Bool(client::mountpoint_of(&entry.state).is_some())),
+        ("protection", json::text(protection_word(protection))),
+        ("notes", texts(&notes)),
+        ("git", git_json(&entry.backing)),
+    ])
+}
+
+// Results, files and differences.
+
+fn result_json(result: &records::Outcome, offset: i64) -> Json {
+    json::map(vec![
+        ("kind", json::text(if result.kind == records::RESULT_TESTS { "tests" } else { "benchmark" })),
+        ("passed", match result.passed {
+            Some(passed) => Json::Bool(passed),
+            None => Json::Null,
+        }),
+        ("name", maybe_text(result.name.as_ref().map(|it| text::display(it)))),
+        ("value", maybe_text(result.value.as_ref().map(|it| text::display(it)))),
+        ("summary", maybe_text(result.summary.as_ref().map(|it| text::display(it)))),
+        ("time", time_json(result.time_ns, offset)),
+    ])
+}
+
+fn change_word(before: State, after: State) -> &'static str {
+    match (before, after) {
+        (State::Absent, _) => "created",
+        (_, State::Absent) => "deleted",
+        _ => "modified",
+    }
+}
+
+/// How many lines a change from one version to another adds and removes, if both are text.
+fn line_counts(before: &Option<Vec<u8>>, after: &Option<Vec<u8>>) -> (usize, usize) {
+    if cli_restore::is_plain_text(before) && cli_restore::is_plain_text(after) {
+        let (a, b) = (before.as_deref().unwrap_or(b""), after.as_deref().unwrap_or(b""));
+        diff::count(&diff::hunks(&diff::lines(a), &diff::lines(b)))
+    } else {
+        (0, 0)
+    }
+}
+
+/// What a FILE says beyond its change: the confidence of its changes, and the name it was renamed
+/// from.
+struct Also {
+    confidence: Option<Confidence>,
+    renamed_from: Option<Vec<u8>>,
+}
+
+const NO_MORE: Also = Also { confidence: None, renamed_from: None };
+
+fn file_json(path: &[u8], before: State, after: State, counts: (usize, usize), revisions: usize, outside: bool, writers: Vec<String>, also: Also) -> Json {
+    json::map(vec![
+        ("path", Json::Text(path_text(path))),
+        ("change", json::text(change_word(before, after))),
+        ("added", Json::Int(counts.0 as i64)),
+        ("removed", Json::Int(counts.1 as i64)),
+        ("revisions", Json::Int(revisions as i64)),
+        ("outside", Json::Bool(outside)),
+        ("writers", texts(&writers)),
+        ("confidence", match also.confidence {
+            Some(confidence) => json::text(confidence_word(confidence)),
+            None => Json::Null,
+        }),
+        ("renamed_from", maybe_text(also.renamed_from.as_ref().map(|it| path_text(it)))),
+    ])
+}
+
+/// Whether a group's changes are shared with a registered session's process: the same input that
+/// `View::select` gives `activity::confidence`.
+fn is_shared(index: &View, subject: &Subject, members: &[usize], apart: bool) -> bool {
+    matches!(subject, Subject::Group(_)) && !apart && index.shared_session(members).is_some()
+}
+
+/// The confidence of one file's changes in a session or group: what `activity::confidence` gives
+/// those changes on the selection's own basis, as `View::select` gives it for all of them.
+fn file_confidence(index: &View, file: &FileChange, basis: &Basis, shared: bool) -> Confidence {
+    activity::confidence(&index.changes, &file.members, basis, shared)
+}
+
+/// One file of a session or a group.
+fn member_file_json(index: &View, file: &FileChange, confidence: Confidence) -> Json {
+    let counts = if file.before == State::Unknown { (0, 0) } else { line_counts(&index.bytes(file.before), &index.bytes(file.after)) };
+    let first = file.members.first().copied().unwrap_or(0);
+    let outside = file.interleaved || index.changes.get(first..).map(|later| later.iter().any(|it| it.external && it.path == file.path)).unwrap_or(false);
+    let mut writers: Vec<String> = Vec::new();
+    for member in &file.members {
+        if let Some(change) = index.changes.get(*member) {
+            let writer = cli_status::writer_words(index, change);
+            if !writers.contains(&writer) {
+                writers.push(writer);
+            }
+        }
+    }
+    file_json(&file.path, file.before, file.after, counts, file.revisions, outside, writers, Also { confidence: Some(confidence), renamed_from: file.moved_from.clone() })
+}
+
+/// Whether bytes are binary: a NUL near their start.
+fn is_binary(bytes: &[u8]) -> bool {
+    bytes[..bytes.len().min(BINARY_PROBE)].contains(&0)
+}
+
+/// Content as protocol text: as it is if it is UTF-8, and otherwise escaped as a path is, with its
+/// newlines and tabs kept.
+fn content_text(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        Err(_) => escaped(bytes, true),
+    }
+}
+
+/// One side of a difference, and its bytes if they can be compared by lines.
+fn side_json(state: State, bytes: &Option<Vec<u8>>) -> (Json, Option<Vec<u8>>) {
+    let (word, text, binary, size, lines) = match (state, bytes) {
+        (State::Absent, _) => ("absent", Json::Null, false, 0, Some(Vec::new())),
+        (State::Present(_), Some(bytes)) => {
+            let binary = is_binary(bytes);
+            let small = bytes.len() <= MAX_SIDE;
+            let text = if !binary && small { Json::Text(content_text(bytes)) } else { Json::Null };
+            ("present", text, binary, bytes.len(), if !binary && small { Some(bytes.clone()) } else { None })
+        }
+        _ => ("unknown", Json::Null, false, 0, None),
+    };
+    let side = json::map(vec![("state", json::text(word)), ("text", text), ("binary", Json::Bool(binary)), ("bytes", Json::Int(size as i64))]);
+    (side, lines)
+}
+
+fn hunk_line(kind: &str, line: &[u8]) -> Json {
+    let body = match line.last() {
+        Some(b'\n') => &line[..line.len() - 1],
+        _ => line,
+    };
+    json::map(vec![("kind", json::text(kind)), ("text", Json::Text(content_text(body)))])
+}
+
+/// The differences between two versions, each with `CONTEXT` equal lines around it, as `diff -u`
+/// groups them.
+fn hunks_json(a: &[&[u8]], b: &[&[u8]]) -> Vec<Json> {
+    let hunks = diff::hunks(a, b);
+    let mut groups: Vec<Vec<diff::Hunk>> = Vec::new();
+    for hunk in hunks {
+        let joins = match groups.last().and_then(|group| group.last()) {
+            Some(last) => hunk.a <= last.a + last.a_len + 2 * CONTEXT,
+            None => false,
+        };
+        match groups.last_mut() {
+            Some(group) if joins => group.push(hunk),
+            _ => groups.push(vec![hunk]),
+        }
+    }
+    let mut out = Vec::new();
+    for group in &groups {
+        let (first, last) = match (group.first(), group.last()) {
+            (Some(first), Some(last)) => (*first, *last),
+            _ => continue,
+        };
+        let a_start = first.a.saturating_sub(CONTEXT);
+        let b_start = first.b - (first.a - a_start);
+        let a_end = (last.a + last.a_len + CONTEXT).min(a.len());
+        let mut lines = Vec::new();
+        let mut at = a_start;
+        let (mut a_count, mut b_count) = (0, 0);
+        for hunk in group {
+            while at < hunk.a && at < a.len() {
+                lines.push(hunk_line(" ", a[at]));
+                at += 1;
+                a_count += 1;
+                b_count += 1;
+            }
+            for line in a.iter().skip(hunk.a).take(hunk.a_len) {
+                lines.push(hunk_line("-", line));
+                a_count += 1;
+            }
+            for line in b.iter().skip(hunk.b).take(hunk.b_len) {
+                lines.push(hunk_line("+", line));
+                b_count += 1;
+            }
+            at = hunk.a + hunk.a_len;
+        }
+        while at < a_end {
+            lines.push(hunk_line(" ", a[at]));
+            at += 1;
+            a_count += 1;
+            b_count += 1;
+        }
+        // A range of no lines is named by the line before it, as `diff -u` does.
+        let before_start = if a_count == 0 { a_start } else { a_start + 1 };
+        let after_start = if b_count == 0 { b_start } else { b_start + 1 };
+        out.push(json::map(vec![
+            ("before_start", Json::Int(before_start as i64)),
+            ("after_start", Json::Int(after_start as i64)),
+            ("lines", json::list(lines)),
+        ]));
+    }
+    out
+}
+
+/// One change between two versions, with `CONTEXT` equal lines around it.
+fn hunk_json(a: &[&[u8]], b: &[&[u8]], hunk: &diff::Hunk) -> Json {
+    let a_start = hunk.a.saturating_sub(CONTEXT);
+    let b_start = hunk.b - (hunk.a - a_start);
+    let a_end = (hunk.a + hunk.a_len + CONTEXT).min(a.len());
+    let mut lines = Vec::new();
+    let (mut a_count, mut b_count) = (0, 0);
+    for line in &a[a_start..hunk.a] {
+        lines.push(hunk_line(" ", line));
+        a_count += 1;
+        b_count += 1;
+    }
+    for line in a.iter().skip(hunk.a).take(hunk.a_len) {
+        lines.push(hunk_line("-", line));
+        a_count += 1;
+    }
+    for line in b.iter().skip(hunk.b).take(hunk.b_len) {
+        lines.push(hunk_line("+", line));
+        b_count += 1;
+    }
+    for line in &a[(hunk.a + hunk.a_len).min(a_end)..a_end] {
+        lines.push(hunk_line(" ", line));
+        a_count += 1;
+        b_count += 1;
+    }
+    let before_start = if a_count == 0 { a_start } else { a_start + 1 };
+    let after_start = if b_count == 0 { b_start } else { b_start + 1 };
+    json::map(vec![
+        ("before_start", Json::Int(before_start as i64)),
+        ("after_start", Json::Int(after_start as i64)),
+        ("lines", json::list(lines)),
+    ])
+}
+
+fn diff_json(path: &[u8], before: State, before_bytes: &Option<Vec<u8>>, after: State, after_bytes: &Option<Vec<u8>>) -> Json {
+    let (before_side, a) = side_json(before, before_bytes);
+    let (after_side, b) = side_json(after, after_bytes);
+    let hunks = match (a, b) {
+        (Some(a), Some(b)) => hunks_json(&diff::lines(&a), &diff::lines(&b)),
+        _ => Vec::new(),
+    };
+    json::map(vec![("path", Json::Text(path_text(path))), ("before", before_side), ("after", after_side), ("hunks", json::list(hunks))])
+}
+
+// Plans.
+
+/// The bytes that a planned file would hold, if the plan's own choice for it were taken.
+fn planned_target(file: &Planned) -> (State, Option<Vec<u8>>) {
+    match (&file.decision, &file.merged) {
+        (Decision::Merged, Some(merged)) => (State::Present(amber_blake3::hash(merged)), Some(merged.clone())),
+        _ => (file.earlier, file.earlier_bytes.clone()),
+    }
+}
+
+fn planned_json(plan: &Plan, file: &Planned, hunks: Option<&Vec<Json>>) -> Json {
+    let (_, target_bytes) = planned_target(file);
+    let counts = line_counts(&file.current_bytes, &target_bytes);
+    // What `may_apply` would take for this file, from the user, at Amber's interface, after the
+    // preview that carries the token.
+    let approval = planner::approval(Party::User, Party::User, true, true);
+    let mut choices = vec![json::text("keep")];
+    let own = match file.decision {
+        Decision::Exact | Decision::Review => Choice::TakeEarlier,
+        Decision::Merged => Choice::TakeMerged,
+        _ => Choice::Undecided,
+    };
+    if planner::may_apply(file.decision, true, own, approval, true) {
+        choices.push(json::text("apply"));
+    }
+    if matches!(file.decision, Decision::Merged | Decision::Conflict) && planner::may_apply(file.decision, true, Choice::TakeEarlier, approval, true) {
+        choices.push(json::text(if plan.kind == records::RESTORE_IMPORT { "theirs" } else { "earlier" }));
+    }
+    if cli_restore::may_edit(file) && planner::may_apply(file.decision, true, Choice::TakeEdited, approval, true) {
+        choices.push(json::text("edited"));
+    }
+    let mut members = vec![
+        ("path", Json::Text(path_text(&file.path))),
+        ("decision", json::text(decision_word(file.decision))),
+        ("note", Json::Text(file.note.clone())),
+        ("added", Json::Int(counts.0 as i64)),
+        ("removed", Json::Int(counts.1 as i64)),
+        ("conflicts", Json::Int(file.conflicts as i64)),
+        ("choices", json::list(choices)),
+        ("default", json::text(if matches!(file.decision, Decision::Exact) { "apply" } else { "keep" })),
+    ];
+    if let Some(hunks) = hunks {
+        members.push(("hunks", json::list(hunks.clone())));
+    }
+    json::map(members)
+}
+
+/// A plan, ready to preview or apply.
+struct Planning {
+    plan: Plan,
+    /// The workspace that the plan changes, and its daemon if one answers.
+    target: Target,
+    live: Option<Live>,
+    /// For an import: the experiment, and the checkpoint that its survey took.
+    experiment: Option<(Target, u64)>,
+    /// For the restore of a revision: its file, and the changes from the file now to it.
+    hunks: Option<(Vec<u8>, Vec<Json>)>,
+}
+
+fn plan_of(params: &Params) -> Result<Planning, Fail> {
+    let (target, entry) = workspace_of(params)?;
+    let kind = params.need_word("kind")?;
+    let word = params.need_word("ref")?;
+    let paths = params.paths("paths")?;
+    if kind == "import" {
+        let (experiment, main) = experiment::experiment_named(word.as_bytes()).map_err(bad)?;
+        if main.name != entry.name {
+            return Err(bad(format!("{} was made from the workspace {}; import it there", shown(&word), text::display(&main.name))));
+        }
+        let (plan, survey, live) = experiment::import_plan(&experiment, &main, &paths).map_err(refusing)?;
+        if params.given("hunks").is_some() {
+            experiment::forget_checkpoint(&client::target_of(&experiment), survey.snapshot);
+            return Err(bad("only the restore of a revision takes hunks".to_string()));
+        }
+        return Ok(Planning { plan, target, live, experiment: Some((client::target_of(&experiment), survey.snapshot)), hunks: None });
+    }
+    let subject = subject_of(&word)?;
+    match (kind.as_str(), &subject) {
+        ("undo", Subject::Session(_)) | ("undo", Subject::Group(_)) | ("undo", Subject::Restoration(_)) => {}
+        ("undo", Subject::Revision(_)) => {}
+        ("undo", _) => return Err(bad("a checkpoint is restored: kind restore".to_string())),
+        ("restore", Subject::Checkpoint(_)) | ("restore", Subject::Revision(_)) => {}
+        ("restore", _) => return Err(bad("a session, a group or a restoration is undone: kind undo".to_string())),
+        _ => return Err(bad(format!("{} isn't a kind of restoration: undo, restore or import", shown(&kind)))),
+    }
+    if !paths.is_empty() && !matches!(subject, Subject::Checkpoint(_)) {
+        return Err(bad("only a checkpoint's restore and an import take paths".to_string()));
+    }
+    let chosen = params.numbers("hunks")?;
+    let restores_revision = kind == "restore" && matches!(subject, Subject::Revision(_));
+    if chosen.is_some() && !restores_revision {
+        return Err(bad("only the restore of a revision takes hunks".to_string()));
+    }
+    let live = client::live(&target);
+    let index = load(&target)?;
+    let root = cli_restore::root_of(&target, live.as_ref(), &index).map_err(broke)?;
+    let plan = match (kind.as_str(), &subject) {
+        // One revision's own change is reversed, with whatever came after it merged around.
+        ("undo", Subject::Revision(id)) => {
+            let apart = target.entry.as_ref().map(|it| it.parent.is_some()).unwrap_or(false);
+            cli_restore::plan_undo_revisions(&index, &root, &[*id], apart, client::now_ns()).map_err(refusing)?
+        }
+        _ => cli_restore::plan_for(&index, &root, &target, &subject, &paths).map_err(refusing)?,
+    };
+    let hunks = match subject {
+        Subject::Revision(id) if restores_revision => match cli_restore::revision_hunks(&plan) {
+            Ok((path, now, then, hunks)) => {
+                let (a, b) = (diff::lines(&now), diff::lines(&then));
+                Some((path, hunks.iter().map(|hunk| hunk_json(&a, &b, hunk)).collect()))
+            }
+            Err(_) => index.changes.iter().find(|it| it.id == id).map(|it| (it.path.clone(), Vec::new())),
+        },
+        _ => None,
+    };
+    let plan = match (chosen, subject) {
+        (Some(chosen), Subject::Revision(id)) => {
+            if params.need_word("base_token")? != cli_restore::token(&plan) {
+                return Err(failing("stale", "The file changed. Review the new list of changes.".to_string()));
+            }
+            cli_restore::plan_revision_hunks(plan, id, &chosen).map_err(refusing)?
+        }
+        _ => plan,
+    };
+    drop(index);
+    Ok(Planning { plan, target, live, experiment: None, hunks })
+}
+
+/// One side of a comparison of `path`, as an `END` names it.
+fn end_of(index: &View, root: &[u8], path: &[u8], end: &Json) -> Result<(State, Option<Vec<u8>>), Fail> {
+    let word = match end {
+        Json::Text(word) => word.clone(),
+        Json::Map(_) => match end.get("text") {
+            Some(Json::Text(text)) => {
+                let bytes = text.as_bytes().to_vec();
+                return Ok((State::Present(amber_blake3::hash(&bytes)), Some(bytes)));
+            }
+            _ => return Err(bad("an END given as an object is {\"text\": TEXT}".to_string())),
+        },
+        _ => return Err(bad("an END is vN, before:vN, cN, start:sN, current or {\"text\": TEXT}".to_string())),
+    };
+    let with_bytes = |state: State| (state, index.bytes(state));
+    if word == "current" {
+        return Ok(view::current_state(root, path));
+    }
+    let revision = |word: &str| -> Result<&Change, Fail> {
+        match view::parse_subject(word.as_bytes()) {
+            Some(Subject::Revision(id)) => index.changes.iter().find(|it| it.id == id).ok_or(refusing(format!("no revision v{} in this workspace", id))),
+            _ => Err(bad(format!("{} isn't a revision such as v311", shown(word)))),
+        }
+    };
+    if let Some(rest) = word.strip_prefix("before:") {
+        return Ok(with_bytes(activity::before(revision(rest)?)));
+    }
+    if let Some(rest) = word.strip_prefix("start:") {
+        let id = match view::parse_subject(rest.as_bytes()) {
+            Some(Subject::Session(id)) => id,
+            _ => return Err(bad(format!("{} isn't a session such as s4", shown(rest)))),
+        };
+        let session = index.session(id).ok_or(refusing(format!("no session s{} in this workspace", id)))?;
+        // What the session's first change of the file replaced, or else what the file's last change
+        // before the session left.
+        let selection = index.select(&Subject::Session(id), false, client::now_ns()).map_err(refusing)?;
+        let state = match selection.members.iter().map(|&at| &index.changes[at]).find(|it| it.path == path) {
+            Some(first) => activity::before(first),
+            None => match index.changes.iter().rev().find(|it| it.path == path && it.time_ns < session.from_ns) {
+                Some(last) => activity::after(last),
+                None => State::Unknown,
+            },
+        };
+        return Ok(with_bytes(state));
+    }
+    match view::parse_subject(word.as_bytes()) {
+        Some(Subject::Revision(_)) => Ok(with_bytes(activity::after(revision(&word)?))),
+        Some(Subject::Checkpoint(id)) => {
+            let checkpoint = index.checkpoint(id).ok_or(refusing(format!("no checkpoint c{} in this workspace", id)))?;
+            let files = index.store.checkpoint_files(id).map_err(|errno| broke(format!("can't read the checkpoint: {}", crate::describe(errno))))?;
+            let state = match files.binary_search_by(|file| file.path.as_slice().cmp(path)) {
+                Ok(at) => files[at].state,
+                // A checkpoint of the whole workspace that doesn't list a file says it wasn't there.
+                Err(_) if !checkpoint.scoped => State::Absent,
+                Err(_) => State::Unknown,
+            };
+            Ok(with_bytes(state))
+        }
+        _ => Err(bad(format!("{} isn't an END: vN, before:vN, cN, start:sN, current or {{\"text\": TEXT}}", shown(&word)))),
+    }
+}
+
+/// A path in a patch's header, as Git writes one: in quotes, with C escapes, if it has a byte that
+/// Git would quote.
+fn patch_path(prefix: &[u8], path: &[u8]) -> Vec<u8> {
+    let mut whole = prefix.to_vec();
+    whole.extend_from_slice(path);
+    if !whole.iter().any(|byte| *byte < 0x20 || *byte >= 0x7f || *byte == b'"' || *byte == b'\\') {
+        return whole;
+    }
+    let mut out = vec![b'"'];
+    for byte in whole {
+        match byte {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            _ if byte < 0x20 || byte >= 0x7f => out.extend_from_slice(format!("\\{:03o}", byte).as_bytes()),
+            _ => out.push(byte),
+        }
+    }
+    out.push(b'"');
+    out
+}
+
+/// One file's change as a Git patch, or why it can't be one.
+fn patch_of(path: &[u8], before: State, before_bytes: &Option<Vec<u8>>, after: State, after_bytes: &Option<Vec<u8>>) -> Result<Vec<u8>, &'static str> {
+    if before == State::Unknown || after == State::Unknown || before_bytes.is_none() || after_bytes.is_none() {
+        return Err("history doesn't hold one of its versions");
+    }
+    if before == after {
+        return Ok(Vec::new());
+    }
+    let (old, new) = (before_bytes.as_deref().unwrap_or(b""), after_bytes.as_deref().unwrap_or(b""));
+    if !cli_restore::is_plain_text(before_bytes) || !cli_restore::is_plain_text(after_bytes) || is_binary(old) || is_binary(new) {
+        return Err("binary, or too large for a patch");
+    }
+    let (a, b) = (diff::lines(old), diff::lines(new));
+    let hunks = diff::hunks(&a, &b);
+    let mut out = Vec::new();
+    out.extend_from_slice(b"diff --git ");
+    out.extend_from_slice(&patch_path(b"a/", path));
+    out.push(b' ');
+    out.extend_from_slice(&patch_path(b"b/", path));
+    out.push(b'\n');
+    match (before, after) {
+        (State::Absent, _) => out.extend_from_slice(b"new file mode 100644\n"),
+        (_, State::Absent) => out.extend_from_slice(b"deleted file mode 100644\n"),
+        _ => {}
+    }
+    if hunks.is_empty() {
+        return Ok(out);
+    }
+    out.extend_from_slice(b"--- ");
+    out.extend_from_slice(&if before == State::Absent { b"/dev/null".to_vec() } else { patch_path(b"a/", path) });
+    out.extend_from_slice(b"\n+++ ");
+    out.extend_from_slice(&if after == State::Absent { b"/dev/null".to_vec() } else { patch_path(b"b/", path) });
+    out.push(b'\n');
+    out.extend_from_slice(&diff::unified(&a, &b, &hunks, CONTEXT, false));
+    Ok(out)
+}
+
+/// Whether `path` is `root` or lies below it.
+fn is_within(path: &[u8], root: &[u8]) -> bool {
+    let root = root.strip_suffix(b"/").unwrap_or(root);
+    path == root || (path.len() > root.len() && path.starts_with(root) && path[root.len()] == b'/')
+}
+
+/// A path as the file system resolves it: its deepest directory that is there, resolved, and the
+/// rest as it is written.
+fn resolved(path: &[u8]) -> Vec<u8> {
+    let mut head = path.to_vec();
+    let mut tail: Vec<u8> = Vec::new();
+    loop {
+        if let Ok((fd, real)) = crate::canonical(&head) {
+            sys::close(fd);
+            let mut out = real;
+            out.extend_from_slice(&tail);
+            return out;
+        }
+        match head.iter().rposition(|byte| *byte == b'/') {
+            Some(0) | None => return path.to_vec(),
+            Some(at) => {
+                let mut rest = head[at..].to_vec();
+                rest.extend_from_slice(&tail);
+                tail = rest;
+                head.truncate(at);
+            }
+        }
+    }
+}
+
+/// Writes a new file of `bytes` at `to`, which isn't there, mode 0600, and never in a workspace:
+/// not in any registered workspace's backing directory, mountpoint or state, as the file system
+/// resolves them all.
+fn export_to(to: &[u8], bytes: &[u8]) -> Result<(), Fail> {
+    if to.first() != Some(&b'/') {
+        return Err(refusing("to has to be an absolute path".to_string()));
+    }
+    let at = to.iter().rposition(|byte| *byte == b'/').unwrap_or(0);
+    let (parent, name) = (if at == 0 { b"/".to_vec() } else { to[..at].to_vec() }, to[at + 1..].to_vec());
+    if name.is_empty() || name == b"." || name == b".." {
+        return Err(refusing("to has to name a file".to_string()));
+    }
+    match sys::stat_at(sys::AT_FDCWD, to) {
+        Err(sys::ENOENT) => {}
+        Ok(_) => return Err(refusing(format!("{} is there already; export writes only a new file", path_text(to)))),
+        Err(errno) => return Err(refusing(format!("can't look at {}: {}", path_text(to), crate::describe(errno)))),
+    }
+    let (dir, real) = crate::canonical(&parent).map_err(|errno| refusing(format!("can't open {}: {}", path_text(&parent), crate::describe(errno))))?;
+    let mut target = real.clone();
+    if target.last() != Some(&b'/') {
+        target.push(b'/');
+    }
+    target.extend_from_slice(&name);
+    let all = match client::workspaces() {
+        Ok(all) => all,
+        Err(message) => {
+            sys::close(dir);
+            return Err(broke(message));
+        }
+    };
+    for entry in &all {
+        for place in [&entry.backing, &entry.mountpoint, &entry.state] {
+            if is_within(&target, &resolved(place)) || is_within(&target, place) {
+                sys::close(dir);
+                return Err(refusing(format!(
+                    "{} is inside the workspace {}; export writes outside every workspace",
+                    path_text(&target),
+                    text::display(&entry.name)
+                )));
+            }
+        }
+    }
+    let opened = sys::open_beneath(dir, &name, sys::O_WRONLY | sys::O_CREAT | sys::O_EXCL | sys::O_NOFOLLOW, 0o600);
+    sys::close(dir);
+    let fd = opened.map_err(|errno| refusing(format!("can't make {}: {}", path_text(&target), crate::describe(errno))))?;
+    let mut written = 0;
+    let mut result = Ok(());
+    while written < bytes.len() && result.is_ok() {
+        match sys::write(fd, &bytes[written..]) {
+            Ok(0) => result = Err(sys::EIO),
+            Ok(count) => written += count,
+            Err(sys::EINTR) => {}
+            Err(errno) => result = Err(errno),
+        }
+    }
+    let result = result.and_then(|()| sys::fchmod(fd, 0o600)).and_then(|()| sys::fsync(fd, false));
+    sys::close(fd);
+    result.map_err(|errno| broke(format!("can't write {}: {}", path_text(&target), crate::describe(errno))))
+}
+
+// The timeline's filter.
+
+/// What an entry of the timeline covers, for its own fields and for a filter.
+struct Facts {
+    /// Its revisions, as indexes into the changes.
+    members: Vec<usize>,
+    /// The session that it is, or that its result was reported for.
+    session: Option<u64>,
+    /// The outcomes of the results that it carries.
+    passed: Vec<Option<bool>>,
+    confidence: Option<Confidence>,
+    coverage: Option<Coverage>,
+}
+
+fn facts_of(index: &View, entry: &Entry, apart: bool, now_ns: i64) -> Facts {
+    let mut facts = Facts { members: Vec::new(), session: None, passed: Vec::new(), confidence: None, coverage: None };
+    match view::parse_subject(entry.reference.as_bytes()) {
+        Some(subject) if matches!(subject, Subject::Session(_) | Subject::Group(_)) => {
+            if let Ok(selection) = index.select(&subject, apart, now_ns) {
+                facts.members = selection.members;
+                facts.confidence = Some(selection.confidence);
+                facts.coverage = Some(selection.coverage);
+            }
+            if let Subject::Session(id) = subject {
+                facts.session = Some(id);
+                facts.passed = index.results.iter().filter(|it| it.session == Some(id)).map(|it| it.passed).collect();
+            }
+        }
+        Some(Subject::Checkpoint(id)) => {
+            facts.passed = index.results.iter().filter(|it| it.checkpoint == Some(id)).map(|it| it.passed).collect();
+        }
+        Some(Subject::Restoration(id)) => {
+            facts.members = (0..index.changes.len()).filter(|&at| index.changes[at].restore == Some(id)).collect();
+        }
+        _ => match entry.mark {
+            Mark::Outside | Mark::Saved => {
+                let found = if entry.mark == Mark::Outside { index.outside() } else { index.first_records() };
+                if let Some(group) = found.into_iter().find(|group| group.last().map(|&at| index.changes[at].time_ns) == Some(entry.time_ns)) {
+                    facts.members = group;
+                }
+            }
+            Mark::Gap => {}
+            _ => {
+                // A result of its own: the ones reported at its time that aren't shown with a checkpoint.
+                for result in index.results.iter().filter(|it| it.time_ns == entry.time_ns && !(it.checkpoint.is_some() && it.kind == records::RESULT_TESTS)) {
+                    facts.passed.push(result.passed);
+                    if result.session.is_some() {
+                        facts.session = result.session;
+                    }
+                }
+            }
+        },
+    }
+    facts
+}
+
+/// Which entries `status` lists. Every field given has to match; none changes what an entry says.
+struct Filter {
+    participant: Option<u64>,
+    application: Option<String>,
+    session: Option<Subject>,
+    path: Option<Vec<u8>>,
+    change: Option<String>,
+    confidence: Option<String>,
+    coverage: Option<String>,
+    result: Option<bool>,
+    /// A branch name, as the index holds it.
+    branch: Option<Vec<u8>>,
+    from: Option<i64>,
+    to: Option<i64>,
+}
+
+impl Filter {
+    fn parse(params: &Params, now: i64, offset: i64) -> Result<Filter, Fail> {
+        let mut filter = Filter {
+            participant: None,
+            application: None,
+            session: None,
+            path: None,
+            change: None,
+            confidence: None,
+            coverage: None,
+            result: None,
+            branch: None,
+            from: None,
+            to: None,
+        };
+        let given = match params.given("filter") {
+            None => return Ok(filter),
+            Some(given) if given.as_map().is_some() => Params { map: given },
+            Some(_) => return Err(bad("filter has to be an object".to_string())),
+        };
+        if let Json::Map(members) = given.map {
+            for (key, _) in members {
+                let known = ["participant", "application", "session", "path", "change", "confidence", "coverage", "result", "branch", "from", "to"];
+                if !known.contains(&key.as_str()) {
+                    return Err(bad(format!("a filter has no field {}", shown(key))));
+                }
+            }
+        }
+        if let Some(word) = given.word("participant")? {
+            filter.participant = match word.strip_prefix('p').and_then(|it| text::number(it.as_bytes())) {
+                Some(id) => Some(id),
+                None => return Err(bad("participant is a participant's number, such as p3".to_string())),
+            };
+        }
+        filter.application = given.word("application")?;
+        if let Some(word) = given.word("session")? {
+            filter.session = match view::parse_subject(word.as_bytes()) {
+                Some(subject) if matches!(subject, Subject::Session(_) | Subject::Group(_)) => Some(subject),
+                _ => return Err(bad("session is a session or a group, such as s4".to_string())),
+            };
+        }
+        filter.path = given.path("path")?.map(|it| it.strip_suffix(b"/").map(|it| it.to_vec()).unwrap_or(it));
+        let pick = |key: &str, words: &[&str]| -> Result<Option<String>, Fail> {
+            match given.word(key)? {
+                Some(word) if words.contains(&word.as_str()) => Ok(Some(word)),
+                Some(_) => Err(bad(format!("{} is one of {}", key, words.join(", ")))),
+                None => Ok(None),
+            }
+        };
+        filter.change = pick("change", &["created", "modified", "deleted", "renamed"])?;
+        filter.confidence = pick("confidence", &["confirmed", "observed", "mixed", "unattributed"])?;
+        filter.coverage = pick("coverage", &["complete", "partial", "none"])?;
+        filter.result = pick("result", &["passed", "failed"])?.map(|it| it == "passed");
+        // A branch's name is escaped like a path.
+        filter.branch = given.path("branch")?;
+        for (key, slot) in [("from", &mut filter.from), ("to", &mut filter.to)] {
+            if let Some(word) = given.word(key)? {
+                *slot = match when::parse(word.as_bytes(), now, offset) {
+                    Some(ns) => Some(ns),
+                    None => return Err(bad(format!("{} isn't a time: use now, -15m, @SECONDS, HH:MM or YYYY-MM-DD HH:MM", key))),
+                };
+            }
+        }
+        Ok(filter)
+    }
+
+    /// The revisions, by ID, of the participants that the filter names; `None` if it names none.
+    fn participants(&self, index: &View, target: &Target, apart: bool, now: i64) -> Result<Option<(Vec<u64>, Vec<u64>)>, Fail> {
+        if self.participant.is_none() && self.application.is_none() {
+            return Ok(None);
+        }
+        let workspace = target.name.clone().unwrap_or(target.state.clone());
+        let mut revisions: Vec<u64> = Vec::new();
+        let mut sessions: Vec<u64> = Vec::new();
+        for it in crate::participants::participants(index, &workspace, apart, now) {
+            let number = self.participant.map(|wanted| it.participant_id == Some(wanted)).unwrap_or(true);
+            let label = match &self.application {
+                Some(wanted) => it.application_id.as_ref().map(|name| text::display(name) == *wanted).unwrap_or(false),
+                None => true,
+            };
+            if number && label {
+                revisions.extend(it.revisions.iter().copied());
+                sessions.extend(it.session_id);
+            }
+        }
+        revisions.sort();
+        Ok(Some((revisions, sessions)))
+    }
+
+    fn keeps(&self, index: &View, entry: &Entry, facts: &Facts, chosen: Option<&(Vec<u64>, Vec<u64>)>) -> bool {
+        if self.from.map(|from| entry.time_ns < from).unwrap_or(false) || self.to.map(|to| entry.time_ns > to).unwrap_or(false) {
+            return false;
+        }
+        if let Some((revisions, sessions)) = chosen {
+            let wrote = facts.members.iter().any(|&at| revisions.binary_search(&index.changes[at].id).is_ok());
+            let theirs = facts.session.map(|id| sessions.contains(&id)).unwrap_or(false);
+            if !wrote && !theirs {
+                return false;
+            }
+        }
+        if let Some(subject) = &self.session {
+            let named = view::parse_subject(entry.reference.as_bytes()) == Some(*subject);
+            let reported = matches!(subject, Subject::Session(id) if facts.session == Some(*id));
+            if !named && !reported {
+                return false;
+            }
+        }
+        if let Some(path) = &self.path {
+            if !facts.members.iter().any(|&at| cli_restore::within(&index.changes[at].path, &[path.clone()])) {
+                return false;
+            }
+        }
+        if let Some(change) = &self.change {
+            let files = activity::files(&index.changes, &facts.members);
+            let found = files.iter().filter(|file| !file.is_unchanged()).any(|file| match change.as_str() {
+                "renamed" => file.moved_from.is_some(),
+                word => change_word(file.before, file.after) == word,
+            });
+            if !found {
+                return false;
+            }
+        }
+        if let Some(word) = &self.confidence {
+            if facts.confidence.map(|it| confidence_word(it) != word.as_str()).unwrap_or(true) {
+                return false;
+            }
+        }
+        if let Some(word) = &self.coverage {
+            if facts.coverage.map(|it| coverage_word(it) != word.as_str()).unwrap_or(true) {
+                return false;
+            }
+        }
+        if let Some(passed) = self.result {
+            if !facts.passed.iter().any(|it| *it == Some(passed)) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+// The server.
+
+struct ApiServer {
+    /// The UTC offset that times are shown in.
+    offset: i64,
+    /// Whether the client said hello.
+    greeted: bool,
+}
+
+fn success(id: Json, result: Json) -> Json {
+    json::map(vec![("id", id), ("ok", Json::Bool(true)), ("result", result)])
+}
+
+fn failure(id: Json, fail: Fail) -> Json {
+    let mut error = vec![("code".to_string(), json::text(fail.code)), ("message".to_string(), Json::Text(fail.message))];
+    error.extend(fail.extra);
+    json::map(vec![("id", id), ("ok", Json::Bool(false)), ("error", Json::Map(error))])
+}
+
+fn empty() -> Json {
+    Json::Map(Vec::new())
+}
+
+impl ApiServer {
+    /// Answers one line. Nothing for a blank one.
+    fn answer_line(&mut self, line: &[u8]) -> Option<Json> {
+        if line.iter().all(|byte| matches!(*byte, b' ' | b'\t' | b'\r')) {
+            return None;
+        }
+        let message = match json::parse(line) {
+            Some(message) if message.as_map().is_some() => message,
+            Some(_) => return Some(failure(Json::Null, failing("parse", "a request is one JSON object".to_string()))),
+            None => return Some(failure(Json::Null, failing("parse", "the line isn't one JSON value".to_string()))),
+        };
+        let id = match message.get("id") {
+            Some(Json::Int(id)) => Json::Int(*id),
+            Some(Json::Text(id)) => Json::Text(id.clone()),
+            _ => Json::Null,
+        };
+        let method = match message.get("method") {
+            Some(Json::Text(method)) => method.clone(),
+            _ => return Some(failure(id, bad("a request needs its method as a string".to_string()))),
+        };
+        let none = empty();
+        let params = match message.get("params") {
+            None | Some(Json::Null) => &none,
+            Some(params) if params.as_map().is_some() => params,
+            Some(_) => return Some(failure(id, bad("params has to be an object".to_string()))),
+        };
+        Some(match self.request(&method, &Params { map: params }) {
+            Ok(result) => success(id, result),
+            Err(fail) => failure(id, fail),
+        })
+    }
+
+    fn request(&mut self, method: &str, params: &Params) -> Answer {
+        if method == "hello" {
+            self.greeted = true;
+            return Ok(json::map(vec![("protocol", Json::Int(PROTOCOL)), ("amber", json::text(VERSION))]));
+        }
+        if !self.greeted {
+            return Err(bad("the first request is hello".to_string()));
+        }
+        match method {
+            "workspaces.list" => self.workspaces_list(),
+            "workspaces.add" => self.workspaces_add(params),
+            "workspaces.remove" => self.workspaces_remove(params),
+            "workspaces.unmount" => self.workspaces_unmount(params),
+            "status" => self.status(params),
+            "subject" => self.subject(params),
+            "diff" => self.difference(params),
+            "overview" => self.overview(params),
+            "revisions" => self.revisions(params),
+            "export" => self.export(params),
+            "preview.file" => self.preview_file(params),
+            "history" => self.history(params),
+            "check" => self.check(params),
+            "preview" => self.preview(params),
+            "apply" => self.apply(params),
+            "restores.list" => self.restores_list(params),
+            "checkpoints.list" => self.checkpoints_list(params),
+            "checkpoints.create" => self.checkpoints_create(params),
+            "checkpoints.rename" => self.checkpoints_rename(params),
+            "checkpoints.delete" => self.checkpoints_delete(params),
+            "sessions.create" => self.sessions_create(params),
+            "sessions.update" => self.sessions_update(params),
+            "sessions.delete" => self.sessions_delete(params),
+            "proposals.dismiss" => self.proposals_dismiss(params),
+            "experiments.list" => self.experiments_list(params),
+            "experiments.new" => self.experiments_new(params),
+            "experiments.compare" => self.experiments_compare(params),
+            "experiments.discard" => self.experiments_discard(params),
+            "coverage" => self.coverage(params),
+            "privacy" => self.privacy(params),
+            "privacy.set" => self.privacy_set(params),
+            "forget.preview" => self.forget_preview(params),
+            "forget" => self.forget(params),
+            "integrations.list" => self.integrations_list(params),
+            _ => Err(failing("unknown-method", format!("no method is named {}", shown(method)))),
+        }
+    }
+
+    // Workspaces.
+
+    fn workspaces_list(&mut self) -> Answer {
+        let all = client::workspaces().map_err(broke)?;
+        Ok(json::map(vec![("workspaces", json::list(all.iter().map(workspace_json).collect()))]))
+    }
+
+    fn workspaces_add(&mut self, params: &Params) -> Answer {
+        let dir = params.need_path("dir")?;
+        let name = params.word("name")?.map(|it| it.into_bytes());
+        let mountpoint = params.path("mountpoint")?;
+        let application = params.word("application")?.map(|it| it.into_bytes());
+        let automount = params.flag("automount")?.unwrap_or(false);
+        let hide_history = params.flag("hide_history")?.unwrap_or(false);
+        let git_exclude = params.flag("git_exclude")?.unwrap_or(false);
+        let before: Vec<Vec<u8>> = client::workspaces().map_err(broke)?.into_iter().map(|it| it.name).collect();
+        let mut new = Some(workspace::NewWorkspace { dir, name, mountpoint, state: None, application, automount, hide_history, git_exclude, parent: None });
+        let done = caught(&mut || match new.take() {
+            Some(new) => workspace::enroll(new),
+            None => 1,
+        })?;
+        if done.code != 0 {
+            return Err(refusing(done.reason()));
+        }
+        let all = client::workspaces().map_err(broke)?;
+        let entry = all.iter().find(|it| !before.contains(&it.name)).ok_or(broke("the workspace isn't in the registry after registering it".to_string()))?;
+        Ok(json::map(vec![("workspace", workspace_json(entry)), ("lines", texts(&done.all_lines()))]))
+    }
+
+    fn workspaces_remove(&mut self, params: &Params) -> Answer {
+        let name = params.need_word("name")?;
+        registered(&name)?;
+        let done = caught(&mut || workspace::remove(name.as_bytes()))?;
+        if done.code != 0 {
+            return Err(refusing(done.reason()));
+        }
+        Ok(json::map(vec![("lines", texts(&done.all_lines()))]))
+    }
+
+    /// What `amber unmount --mountpoint` does: the daemon records what is pending, and the mount is
+    /// detached unless a file is open under it.
+    fn workspaces_unmount(&mut self, params: &Params) -> Answer {
+        let (_, entry) = registered(&params.need_word("name")?)?;
+        if crate::state_of_mount(&entry.mountpoint).is_none() {
+            return Err(not_mounted());
+        }
+        let options = crate::Options {
+            backing: Some(entry.backing.clone()),
+            mountpoint: Some(entry.mountpoint.clone()),
+            state: Some(entry.state.clone()),
+            max_bytes: None,
+            grace: crate::DEFAULT_GRACE,
+            hide_history: entry.hide_history,
+            baseline: true,
+        };
+        let mut options = Some(options);
+        let done = caught(&mut || match options.take() {
+            Some(options) => crate::unmount(options),
+            None => 1,
+        })?;
+        let open: Vec<Json> =
+            done.out.iter().filter_map(|line| line.trim_start().strip_prefix("open: ")).map(|path| Json::Text(path_text(path.as_bytes()))).collect();
+        if done.code != 0 && done.code != 3 {
+            let busy = !open.is_empty() || done.err.iter().any(|line| line.contains("busy"));
+            let mut fail = failing(if busy { "busy" } else { "refused" }, done.reason());
+            if busy {
+                fail.extra.push(("open_files".to_string(), json::list(open)));
+            }
+            return Err(fail);
+        }
+        Ok(json::map(vec![("lines", texts(&done.all_lines())), ("open_files", json::list(open))]))
+    }
+
+    // The timeline and review.
+
+    fn entry_json(&self, index: &View, entry: &Entry, facts: &Facts, branches: &[Vec<u8>]) -> Json {
+        let subject = view::parse_subject(entry.reference.as_bytes());
+        let kind = match (&subject, entry.mark) {
+            (Some(Subject::Session(_)), _) => "session",
+            (Some(Subject::Group(_)), _) => "group",
+            (Some(Subject::Checkpoint(_)), _) => "checkpoint",
+            (Some(Subject::Restoration(_)), _) => "restoration",
+            (_, Mark::Outside) => "external",
+            (_, Mark::Gap) => "gap",
+            (_, Mark::Saved) => "first-record",
+            _ => "result",
+        };
+        let (confidence, coverage) = match (facts.confidence, facts.coverage) {
+            (Some(confidence), Some(coverage)) => (json::text(confidence_word(confidence)), json::text(coverage_word(coverage))),
+            _ => (Json::Null, Json::Null),
+        };
+        let in_progress = match &subject {
+            Some(Subject::Session(id)) => index.session(*id).map(|it| it.to_ns.is_none()).unwrap_or(false),
+            Some(Subject::Restoration(id)) => index.restores.iter().any(|it| it.id == *id && it.state == records::RESTORE_PREPARED),
+            _ => false,
+        };
+        let mut actions: Vec<&str> = Vec::new();
+        for button in &entry.buttons {
+            let action = match (*button, &subject) {
+                (Button::Review, _) => "review",
+                (Button::Compare, _) => "diff",
+                (Button::Undo, _) => "undo",
+                // A restoration is taken back by undoing it.
+                (Button::Restore, Some(Subject::Restoration(_))) => "undo",
+                (Button::Restore, _) => "restore",
+            };
+            if !actions.contains(&action) {
+                actions.push(action);
+            }
+        }
+        let who = cli_status::who_words(index, entry);
+        json::map(vec![
+            ("ref", if entry.reference.is_empty() { Json::Null } else { Json::Text(entry.reference.clone()) }),
+            ("kind", json::text(kind)),
+            ("time", time_json(entry.time_ns, self.offset)),
+            ("who", Json::Text(if who == "-" { String::new() } else { who })),
+            ("title", Json::Text(text::display(&entry.title))),
+            ("summary", Json::Text(entry.lines.first().cloned().unwrap_or_default())),
+            ("confidence", confidence),
+            ("coverage", coverage),
+            ("in_progress", Json::Bool(in_progress)),
+            // Where Amber recorded the entry's changes, not where anyone says they belong.
+            ("branches", json::list(branches.iter().map(|it| Json::Text(path_text(it))).collect())),
+            ("lines", texts(&entry.lines)),
+            ("actions", json::list(actions.iter().map(|it| json::text(it)).collect())),
+        ])
+    }
+
+    fn status(&mut self, params: &Params) -> Answer {
+        let (target, entry) = workspace_of(params)?;
+        let days = params.count("days", MOST)?;
+        let limit = params.count("limit", MOST)?.unwrap_or(STATUS_LIMIT) as usize;
+        let now = client::now_ns();
+        let since = match days {
+            Some(days) => now.saturating_sub(days.saturating_mul(DAY_NS)),
+            None => i64::MIN,
+        };
+        let apart = entry.parent.is_some();
+        let filter = Filter::parse(params, now, self.offset)?;
+        let workspace = workspace_json(&entry);
+        let (entries, proposals) = match View::load(&target) {
+            Ok(index) => {
+                let mut entries = index.timeline_branches(apart, since, now);
+                entries.sort_by(|x, y| y.0.time_ns.cmp(&x.0.time_ns));
+                let chosen = filter.participants(&index, &target, apart, now)?;
+                let mut kept: Vec<Json> = Vec::new();
+                for (entry, branches) in &entries {
+                    if kept.len() >= limit {
+                        break;
+                    }
+                    // The filter only selects: an entry on two branches is listed whole.
+                    if filter.branch.as_ref().map(|wanted| !branches.contains(wanted)).unwrap_or(false) {
+                        continue;
+                    }
+                    let facts = facts_of(&index, entry, apart, now);
+                    if filter.keeps(&index, entry, &facts, chosen.as_ref()) {
+                        kept.push(self.entry_json(&index, entry, &facts, branches));
+                    }
+                }
+                let entries = kept;
+                let proposals: Vec<Json> = index
+                    .proposals
+                    .iter()
+                    .filter(|it| it.state == records::PROPOSAL_OPEN)
+                    .map(|it| {
+                        let by = if it.proposer == records::PROPOSER_ADAPTER {
+                            let name = index.adapter_name(it.adapter);
+                            if name.is_empty() { "integration".to_string() } else { text::display(&name) }
+                        } else {
+                            "tool".to_string()
+                        };
+                        json::map(vec![
+                            ("id", whole(it.id)),
+                            ("ref", Json::Text(text::display(&it.target))),
+                            ("note", maybe_text(it.note.as_ref().map(|note| text::display(note)))),
+                            ("by", Json::Text(by)),
+                        ])
+                    })
+                    .collect();
+                (entries, proposals)
+            }
+            Err(_) if never_mounted(&target.state) => (Vec::new(), Vec::new()),
+            Err(message) => return Err(broke(message)),
+        };
+        Ok(json::map(vec![("workspace", workspace), ("entries", json::list(entries)), ("proposals", json::list(proposals))]))
+    }
+
+    fn subject(&mut self, params: &Params) -> Answer {
+        let (target, entry) = workspace_of(params)?;
+        let word = params.need_word("ref")?;
+        if word == "experiment" {
+            return self.experiment_subject(&entry);
+        }
+        let subject = subject_of(&word)?;
+        let offset = self.offset;
+        let now = client::now_ns();
+        let live = client::live(&target);
+        let index = load(&target)?;
+        let mut notes: Vec<String> = Vec::new();
+        let mut files: Vec<Json> = Vec::new();
+        let mut results: Vec<Json> = Vec::new();
+        let mut pinned = Json::Null;
+        let mut extra: Vec<(&str, Json)> = Vec::new();
+        let (kind, title, who, from, to, confidence, coverage) = match subject {
+            Subject::Session(_) | Subject::Group(_) => {
+                let apart = entry.parent.is_some();
+                let selection = index.select(&subject, apart, now).map_err(refusing)?;
+                notes = selection.notes.clone();
+                let shared = is_shared(&index, &subject, &selection.members, apart);
+                // Files by what their changes were, and by the confidence that those changes support.
+                let mut changed = [0i64; 3];
+                let mut by_confidence = [0i64; 4];
+                for file in activity::files(&index.changes, &selection.members) {
+                    if file.is_unchanged() {
+                        continue;
+                    }
+                    let confidence = file_confidence(&index, &file, &selection.basis, shared);
+                    match change_word(file.before, file.after) {
+                        "created" => changed[1] += 1,
+                        "deleted" => changed[2] += 1,
+                        _ => changed[0] += 1,
+                    }
+                    by_confidence[match confidence {
+                        Confidence::Confirmed => 0,
+                        Confidence::Observed => 1,
+                        Confidence::Mixed => 2,
+                        Confidence::Unattributed => 3,
+                    }] += 1;
+                    files.push(member_file_json(&index, &file, confidence));
+                }
+                extra.push(("counts", json::map(vec![
+                    ("modified", Json::Int(changed[0])),
+                    ("created", Json::Int(changed[1])),
+                    ("deleted", Json::Int(changed[2])),
+                    ("revisions", Json::Int(selection.members.len() as i64)),
+                ])));
+                extra.push(("attribution", json::map(vec![
+                    ("confirmed", Json::Int(by_confidence[0])),
+                    ("observed", Json::Int(by_confidence[1])),
+                    ("mixed", Json::Int(by_confidence[2])),
+                    ("unattributed", Json::Int(by_confidence[3])),
+                ])));
+                let mut to = Some(selection.to_ns);
+                if let Subject::Session(id) = subject {
+                    if let Some(session) = index.session(id) {
+                        pinned = Json::Bool(session.pinned);
+                        to = session.to_ns;
+                    }
+                    results = index.results.iter().filter(|it| it.session == Some(id)).map(|it| result_json(it, offset)).collect();
+                }
+                (
+                    if matches!(subject, Subject::Session(_)) { "session" } else { "group" },
+                    text::display(&selection.title),
+                    text::display(&selection.who),
+                    selection.from_ns,
+                    to,
+                    json::text(confidence_word(selection.confidence)),
+                    json::text(coverage_word(selection.coverage)),
+                )
+            }
+            Subject::Checkpoint(id) => {
+                let checkpoint = index.checkpoint(id).cloned().ok_or(refusing(format!("no checkpoint c{} in this workspace", id)))?;
+                let root = cli_restore::root_of(&target, live.as_ref(), &index).map_err(broke)?;
+                let plan = cli_restore::plan_for(&index, &root, &target, &subject, &[]).map_err(refusing)?;
+                notes = plan.facts.clone();
+                for file in &plan.files {
+                    if file.earlier == State::Unknown {
+                        notes.push(format!("{}: {}", path_text(&file.path), file.note));
+                        continue;
+                    }
+                    let counts = line_counts(&file.earlier_bytes, &file.current_bytes);
+                    files.push(file_json(&file.path, file.earlier, file.current, counts, 0, false, Vec::new(), NO_MORE));
+                }
+                results = index.results.iter().filter(|it| it.checkpoint == Some(id)).map(|it| result_json(it, offset)).collect();
+                let title = match &checkpoint.name {
+                    Some(name) => text::display(name),
+                    None => format!("Checkpoint #{}", id),
+                };
+                (
+                    "checkpoint",
+                    title,
+                    String::new(),
+                    checkpoint.time_ns,
+                    None,
+                    Json::Null,
+                    json::text(if checkpoint.complete { "complete" } else { "partial" }),
+                )
+            }
+            Subject::Restoration(id) => {
+                let restore = index.restores.iter().find(|it| it.id == id).cloned().ok_or(refusing(format!("no restoration r{} in this workspace", id)))?;
+                let steps = index.store.restore_steps(id).map_err(|errno| broke(format!("can't read the restoration's steps: {}", crate::describe(errno))))?;
+                for step in steps.iter().filter(|step| step.outcome == records::STEP_APPLIED) {
+                    let counts = line_counts(&index.bytes(step.expected), &index.bytes(step.target));
+                    files.push(file_json(&step.path, step.expected, step.target, counts, 1, false, vec![format!("restoration r{}", id)], NO_MORE));
+                }
+                notes.push(format!("{} of {} files changed", restore.applied, restore.steps));
+                if restore.refused > 0 {
+                    notes.push(format!("{} files were left alone: they had changed since the preview", restore.refused));
+                }
+                if restore.state == records::RESTORE_INTERRUPTED {
+                    notes.push("interrupted before it finished".to_string());
+                }
+                if let Some(checkpoint) = restore.checkpoint {
+                    notes.push(format!("what it replaced is in checkpoint c{}", checkpoint));
+                }
+                let what = match restore.kind {
+                    records::RESTORE_UNDO => "Undid",
+                    records::RESTORE_CHECKPOINT => "Restored",
+                    records::RESTORE_FILE => "Restored a file from",
+                    _ => "Imported",
+                };
+                ("restoration", format!("{} {}", what, text::display(&restore.source)), String::new(), restore.time_ns, None, Json::Null, Json::Null)
+            }
+            Subject::Revision(id) => {
+                let change = index.changes.iter().find(|it| it.id == id).cloned().ok_or(refusing(format!("no revision v{} in this workspace", id)))?;
+                let (before, after) = (activity::before(&change), activity::after(&change));
+                let counts = line_counts(&index.bytes(before), &index.bytes(after));
+                let writer = cli_status::writer_words(&index, &change);
+                files.push(file_json(&change.path, before, after, counts, 1, change.external, vec![writer.clone()], Also { confidence: None, renamed_from: change.source.clone() }));
+                (
+                    "revision",
+                    format!("{} of {}", cli_status::what_words(&change), path_text(&change.path)),
+                    writer,
+                    change.time_ns,
+                    None,
+                    Json::Null,
+                    Json::Null,
+                )
+            }
+        };
+        let mut members = vec![
+            ("ref", reference(&subject)),
+            ("kind", json::text(kind)),
+            ("title", Json::Text(title)),
+            ("who", Json::Text(who)),
+            ("from", time_json(from, offset)),
+            ("to", match to {
+                Some(to) => time_json(to, offset),
+                None => Json::Null,
+            }),
+            ("confidence", confidence),
+            ("coverage", coverage),
+            ("notes", texts(&notes)),
+            ("files", json::list(files)),
+            ("results", json::list(results)),
+            ("pinned", pinned),
+        ];
+        members.extend(extra);
+        Ok(json::map(members))
+    }
+
+    /// Everything that an experiment changed since its baseline. Surveying it takes a checkpoint of
+    /// the experiment, which is deleted again.
+    fn experiment_subject(&mut self, entry: &Workspace) -> Answer {
+        if entry.parent.is_none() {
+            return Err(bad(format!("{} isn't an experiment", text::display(&entry.name))));
+        }
+        let survey = experiment::survey(entry, &[], b"review", true).map_err(refusing)?;
+        let target = client::target_of(entry);
+        experiment::forget_checkpoint(&target, survey.snapshot);
+        let mut files = Vec::new();
+        for delta in &survey.deltas {
+            let (added, removed) = experiment::counts(delta);
+            files.push(file_json(&delta.path, delta.base, delta.theirs, (added.unwrap_or(0), removed.unwrap_or(0)), 1, false, Vec::new(), NO_MORE));
+        }
+        let mut notes: Vec<String> = Vec::new();
+        if !survey.complete {
+            notes.push("a checkpoint is incomplete, so this may not be all".to_string());
+        }
+        for (path, reason) in &survey.unheld {
+            notes.push(format!("not compared: {} ({})", path_text(path), reason));
+        }
+        let (from, results) = match View::load(&target) {
+            Ok(index) => {
+                let from = entry.baseline.and_then(|id| index.checkpoint(id)).map(|it| it.time_ns).unwrap_or(0);
+                (from, index.results.iter().map(|it| result_json(it, self.offset)).collect::<Vec<Json>>())
+            }
+            Err(_) => (0, Vec::new()),
+        };
+        Ok(json::map(vec![
+            ("ref", json::text("experiment")),
+            ("kind", json::text("experiment")),
+            ("title", Json::Text(format!("Experiment {}", text::display(&entry.name)))),
+            ("who", Json::Text(String::new())),
+            ("from", time_json(from, self.offset)),
+            ("to", Json::Null),
+            // Whatever changed these files changed them in the experiment's own workspace.
+            ("confidence", json::text("confirmed")),
+            ("coverage", json::text(if survey.complete { "complete" } else { "partial" })),
+            ("notes", texts(&notes)),
+            ("files", json::list(files)),
+            ("results", json::list(results)),
+            ("pinned", Json::Null),
+        ]))
+    }
+
+    fn difference(&mut self, params: &Params) -> Answer {
+        let (target, entry) = workspace_of(params)?;
+        if params.given("from").is_some() || params.given("to").is_some() {
+            if params.given("ref").is_some() {
+                return Err(bad("diff takes ref, or from and to, not both".to_string()));
+            }
+            let path = params.need_path("path")?;
+            let (from, to) = match (params.given("from"), params.given("to")) {
+                (Some(from), Some(to)) => (from, to),
+                _ => return Err(bad("diff needs both from and to".to_string())),
+            };
+            let live = client::live(&target);
+            let index = load(&target)?;
+            let root = cli_restore::root_of(&target, live.as_ref(), &index).map_err(broke)?;
+            let (a, a_bytes) = end_of(&index, &root, &path, from)?;
+            let (b, b_bytes) = end_of(&index, &root, &path, to)?;
+            return Ok(diff_json(&path, a, &a_bytes, b, &b_bytes));
+        }
+        let word = params.need_word("ref")?;
+        let path = params.need_path("path")?;
+        let missing = |what: String| refusing(format!("{} changed no file at {}", what, path_text(&path)));
+        if word == "experiment" {
+            if entry.parent.is_none() {
+                return Err(bad(format!("{} isn't an experiment", text::display(&entry.name))));
+            }
+            let survey = experiment::survey(&entry, &[path.clone()], b"review", true).map_err(refusing)?;
+            experiment::forget_checkpoint(&target, survey.snapshot);
+            let delta = survey.deltas.iter().find(|it| it.path == path).ok_or(missing("the experiment".to_string()))?;
+            return Ok(diff_json(&path, delta.base, &delta.base_bytes, delta.theirs, &delta.theirs_bytes));
+        }
+        let subject = subject_of(&word)?;
+        let name = view::subject_name(&subject);
+        let live = client::live(&target);
+        let index = load(&target)?;
+        match subject {
+            Subject::Session(_) | Subject::Group(_) => {
+                let selection = index.select(&subject, entry.parent.is_some(), client::now_ns()).map_err(refusing)?;
+                let files = activity::files(&index.changes, &selection.members);
+                let file = files.iter().find(|it| it.path == path).ok_or(missing(name))?;
+                Ok(diff_json(&path, file.before, &index.bytes(file.before), file.after, &index.bytes(file.after)))
+            }
+            Subject::Checkpoint(_) => {
+                let root = cli_restore::root_of(&target, live.as_ref(), &index).map_err(broke)?;
+                let plan = cli_restore::plan_for(&index, &root, &target, &subject, &[path.clone()]).map_err(refusing)?;
+                let file = plan.files.iter().find(|it| it.path == path).ok_or(refusing(format!("{} is as {} holds it", path_text(&path), name)))?;
+                Ok(diff_json(&path, file.earlier, &file.earlier_bytes, file.current, &file.current_bytes))
+            }
+            Subject::Restoration(id) => {
+                let steps = index.store.restore_steps(id).map_err(|errno| broke(format!("can't read the restoration's steps: {}", crate::describe(errno))))?;
+                let step = steps.iter().find(|it| it.outcome == records::STEP_APPLIED && it.path == path).ok_or(missing(name))?;
+                Ok(diff_json(&path, step.expected, &index.bytes(step.expected), step.target, &index.bytes(step.target)))
+            }
+            Subject::Revision(id) => {
+                let change = index.changes.iter().find(|it| it.id == id && it.path == path).ok_or(missing(name))?;
+                let (before, after) = (activity::before(change), activity::after(change));
+                Ok(diff_json(&path, before, &index.bytes(before), after, &index.bytes(after)))
+            }
+        }
+    }
+
+    fn revision_json(&self, index: &View, change: &Change) -> Json {
+        let held = match change.object {
+            Some(digest) => index.store.logical_size(&digest).is_some(),
+            None => activity::after(change) == State::Absent,
+        };
+        json::map(vec![
+            ("ref", Json::Text(format!("v{}", change.id))),
+            ("path", Json::Text(path_text(&change.path))),
+            ("time", time_json(change.time_ns, self.offset)),
+            ("what", Json::Text(cli_status::what_words(change))),
+            ("bytes", maybe_int(change.object.and_then(|digest| index.store.logical_size(&digest)).map(|it| it.min(i64::MAX as u64) as i64))),
+            ("writer", Json::Text(cli_status::writer_words(index, change))),
+            ("session", maybe_text(change.session.filter(|id| index.session(*id).is_some()).map(|id| format!("s{}", id)))),
+            ("outside", Json::Bool(change.external)),
+            ("held", Json::Bool(held)),
+            ("renamed_from", maybe_text(change.source.as_ref().map(|it| path_text(it)))),
+            // For a change found outside the mount, the branch when it was found.
+            ("branch", maybe_text(change.branch.as_ref().map(|it| path_text(it)))),
+        ])
+    }
+
+    /// A file's revisions, newest first. With `follow`, a rename's arrival also brings in what was
+    /// recorded before it under the name that the file came from. The path's own revisions all stay:
+    /// a save that renames a temporary file over this one must not hide what the path held before.
+    fn history(&mut self, params: &Params) -> Answer {
+        let (target, _) = workspace_of(params)?;
+        let path = params.need_path("path")?;
+        let limit = params.count("limit", MOST)?.unwrap_or(HISTORY_LIMIT) as usize;
+        let follow = params.flag("follow")?.unwrap_or(false);
+        let index = load(&target)?;
+        let mut names: Vec<Vec<u8>> = vec![path.clone()];
+        let mut revisions: Vec<Json> = Vec::new();
+        for change in index.changes.iter().rev() {
+            if revisions.len() >= limit {
+                break;
+            }
+            if !names.contains(&change.path) {
+                continue;
+            }
+            revisions.push(self.revision_json(&index, change));
+            if let (true, Some(source)) = (follow, &change.source) {
+                // From here back, the earlier name's revisions belong to this file too.
+                if !names.contains(source) {
+                    names.push(source.clone());
+                }
+            }
+        }
+        Ok(json::map(vec![("revisions", json::list(revisions))]))
+    }
+
+    /// Each change of a session or a group, oldest first.
+    fn revisions(&mut self, params: &Params) -> Answer {
+        let (target, entry) = workspace_of(params)?;
+        let subject = subject_of(&params.need_word("ref")?)?;
+        if !matches!(subject, Subject::Session(_) | Subject::Group(_)) {
+            return Err(bad("revisions takes a session or a group, such as s4 or g120".to_string()));
+        }
+        let index = load(&target)?;
+        let selection = index.select(&subject, entry.parent.is_some(), client::now_ns()).map_err(refusing)?;
+        let revisions: Vec<Json> = selection.members.iter().map(|&at| self.revision_json(&index, &index.changes[at])).collect();
+        Ok(json::map(vec![("revisions", json::list(revisions))]))
+    }
+
+    fn check(&mut self, params: &Params) -> Answer {
+        let (target, _) = workspace_of(params)?;
+        let mode: &[u8] = if params.flag("full")?.unwrap_or(false) { b"full" } else { b"" };
+        let lines = send(&target, b"check", &[mode])?;
+        let changed = protocol::value_of(&lines, b"changed outside the mount").and_then(text::number).unwrap_or(0);
+        Ok(json::map(vec![("lines", texts(&byte_lines(&lines))), ("changed", whole(changed))]))
+    }
+
+    // Restoration.
+
+    fn preview(&mut self, params: &Params) -> Answer {
+        let planning = plan_of(params)?;
+        // A preview changes nothing, and keeps no checkpoint of an experiment.
+        if let Some((experiment, snapshot)) = &planning.experiment {
+            experiment::forget_checkpoint(experiment, *snapshot);
+        }
+        let plan = &planning.plan;
+        let files: Vec<Json> = plan
+            .files
+            .iter()
+            .map(|file| {
+                let hunks = match &planning.hunks {
+                    Some((path, hunks)) if *path == file.path => Some(hunks),
+                    _ => None,
+                };
+                planned_json(plan, file, hunks)
+            })
+            .collect();
+        Ok(json::map(vec![
+            ("token", Json::Text(cli_restore::token(plan))),
+            ("title", Json::Text(plan.title.clone())),
+            ("facts", texts(&plan.facts)),
+            ("mounted", Json::Bool(planning.live.is_some())),
+            ("files", json::list(files)),
+            ("text", Json::Text(cli_restore::preview(plan, &Style { width: 100, color: false, unicode: false }))),
+        ]))
+    }
+
+    fn apply(&mut self, params: &Params) -> Answer {
+        let token = params.need_word("token")?;
+        let mut earlier = params.paths("earlier")?;
+        earlier.extend(params.paths("theirs")?);
+        let edited = match params.given("edited") {
+            None => Vec::new(),
+            Some(Json::Map(members)) => {
+                let mut out = Vec::new();
+                for (key, value) in members {
+                    let path = match path_bytes(key) {
+                        Some(path) if !path.is_empty() => path,
+                        _ => return Err(bad("edited holds a path that isn't written as the protocol writes paths".to_string())),
+                    };
+                    match value {
+                        Json::Text(text) => out.push((path, text.as_bytes().to_vec())),
+                        _ => return Err(bad("edited maps each path to the file's text".to_string())),
+                    }
+                }
+                out
+            }
+            Some(_) => return Err(bad("edited has to be an object of paths and texts".to_string())),
+        };
+        let choices = Choices { select: params.paths("select")?, earlier, keep: params.paths("keep")?, all: false, edited };
+        let planning = plan_of(params)?;
+        let outcome = cli_restore::apply_choices(&planning.target, planning.live.as_ref(), &planning.plan, &choices, token.as_bytes());
+        // An import that went through keeps the experiment's checkpoint of what it brought over, as
+        // `amber experiment import` does.
+        let kept = matches!(&outcome, Ok(Applying::Nothing)) || matches!(&outcome, Ok(Applying::Done(done)) if done.code == 0);
+        let mut lines: Vec<String> = Vec::new();
+        if let Some((experiment, snapshot)) = &planning.experiment {
+            if kept {
+                lines.push(format!("checkpoint c{} of the experiment holds what was imported", snapshot));
+            } else {
+                experiment::forget_checkpoint(experiment, *snapshot);
+            }
+        }
+        let applied = match outcome.map_err(problem)? {
+            Applying::Stale => {
+                return Err(failing(
+                    "stale",
+                    "that token is for another preview: the files or their history changed since. Nothing was changed; ask for a new preview.".to_string(),
+                ))
+            }
+            Applying::Unmounted => return Err(not_mounted()),
+            Applying::Refused(reply, code) => return Err(exit_fail(code, &reply)),
+            Applying::Nothing => {
+                let mut all = vec!["Nothing was selected, so nothing was changed.".to_string()];
+                all.extend(lines);
+                return Ok(json::map(vec![
+                    ("restoration", Json::Null),
+                    ("checkpoint", Json::Null),
+                    ("applied", Json::Int(0)),
+                    ("total", Json::Int(0)),
+                    ("files", json::list(Vec::new())),
+                    ("lines", texts(&all)),
+                ]));
+            }
+            Applying::Done(applied) => applied,
+        };
+        let mut all: Vec<String> = applied.refused.iter().map(|(path, why)| format!("left {} alone: {}", text::display(path), why)).collect();
+        all.extend(cli_restore::applied_lines(&planning.plan, &applied));
+        all.extend(lines);
+        let files: Vec<Json> = applied
+            .files
+            .iter()
+            .map(|(path, done)| {
+                let reason = if *done {
+                    Json::Null
+                } else {
+                    match applied.refused.iter().find(|it| it.0 == *path) {
+                        Some((_, why)) => Json::Text(why.clone()),
+                        None => json::text("changed since the preview, or couldn't be written"),
+                    }
+                };
+                json::map(vec![
+                    ("path", Json::Text(path_text(path))),
+                    ("outcome", json::text(if *done { "restored" } else { "left" })),
+                    ("reason", reason),
+                ])
+            })
+            .collect();
+        Ok(json::map(vec![
+            ("restoration", Json::Text(format!("r{}", applied.restoration))),
+            ("checkpoint", maybe_text(applied.checkpoint.map(|id| format!("c{}", id)))),
+            ("applied", Json::Int(applied.files.iter().filter(|it| it.1).count() as i64)),
+            ("total", Json::Int(applied.total as i64)),
+            ("files", json::list(files)),
+            ("lines", texts(&all)),
+        ]))
+    }
+
+    fn restores_list(&mut self, params: &Params) -> Answer {
+        let (target, _) = workspace_of(params)?;
+        let index = load(&target)?;
+        let restorations: Vec<Json> = index
+            .restores
+            .iter()
+            .rev()
+            .map(|restore| {
+                json::map(vec![
+                    ("ref", Json::Text(format!("r{}", restore.id))),
+                    ("time", time_json(restore.time_ns, self.offset)),
+                    ("kind", json::text(match restore.kind {
+                        records::RESTORE_UNDO => "undo",
+                        records::RESTORE_CHECKPOINT => "checkpoint",
+                        records::RESTORE_FILE => "file",
+                        _ => "import",
+                    })),
+                    ("source", Json::Text(text::display(&restore.source))),
+                    ("state", json::text(match restore.state {
+                        records::RESTORE_FINISHED => "finished",
+                        records::RESTORE_INTERRUPTED => "interrupted",
+                        _ => "in progress",
+                    })),
+                    ("applied", whole(restore.applied)),
+                    ("steps", whole(restore.steps)),
+                    ("checkpoint", maybe_text(restore.checkpoint.map(|id| format!("c{}", id)))),
+                ])
+            })
+            .collect();
+        Ok(json::map(vec![("restorations", json::list(restorations))]))
+    }
+
+    // Checkpoints, sessions and proposals.
+
+    fn checkpoints_list(&mut self, params: &Params) -> Answer {
+        let (target, _) = workspace_of(params)?;
+        let index = load(&target)?;
+        let checkpoints: Vec<Json> = index
+            .checkpoints
+            .iter()
+            .rev()
+            .map(|it| {
+                json::map(vec![
+                    ("ref", Json::Text(format!("c{}", it.id))),
+                    ("kind", json::text(cli_status::checkpoint_kind(it.kind))),
+                    ("name", maybe_text(it.name.as_ref().map(|name| text::display(name)))),
+                    ("time", time_json(it.time_ns, self.offset)),
+                    ("files", whole(it.files)),
+                    ("complete", Json::Bool(it.complete)),
+                    ("results", json::list(index.results.iter().filter(|result| result.checkpoint == Some(it.id)).map(|result| result_json(result, self.offset)).collect())),
+                ])
+            })
+            .collect();
+        Ok(json::map(vec![("checkpoints", json::list(checkpoints))]))
+    }
+
+    fn checkpoints_create(&mut self, params: &Params) -> Answer {
+        let (target, _) = workspace_of(params)?;
+        let name = params.word("name")?.unwrap_or_default();
+        let lines = send(&target, b"checkpoint", &[b"manual", name.as_bytes(), b""])?;
+        let id = protocol::value_of(&lines, b"checkpoint").and_then(text::number).ok_or(broke("the daemon didn't name the checkpoint".to_string()))?;
+        Ok(json::map(vec![
+            ("ref", Json::Text(format!("c{}", id))),
+            ("complete", Json::Bool(protocol::value_of(&lines, b"complete") == Some(b"yes"))),
+            ("lines", texts(&byte_lines(&lines))),
+        ]))
+    }
+
+    fn checkpoint_id(params: &Params) -> Result<u64, Fail> {
+        match subject_of(&params.need_word("ref")?)? {
+            Subject::Checkpoint(id) => Ok(id),
+            _ => Err(bad("ref has to be a checkpoint, such as c7".to_string())),
+        }
+    }
+
+    fn checkpoints_rename(&mut self, params: &Params) -> Answer {
+        let (target, _) = workspace_of(params)?;
+        let id = ApiServer::checkpoint_id(params)?;
+        let name = params.word("name")?.ok_or(bad("this method needs name".to_string()))?;
+        send(&target, b"checkpoint-rename", &[id.to_string().as_bytes(), name.as_bytes()])?;
+        Ok(empty())
+    }
+
+    fn checkpoints_delete(&mut self, params: &Params) -> Answer {
+        let (target, _) = workspace_of(params)?;
+        let id = ApiServer::checkpoint_id(params)?;
+        send(&target, b"checkpoint-delete", &[id.to_string().as_bytes()])?;
+        Ok(empty())
+    }
+
+    fn moment(&self, params: &Params, key: &str, now: i64) -> Result<Option<i64>, Fail> {
+        match params.word(key)? {
+            None => Ok(None),
+            Some(word) => match when::parse(word.as_bytes(), now, self.offset) {
+                Some(ns) => Ok(Some(ns)),
+                None => Err(bad(format!("{} isn't a time: use now, -15m, @SECONDS, HH:MM or YYYY-MM-DD HH:MM", key))),
+            },
+        }
+    }
+
+    fn sessions_create(&mut self, params: &Params) -> Answer {
+        let (target, _) = workspace_of(params)?;
+        let now = client::now_ns();
+        let from = self.moment(params, "from", now)?.ok_or(bad("this method needs from".to_string()))?;
+        let to = self.moment(params, "to", now)?.unwrap_or(now);
+        let name = params.need_word("name")?;
+        if to < from {
+            return Err(refusing("a session can't end before it starts: to is before from".to_string()));
+        }
+        let process = params.word("process")?.unwrap_or_default();
+        if process.len() > 15 {
+            return Err(refusing("process is longer than a process name as procfs gives it, which is at most 15 bytes".to_string()));
+        }
+        let note = params.word("note")?.unwrap_or_default();
+        let lines = send(&target, b"session-create", &[name.as_bytes(), from.to_string().as_bytes(), to.to_string().as_bytes(), process.as_bytes(), note.as_bytes()])?;
+        let id = protocol::value_of(&lines, b"session").and_then(text::number).ok_or(broke("the daemon didn't name the session".to_string()))?;
+        Ok(json::map(vec![("ref", Json::Text(format!("s{}", id)))]))
+    }
+
+    fn session_id(params: &Params) -> Result<u64, Fail> {
+        match subject_of(&params.need_word("ref")?)? {
+            Subject::Session(id) => Ok(id),
+            Subject::Group(_) => Err(bad("an automatic group has no record to change; sessions.create makes a session over its time".to_string())),
+            _ => Err(bad("ref has to be a session, such as s4".to_string())),
+        }
+    }
+
+    fn sessions_update(&mut self, params: &Params) -> Answer {
+        let (target, _) = workspace_of(params)?;
+        let id = ApiServer::session_id(params)?.to_string();
+        let name = params.word("name")?;
+        let note = params.word("note")?;
+        let pinned = params.flag("pinned")?;
+        let end = match params.word("end")?.as_deref() {
+            None => None,
+            Some("completed") => Some("completed"),
+            Some("failed") => Some("failed"),
+            Some(_) => return Err(bad("end is completed or failed".to_string())),
+        };
+        if matches!(&name, Some(name) if name.is_empty()) {
+            return Err(bad("a session's name can't be empty".to_string()));
+        }
+        if let Some(name) = &name {
+            send(&target, b"session-edit", &[id.as_bytes(), b"name", name.as_bytes()])?;
+        }
+        if let Some(note) = &note {
+            send(&target, b"session-edit", &[id.as_bytes(), b"note", note.as_bytes()])?;
+        }
+        if let Some(pinned) = pinned {
+            send(&target, b"session-edit", &[id.as_bytes(), b"pinned", if pinned { b"1" } else { b"0" }])?;
+        }
+        if let Some(end) = end {
+            send(&target, b"session-end", &[id.as_bytes(), end.as_bytes(), b""])?;
+        }
+        Ok(empty())
+    }
+
+    fn sessions_delete(&mut self, params: &Params) -> Answer {
+        let (target, _) = workspace_of(params)?;
+        let id = ApiServer::session_id(params)?.to_string();
+        send(&target, b"session-delete", &[id.as_bytes()])?;
+        Ok(empty())
+    }
+
+    fn proposals_dismiss(&mut self, params: &Params) -> Answer {
+        let (target, _) = workspace_of(params)?;
+        let id = params.count("id", i64::MAX)?.ok_or(bad("this method needs id".to_string()))?;
+        send(&target, b"proposal-settle", &[id.to_string().as_bytes(), b"dismissed"])?;
+        Ok(empty())
+    }
+
+    /// A file written outside every workspace: what a revision left, or changes as a patch.
+    fn export(&mut self, params: &Params) -> Answer {
+        let (target, entry) = workspace_of(params)?;
+        let word = params.need_word("ref")?;
+        let to = params.need_path("to")?;
+        let format = params.word("format")?.unwrap_or("content".to_string());
+        let mut lines: Vec<String> = Vec::new();
+        let bytes = match format.as_str() {
+            "content" => {
+                let id = match subject_of(&word)? {
+                    Subject::Revision(id) => id,
+                    _ => return Err(bad("content is exported from a revision, such as v311; patch takes the rest".to_string())),
+                };
+                let index = load(&target)?;
+                let change = index.changes.iter().find(|it| it.id == id).ok_or(refusing(format!("no revision v{} in this workspace", id)))?;
+                let state = activity::after(change);
+                let bytes = match (state, index.bytes(state)) {
+                    (State::Present(_), Some(bytes)) => bytes,
+                    (State::Absent, _) => return Err(refusing(format!("v{} deleted {}; there is no content to export", id, path_text(&change.path)))),
+                    _ => return Err(refusing(format!("history no longer holds what v{} left", id))),
+                };
+                lines.push(format!("what v{} left of {}", id, path_text(&change.path)));
+                bytes
+            }
+            "patch" => {
+                // Each file: its path, and its two sides.
+                let mut sides: Vec<(Vec<u8>, State, Option<Vec<u8>>, State, Option<Vec<u8>>)> = Vec::new();
+                if word == "experiment" {
+                    if entry.parent.is_none() {
+                        return Err(bad(format!("{} isn't an experiment", text::display(&entry.name))));
+                    }
+                    let survey = experiment::survey(&entry, &[], b"export", true).map_err(refusing)?;
+                    experiment::forget_checkpoint(&target, survey.snapshot);
+                    for delta in survey.deltas {
+                        sides.push((delta.path, delta.base, delta.base_bytes, delta.theirs, delta.theirs_bytes));
+                    }
+                } else {
+                    let subject = subject_of(&word)?;
+                    let live = client::live(&target);
+                    let index = load(&target)?;
+                    match subject {
+                        Subject::Session(_) | Subject::Group(_) => {
+                            let selection = index.select(&subject, entry.parent.is_some(), client::now_ns()).map_err(refusing)?;
+                            for file in activity::files(&index.changes, &selection.members) {
+                                if !file.is_unchanged() {
+                                    sides.push((file.path.clone(), file.before, index.bytes(file.before), file.after, index.bytes(file.after)));
+                                }
+                            }
+                        }
+                        Subject::Checkpoint(_) => {
+                            let root = cli_restore::root_of(&target, live.as_ref(), &index).map_err(broke)?;
+                            let plan = cli_restore::plan_for(&index, &root, &target, &subject, &[]).map_err(refusing)?;
+                            for file in plan.files {
+                                sides.push((file.path, file.earlier, file.earlier_bytes, file.current, file.current_bytes));
+                            }
+                        }
+                        Subject::Revision(id) => {
+                            let change = index.changes.iter().find(|it| it.id == id).ok_or(refusing(format!("no revision v{} in this workspace", id)))?;
+                            let (before, after) = (activity::before(change), activity::after(change));
+                            sides.push((change.path.clone(), before, index.bytes(before), after, index.bytes(after)));
+                        }
+                        Subject::Restoration(_) => return Err(bad("a patch is of a session, a group, a checkpoint, a revision or an experiment".to_string())),
+                    }
+                }
+                sides.sort_by(|a, b| a.0.cmp(&b.0));
+                // What a patch can't carry is named first, where `git apply` passes over it.
+                let mut head: Vec<u8> = Vec::new();
+                let mut body: Vec<u8> = Vec::new();
+                let mut carried = 0;
+                for (path, before, before_bytes, after, after_bytes) in &sides {
+                    match patch_of(path, *before, before_bytes, *after, after_bytes) {
+                        Ok(patch) if patch.is_empty() => {}
+                        Ok(patch) => {
+                            carried += 1;
+                            body.extend_from_slice(&patch);
+                        }
+                        Err(why) => {
+                            head.extend_from_slice(format!("# not carried: {} ({})\n", path_text(path), why).as_bytes());
+                            lines.push(format!("not carried: {} ({})", path_text(path), why));
+                        }
+                    }
+                }
+                lines.insert(0, format!("{} {} in the patch", carried, if carried == 1 { "file" } else { "files" }));
+                head.extend_from_slice(&body);
+                head
+            }
+            _ => return Err(bad("format is content or patch".to_string())),
+        };
+        export_to(&to, &bytes)?;
+        Ok(json::map(vec![("bytes", Json::Int(bytes.len() as i64)), ("lines", texts(&lines))]))
+    }
+
+    /// The three versions that a plan weighs for one file, and what it would write.
+    fn preview_file(&mut self, params: &Params) -> Answer {
+        let path = params.need_path("path")?;
+        let token = params.need_word("token")?;
+        let planning = plan_of(params)?;
+        if token != cli_restore::token(&planning.plan) {
+            if let Some((experiment, snapshot)) = &planning.experiment {
+                experiment::forget_checkpoint(experiment, *snapshot);
+            }
+            return Err(failing("stale", "This file changed. Preview again to see its details.".to_string()));
+        }
+        let import = planning.plan.kind == records::RESTORE_IMPORT;
+        let file = match planning.plan.files.iter().find(|it| it.path == path) {
+            Some(file) => file,
+            None => {
+                if let Some((experiment, snapshot)) = &planning.experiment {
+                    experiment::forget_checkpoint(experiment, *snapshot);
+                }
+                return Err(bad(format!("{} isn't a file of this plan", path_text(&path))));
+            }
+        };
+        // What the changes left, in the history that holds it: an experiment's for an import.
+        let later_bytes = if file.later == file.current {
+            file.current_bytes.clone()
+        } else {
+            let holder = match &planning.experiment {
+                Some((experiment, _)) => View::load(experiment),
+                None => View::load(&planning.target),
+            };
+            holder.ok().and_then(|index| index.bytes(file.later))
+        };
+        if let Some((experiment, snapshot)) = &planning.experiment {
+            experiment::forget_checkpoint(experiment, *snapshot);
+        }
+        let side = |state: State, bytes: &Option<Vec<u8>>| side_json(state, bytes).0;
+        let (before, after) = if import {
+            (side(file.later, &later_bytes), side(file.earlier, &file.earlier_bytes))
+        } else {
+            (side(file.earlier, &file.earlier_bytes), side(file.later, &later_bytes))
+        };
+        let proposed = match (&file.decision, &file.merged) {
+            (Decision::Merged, Some(merged)) => side(State::Present(amber_blake3::hash(merged)), &Some(merged.clone())),
+            (Decision::Exact, _) | (Decision::Review, _) => side(file.earlier, &file.earlier_bytes),
+            (Decision::AlreadyRestored, _) => side(file.current, &file.current_bytes),
+            _ => Json::Null,
+        };
+        let texts_all = cli_restore::is_plain_text(&file.earlier_bytes) && cli_restore::is_plain_text(&file.current_bytes) && cli_restore::is_plain_text(&later_bytes);
+        let marked = if texts_all {
+            let theirs = if import { "the experiment" } else { "the earlier version" };
+            match merge::merge(
+                later_bytes.as_deref().unwrap_or(b""),
+                file.current_bytes.as_deref().unwrap_or(b""),
+                file.earlier_bytes.as_deref().unwrap_or(b""),
+                "as it is now",
+                theirs,
+            ) {
+                merge::Merged::Clean(text) => Json::Text(content_text(&text)),
+                merge::Merged::Conflicts { text, .. } => Json::Text(content_text(&text)),
+                merge::Merged::Unmergeable => Json::Null,
+            }
+        } else {
+            Json::Null
+        };
+        Ok(json::map(vec![
+            ("path", Json::Text(path_text(&file.path))),
+            ("decision", json::text(decision_word(file.decision))),
+            ("note", Json::Text(file.note.clone())),
+            ("before", before),
+            ("after", after),
+            ("current", side(file.current, &file.current_bytes)),
+            ("proposed", proposed),
+            ("marked", marked),
+            ("conflicts", Json::Int(file.conflicts as i64)),
+        ]))
+    }
+
+    /// The workspace at a glance: who wrote lately, what changed in the last day, what history
+    /// holds, and what it leaves out.
+    fn overview(&mut self, params: &Params) -> Answer {
+        let (target, entry) = workspace_of(params)?;
+        let now = client::now_ns();
+        let since = now.saturating_sub(DAY_NS);
+        let apart = entry.parent.is_some();
+        let workspace = workspace_json(&entry);
+        let live = client::live(&target);
+        let mut applications: Vec<Json> = Vec::new();
+        let mut recent = [0i64; 3];
+        let mut branches: Vec<Json> = Vec::new();
+        let (mut logical, mut physical) = (0u64, 0u64);
+        let mut root: Option<Vec<u8>> = live.as_ref().map(|it| it.mountpoint.clone()).or(Some(entry.backing.clone()));
+        match View::load(&target) {
+            Ok(index) => {
+                root = cli_restore::root_of(&target, live.as_ref(), &index).ok().or(root);
+                branches = index.branches().iter().map(|it| Json::Text(path_text(it))).collect();
+                // The index keeps an integration as connected until the next mount, so only a
+                // daemon that answers makes it so.
+                let serving = live.is_some();
+                let mut seen = crate::participants::participants(&index, &entry.name, apart, now);
+                seen.retain(|it| it.last_seen >= since);
+                seen.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
+                let mut labels: Vec<String> = Vec::new();
+                for participant in &seen {
+                    let label = participant.application_id.as_ref().map(|it| text::display(it)).unwrap_or("no writer observed".to_string());
+                    let registered = crate::participants::method_words(participant.attribution_method) == "registered integration";
+                    let connected = match participant.session_id.and_then(|id| index.session(id)).and_then(|it| it.adapter) {
+                        Some(adapter) if registered => Json::Bool(serving && index.adapters.iter().any(|it| it.id == adapter && it.connected)),
+                        _ if registered => Json::Bool(false),
+                        _ => Json::Null,
+                    };
+                    labels.push(label.clone());
+                    applications.push(json::map(vec![("label", Json::Text(label)), ("connected", connected), ("last_seen", time_json(participant.last_seen, self.offset))]));
+                }
+                for adapter in index.adapters.iter().filter(|it| it.connected && serving) {
+                    let label = text::display(&adapter.name);
+                    if !labels.contains(&label) {
+                        labels.push(label.clone());
+                        applications.push(json::map(vec![("label", Json::Text(label)), ("connected", Json::Bool(true)), ("last_seen", time_json(adapter.time_ns, self.offset))]));
+                    }
+                }
+                let members: Vec<usize> =
+                    (0..index.changes.len()).filter(|&at| index.changes[at].time_ns >= since && !view::is_first_record(&index.changes[at])).collect();
+                for file in activity::files(&index.changes, &members) {
+                    if file.is_unchanged() {
+                        continue;
+                    }
+                    match change_word(file.before, file.after) {
+                        "created" => recent[1] += 1,
+                        "deleted" => recent[2] += 1,
+                        _ => recent[0] += 1,
+                    }
+                }
+                // Every recorded version's size, and what the object store holds for them.
+                let mut sizes: std::collections::HashMap<Vec<u8>, u64> = std::collections::HashMap::new();
+                for change in &index.changes {
+                    if let Some(digest) = change.object {
+                        let size = match sizes.get(&digest.to_vec()) {
+                            Some(size) => *size,
+                            None => {
+                                let size = index.store.logical_size(&digest).unwrap_or(0);
+                                sizes.insert(digest.to_vec(), size);
+                                size
+                            }
+                        };
+                        logical = logical.saturating_add(size);
+                    }
+                }
+                physical = index.store.counts().map(|it| it[2].max(0) as u64).unwrap_or(0);
+            }
+            Err(_) if never_mounted(&target.state) => {}
+            Err(message) => return Err(broke(message)),
+        }
+        // The rules in effect: the built-in ones, editors' temp names, and `.amberignore` as it
+        // reads now. A mount reads `.amberignore` when it starts.
+        let mut exclusions: Vec<String> = amber_core::ignore::DEFAULTS
+            .split(|byte| *byte == b'\n')
+            .filter(|it| !it.is_empty())
+            .map(|it| text::display(it))
+            .collect();
+        for name in ["*.tmp", ".#*", "4913"] {
+            if !exclusions.iter().any(|it| it == name) {
+                exclusions.push(name.to_string());
+            }
+        }
+        if let Some(root) = root {
+            if let Ok(Some(file)) = client::read_file(&joined(&root, b".amberignore"), 1 << 20) {
+                for line in file.split(|byte| *byte == b'\n') {
+                    let line = trimmed(line);
+                    if !line.is_empty() && line[0] != b'#' {
+                        exclusions.push(text::display(line));
+                    }
+                }
+            }
+        }
+        Ok(json::map(vec![
+            ("workspace", workspace),
+            ("branches", json::list(branches)),
+            ("applications", json::list(applications)),
+            ("recent", json::map(vec![
+                ("since", time_json(since, self.offset)),
+                ("modified", Json::Int(recent[0])),
+                ("created", Json::Int(recent[1])),
+                ("deleted", Json::Int(recent[2])),
+            ])),
+            ("storage", json::map(vec![("logical", whole(logical)), ("physical", whole(physical))])),
+            ("exclusions", texts(&exclusions)),
+        ]))
+    }
+
+    // Experiments.
+
+    fn experiment_json(&self, entry: &Workspace) -> Json {
+        let target = client::target_of(entry);
+        let live = client::live(&target);
+        let (protection, _) = standing(&target, live.as_ref());
+        // What it changed since its baseline. Surveying takes a checkpoint, which is deleted again.
+        let changed = match experiment::survey(entry, &[], b"list", false) {
+            Ok(survey) => {
+                experiment::forget_checkpoint(&target, survey.snapshot);
+                Json::Int(survey.deltas.len() as i64)
+            }
+            Err(_) => Json::Null,
+        };
+        let (results, started) = match View::load(&target) {
+            Ok(index) => (
+                index.results.iter().map(|it| result_json(it, self.offset)).collect(),
+                entry.baseline.and_then(|id| index.checkpoint(id)).map(|it| time_json(it.time_ns, self.offset)).unwrap_or(Json::Null),
+            ),
+            Err(_) => (Vec::new(), Json::Null),
+        };
+        json::map(vec![
+            ("name", Json::Text(text::display(&entry.name))),
+            ("dir", Json::Text(path_text(&entry.backing))),
+            ("mountpoint", Json::Text(path_text(&entry.mountpoint))),
+            ("mounted", Json::Bool(client::mountpoint_of(&entry.state).is_some())),
+            ("protection", json::text(protection_word(protection))),
+            ("application", maybe_text(entry.application.as_ref().map(|it| text::display(it)))),
+            ("started", started),
+            ("changed", changed),
+            ("results", json::list(results)),
+        ])
+    }
+
+    fn experiments_list(&mut self, params: &Params) -> Answer {
+        let (_, main) = workspace_of(params)?;
+        let all = client::workspaces().map_err(broke)?;
+        let experiments: Vec<Json> = all.iter().filter(|it| it.parent.as_ref() == Some(&main.name)).map(|it| self.experiment_json(it)).collect();
+        Ok(json::map(vec![("experiments", json::list(experiments))]))
+    }
+
+    fn experiments_new(&mut self, params: &Params) -> Answer {
+        let (_, main) = workspace_of(params)?;
+        let name = params.need_word("name")?;
+        let mut args: Vec<Vec<u8>> = vec![b"new".to_vec(), name.as_bytes().to_vec(), b"--workspace".to_vec(), main.name.clone()];
+        if let Some(dir) = params.path("dir")? {
+            args.push(b"--dir".to_vec());
+            args.push(dir);
+        }
+        if let Some(mountpoint) = params.path("mountpoint")? {
+            args.push(b"--mountpoint".to_vec());
+            args.push(mountpoint);
+        }
+        if let Some(from) = params.word("from")? {
+            if experiment::checkpoint_named(from.as_bytes()).is_none() {
+                return Err(bad("from takes a checkpoint of the workspace, such as c7".to_string()));
+            }
+            args.push(b"--from".to_vec());
+            args.push(from.into_bytes());
+        }
+        if params.flag("overlay")?.unwrap_or(false) {
+            args.push(b"--overlay".to_vec());
+        }
+        if let Some(application) = params.word("application")? {
+            args.push(b"--application".to_vec());
+            args.push(application.into_bytes());
+        }
+        let done = command(b"experiment", args)?;
+        if done.code != 0 {
+            return Err(refusing(done.reason()));
+        }
+        let all = client::workspaces().map_err(broke)?;
+        let entry = registry::find(&all, name.as_bytes()).ok_or(broke("the experiment isn't in the registry after making it".to_string()))?;
+        Ok(json::map(vec![("experiment", self.experiment_json(entry)), ("lines", texts(&done.all_lines()))]))
+    }
+
+    fn experiments_compare(&mut self, params: &Params) -> Answer {
+        let (_, main) = workspace_of(params)?;
+        let names: Vec<Vec<u8>> = match params.words("names")? {
+            Some(names) => names.into_iter().map(|it| it.into_bytes()).collect(),
+            None => client::workspaces().map_err(broke)?.into_iter().filter(|it| it.parent.as_ref() == Some(&main.name)).map(|it| it.name).collect(),
+        };
+        let mut columns = Vec::new();
+        let mut rows: Vec<(&str, Vec<Json>)> = vec![("of", Vec::new()), ("files", Vec::new()), ("lines", Vec::new()), ("tests", Vec::new()), ("benchmarks", Vec::new())];
+        // For each path, what each experiment did to it.
+        let mut touched: Vec<(Vec<u8>, Vec<String>)> = Vec::new();
+        for (at, name) in names.iter().enumerate() {
+            let (entry, parent) = experiment::experiment_named(name).map_err(bad)?;
+            let survey = experiment::survey(&entry, &[], b"compare", true).map_err(refusing)?;
+            experiment::forget_checkpoint(&client::target_of(&entry), survey.snapshot);
+            columns.push(Json::Text(text::display(&entry.name)));
+            let (mut added, mut removed) = (0, 0);
+            for delta in &survey.deltas {
+                let (plus, minus) = experiment::counts(delta);
+                added += plus.unwrap_or(0);
+                removed += minus.unwrap_or(0);
+                let tag = experiment::tag_of(delta).to_string();
+                match touched.iter_mut().find(|it| it.0 == delta.path) {
+                    Some(found) => found.1[at] = tag,
+                    None => {
+                        let mut cells = vec![String::new(); names.len()];
+                        cells[at] = tag;
+                        touched.push((delta.path.clone(), cells));
+                    }
+                }
+            }
+            let cells = [
+                text::display(&parent.name),
+                format!("{}{}", survey.deltas.len(), if survey.complete { "" } else { "+" }),
+                format!("+{} -{}", added, removed),
+                survey.tests.clone().unwrap_or("none reported".to_string()),
+                if survey.benchmarks.is_empty() { "none reported".to_string() } else { survey.benchmarks.join(", ") },
+            ];
+            for (row, cell) in rows.iter_mut().zip(cells.iter()) {
+                row.1.push(Json::Text(cell.clone()));
+            }
+        }
+        touched.sort_by(|a, b| a.0.cmp(&b.0));
+        let rows: Vec<Json> = rows.into_iter().map(|(label, cells)| json::map(vec![("label", json::text(label)), ("cells", json::list(cells))])).collect();
+        let files: Vec<Json> =
+            touched.iter().map(|(path, cells)| json::map(vec![("path", Json::Text(path_text(path))), ("cells", texts(cells))])).collect();
+        Ok(json::map(vec![("columns", json::list(columns)), ("rows", json::list(rows)), ("files", json::list(files))]))
+    }
+
+    fn experiments_discard(&mut self, params: &Params) -> Answer {
+        let (_, parent) = workspace_of(params)?;
+        let name = params.need_word("name")?;
+        let done = command(b"experiment", vec![b"discard".to_vec(), name.into_bytes(), b"--workspace".to_vec(), parent.name])?;
+        if done.code != 0 {
+            return Err(refusing(done.reason()));
+        }
+        Ok(json::map(vec![("lines", texts(&done.all_lines()))]))
+    }
+
+    // Coverage and privacy.
+
+    fn coverage(&mut self, params: &Params) -> Answer {
+        let (target, _) = workspace_of(params)?;
+        let (seen, _) = cli_restore::coverage_of(&target);
+        let places: Vec<Json> = seen
+            .iter()
+            .map(|it| {
+                let mut notes: Vec<String> = Vec::new();
+                let after = it.after.trim_start();
+                if !after.is_empty() {
+                    notes.push(after.to_string());
+                }
+                notes.extend(it.notes.iter().cloned());
+                json::map(vec![("place", Json::Text(it.place.clone())), ("sight", json::text(cli_restore::sight_words(it.sight))), ("notes", texts(&notes))])
+            })
+            .collect();
+        Ok(json::map(vec![("places", json::list(places))]))
+    }
+
+    fn privacy(&mut self, params: &Params) -> Answer {
+        let (target, entry) = workspace_of(params)?;
+        let index = load(&target)?;
+        let counts = index.store.counts().map_err(|errno| broke(format!("can't read amber.db: {}", crate::describe(errno))))?;
+        let task_text = index.store.keeps_task_text();
+        drop(index);
+        let done = command(b"privacy", vec![b"--workspace".to_vec(), entry.name.clone()])?;
+        Ok(json::map(vec![
+            ("revisions", Json::Int(counts[0])),
+            ("objects", Json::Int(counts[1])),
+            ("bytes", Json::Int(counts[2])),
+            ("state", Json::Text(path_text(&target.state))),
+            ("history_hidden", Json::Bool(entry.hide_history)),
+            ("task_text", Json::Bool(task_text)),
+            ("lines", texts(&done.out)),
+        ]))
+    }
+
+    fn privacy_set(&mut self, params: &Params) -> Answer {
+        let (target, _) = workspace_of(params)?;
+        let on = params.flag("task_text")?.ok_or(bad("this method needs task_text".to_string()))?;
+        send(&target, b"setting", &[b"task-text", if on { b"on" } else { b"off" }])?;
+        Ok(empty())
+    }
+
+    fn forget_preview(&mut self, params: &Params) -> Answer {
+        let (target, _) = workspace_of(params)?;
+        let path = params.need_path("path")?;
+        let lines = send(&target, b"forget-preview", &[&path])?;
+        let value = |key: &[u8]| whole(protocol::value_of(&lines, key).and_then(text::number).unwrap_or(0));
+        let token = protocol::value_of(&lines, b"token").ok_or(broke("missing forget token".to_string()))?;
+        let notes = vec!["The current revision and objects held by other files stay. This cannot be undone.".to_string()];
+        Ok(json::map(vec![("revisions", value(b"revisions")), ("checkpoints", value(b"checkpoints")),
+            ("token", Json::Text(text::display(token))), ("lines", texts(&notes))]))
+    }
+
+    fn forget(&mut self, params: &Params) -> Answer {
+        let (target, _) = workspace_of(params)?;
+        let path = params.need_path("path")?;
+        let token = params.need_word("token")?;
+        let lines = send(&target, b"forget", &[path.as_slice(), token.as_bytes()])?;
+        let value = |key: &[u8]| whole(protocol::value_of(&lines, key).and_then(text::number).unwrap_or(0));
+        Ok(json::map(vec![("revisions", value(b"revisions removed")), ("objects", value(b"objects removed")), ("bytes", value(b"bytes removed"))]))
+    }
+
+    fn integrations_list(&mut self, params: &Params) -> Answer {
+        let (target, _) = workspace_of(params)?;
+        let serving = client::live(&target).is_some();
+        let index = load(&target)?;
+        let integrations: Vec<Json> = index
+            .adapters
+            .iter()
+            .map(|it| {
+                let capabilities: Vec<Json> =
+                    it.capabilities.split(|byte| *byte == b' ' || *byte == b',').filter(|word| !word.is_empty()).map(|word| Json::Text(text::display(word))).collect();
+                json::map(vec![
+                    ("id", whole(it.id)),
+                    ("name", Json::Text(text::display(&it.name))),
+                    ("capabilities", json::list(capabilities)),
+                    // The index keeps it as connected until the next mount: only a daemon that answers makes it so.
+                    ("connected", Json::Bool(it.connected && serving)),
+                    ("verified", Json::Bool(it.verified)),
+                ])
+            })
+            .collect();
+        let apart = target.entry.as_ref().map(|it| it.parent.is_some()).unwrap_or(false);
+        let workspace = target.name.clone().unwrap_or(target.state.clone());
+        let offset = self.offset;
+        let participants: Vec<Json> = crate::participants::participants(&index, &workspace, apart, client::now_ns())
+            .iter()
+            .map(|it| {
+                let processes: Vec<Json> = it
+                    .process_observations
+                    .iter()
+                    .map(|seen| Json::Text(format!(
+                        "{} ({})",
+                        seen.comm.as_ref().map(|comm| text::display(comm)).unwrap_or("unnamed".to_string()),
+                        crate::participants::instance_words(seen.pid, seen.start)
+                    )))
+                    .collect();
+                json::map(vec![
+                    ("id", Json::Text(it.participant_id.map(|id| format!("p{}", id)).unwrap_or(text::display(&it.key)))),
+                    // A label: a profile's name, an integration's name or a process name.
+                    ("label", Json::Text(it.application_id.as_ref().map(|name| text::display(name)).unwrap_or("no writer observed".to_string()))),
+                    ("kind", Json::Text(it.application_type.as_ref().map(|kind| text::display(kind)).unwrap_or_default())),
+                    ("method", Json::Text(crate::participants::method_words(it.attribution_method).to_string())),
+                    ("confidence", Json::Text(confidence_word(it.attribution_confidence).to_string())),
+                    ("processes", json::list(processes)),
+                    ("first_seen", time_json(it.first_seen, offset)),
+                    ("last_seen", time_json(it.last_seen, offset)),
+                    ("sessions", json::list(it.session_id.iter().map(|id| Json::Text(format!("s{}", id))).collect())),
+                    ("revisions", whole(it.revisions.len() as u64)),
+                    ("notes", texts(&it.notes)),
+                ])
+            })
+            .collect();
+        Ok(json::map(vec![("integrations", json::list(integrations)), ("participants", json::list(participants))]))
+    }
+}
+
+/// Writes one message as one line, whole. `false` if the client no longer reads.
+fn send_line(message: &Json) -> bool {
+    let mut line = json::write(message).into_bytes();
+    line.push(b'\n');
+    crate::adapter::write_all(1, &line)
+}
+
+fn too_long() -> Json {
+    failure(Json::Null, failing("parse", format!("the line is longer than {} MiB", MAX_LINE >> 20)))
+}
+
+fn serve(args: &[Vec<u8>]) -> u8 {
+    let args = match Args::parse(args, &[], &[]) {
+        Ok(args) if args.positional.is_empty() && args.flags.iter().all(|it| it.0 == b"--utc-offset") => args,
+        Ok(_) => {
+            eprintln!("amber: client takes only --utc-offset +HH:MM\nusage:\n{}", USAGE);
+            return 2;
+        }
+        Err(message) => {
+            eprintln!("amber: {}\nusage:\n{}", message, USAGE);
+            return 2;
+        }
+    };
+    let offset = match args.offset() {
+        Ok(offset) => offset,
+        Err(message) => {
+            eprintln!("amber: {}\nusage:\n{}", message, USAGE);
+            return 2;
+        }
+    };
+    let mut server = ApiServer { offset, greeted: false };
+    // The bytes of a line that hasn't ended yet. A line past the limit is answered once and then
+    // skipped to its end.
+    let mut pending: Vec<u8> = Vec::new();
+    let mut skipping = false;
+    let mut chunk = vec![0u8; 64 << 10];
+    let mut code = 0;
+    'reading: loop {
+        let count = match sys::read(0, &mut chunk) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(sys::EINTR) => continue,
+            Err(sys::EAGAIN) => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            }
+            Err(_) => {
+                code = 1;
+                break;
+            }
+        };
+        let mut rest = &chunk[..count];
+        while let Some(at) = rest.iter().position(|byte| *byte == b'\n') {
+            let head = &rest[..at];
+            rest = &rest[at + 1..];
+            if skipping {
+                skipping = false;
+                continue;
+            }
+            let mut line = std::mem::replace(&mut pending, Vec::new());
+            line.extend_from_slice(head);
+            let answer = if line.len() > MAX_LINE { Some(too_long()) } else { server.answer_line(&line) };
+            if let Some(answer) = answer {
+                if !send_line(&answer) {
+                    code = 1;
+                    break 'reading;
+                }
+            }
+        }
+        if !skipping {
+            pending.extend_from_slice(rest);
+            if pending.len() > MAX_LINE {
+                pending = Vec::new();
+                skipping = true;
+                if !send_line(&too_long()) {
+                    code = 1;
+                    break;
+                }
+            }
+        }
+    }
+    // A last line that the client didn't end is still a request.
+    if code == 0 && !skipping && !pending.is_empty() {
+        if let Some(answer) = server.answer_line(&pending) {
+            send_line(&answer);
+        }
+    }
+    code
+}

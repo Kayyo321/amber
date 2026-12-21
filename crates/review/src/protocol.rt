@@ -1,0 +1,278 @@
+//! The second form of a control request, for everything that the first three requests don't cover.
+//! A client sends a header line, `amber2 N VERB WORD...`, and then N more lines of words. Each word
+//! is escaped with `text::escape`, so a word can hold any bytes and a line break only ends a line.
+//! The daemon answers as before: lines, then `end N`.
+//!
+//! The protocol is versioned by its first word. A daemon that doesn't know a verb says so and
+//! changes nothing, so a newer client fails cleanly against an older daemon.
+
+#![dialect(Rust)]
+
+use amber_plan::integration::Capability;
+
+use crate::activity::State;
+use crate::text;
+
+pub const MAGIC: &[u8] = b"amber2";
+
+/// The longest line, with its newline.
+pub const MAX_LINE: usize = 64 << 10;
+
+/// The most lines after the header.
+pub const MAX_LINES: usize = 100_000;
+
+#[derive(Clone)]
+pub struct Command {
+    pub verb: Vec<u8>,
+    pub words: Vec<Vec<u8>>,
+    pub lines: Vec<Vec<Vec<u8>>>,
+}
+
+impl Command {
+    pub fn new(verb: &[u8], words: &[&[u8]]) -> Command {
+        Command { verb: verb.to_vec(), words: words.iter().map(|word| word.to_vec()).collect(), lines: Vec::new() }
+    }
+
+    /// The word at `index`, or nothing if the command has fewer.
+    pub fn word(&self, index: usize) -> Option<&[u8]> {
+        self.words.get(index).map(|word| word.as_slice())
+    }
+}
+
+/// Whether `verb` is lowercase letters, digits and hyphens, and not empty.
+pub fn valid_verb(verb: &[u8]) -> bool {
+    !verb.is_empty() && verb.len() <= 32 && verb.iter().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+}
+
+fn push_words(out: &mut Vec<u8>, words: &[Vec<u8>]) {
+    for (index, word) in words.iter().enumerate() {
+        if index > 0 {
+            out.push(b' ');
+        }
+        out.extend_from_slice(&text::escape(word));
+    }
+}
+
+/// The request's bytes, or nothing if a line would be too long or there are too many lines.
+pub fn encode(command: &Command) -> Option<Vec<u8>> {
+    if !valid_verb(&command.verb) || command.lines.len() > MAX_LINES {
+        return None;
+    }
+    let mut out = MAGIC.to_vec();
+    out.push(b' ');
+    out.extend_from_slice(command.lines.len().to_string().as_bytes());
+    out.push(b' ');
+    out.extend_from_slice(&command.verb);
+    if !command.words.is_empty() {
+        out.push(b' ');
+        push_words(&mut out, &command.words);
+    }
+    out.push(b'\n');
+    if out.len() > MAX_LINE {
+        return None;
+    }
+    for line in &command.lines {
+        if line.is_empty() {
+            return None;
+        }
+        let start = out.len();
+        push_words(&mut out, line);
+        out.push(b'\n');
+        if out.len() - start > MAX_LINE {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Whether a first line begins a request of this form.
+pub fn is_header(line: &[u8]) -> bool {
+    line.len() > MAGIC.len() && &line[..MAGIC.len()] == MAGIC && line[MAGIC.len()] == b' '
+}
+
+fn trimmed(line: &[u8]) -> &[u8] {
+    match line.last() {
+        Some(b'\n') => &line[..line.len() - 1],
+        _ => line,
+    }
+}
+
+/// A line's words, unescaped. Nothing if a word isn't a valid escape or the line is empty.
+pub fn parse_line(line: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let line = trimmed(line);
+    if line.is_empty() || line.len() >= MAX_LINE {
+        return None;
+    }
+    let mut words = Vec::new();
+    for word in line.split(|byte| *byte == b' ') {
+        words.push(text::unescape(word)?);
+    }
+    Some(words)
+}
+
+/// The header's line count and the command without its lines.
+pub fn parse_header(line: &[u8]) -> Option<(usize, Command)> {
+    let line = trimmed(line);
+    if line.len() >= MAX_LINE {
+        return None;
+    }
+    let mut parts = line.split(|byte| *byte == b' ');
+    if parts.next()? != MAGIC {
+        return None;
+    }
+    let count = text::number(parts.next()?)?;
+    if count > MAX_LINES as u64 {
+        return None;
+    }
+    let verb = parts.next()?;
+    if !valid_verb(verb) {
+        return None;
+    }
+    let mut words = Vec::new();
+    for word in parts {
+        words.push(text::unescape(word)?);
+    }
+    Some((count as usize, Command { verb: verb.to_vec(), words, lines: Vec::new() }))
+}
+
+/// A whole request, as `encode` writes it.
+pub fn parse(bytes: &[u8]) -> Option<Command> {
+    if bytes.last() != Some(&b'\n') {
+        return None;
+    }
+    let mut lines = bytes[..bytes.len() - 1].split(|byte| *byte == b'\n');
+    let (count, mut command) = parse_header(lines.next()?)?;
+    for _ in 0..count {
+        command.lines.push(parse_line(lines.next()?)?);
+    }
+    if lines.next().is_some() { None } else { Some(command) }
+}
+
+/// A file state as a word: `absent`, `unknown` or 64 hex digits.
+pub fn state_word(state: State) -> Vec<u8> {
+    match state {
+        State::Absent => b"absent".to_vec(),
+        State::Unknown => b"unknown".to_vec(),
+        State::Present(digest) => text::hex(&digest),
+    }
+}
+
+pub fn parse_state(word: &[u8]) -> Option<State> {
+    match word {
+        b"absent" => Some(State::Absent),
+        b"unknown" => Some(State::Unknown),
+        _ => text::digest(word).map(State::Present),
+    }
+}
+
+/// The capability that an integration declares by `name`, as the adapter protocol spells it.
+pub fn capability(name: &[u8]) -> Option<Capability> {
+    Some(match name {
+        b"application.register" => Capability::ApplicationRegister,
+        b"application.disconnect" => Capability::ApplicationDisconnect,
+        b"workspace.attach" => Capability::WorkspaceAttach,
+        b"workspace.detach" => Capability::WorkspaceDetach,
+        b"task.started" => Capability::TaskStarted,
+        b"task.completed" => Capability::TaskCompleted,
+        b"task.failed" => Capability::TaskFailed,
+        b"participant.register" => Capability::ParticipantRegister,
+        b"participant.unregister" => Capability::ParticipantUnregister,
+        b"checkpoint.request" => Capability::CheckpointRequest,
+        b"revision.list" => Capability::RevisionList,
+        b"session.diff" => Capability::SessionDiff,
+        b"test.result" => Capability::TestResult,
+        b"benchmark.result" => Capability::BenchmarkResult,
+        b"restore.preview" => Capability::RestorePreview,
+        b"restore.propose" => Capability::RestorePropose,
+        b"restore.apply" => Capability::RestoreApply,
+        _ => return None,
+    })
+}
+
+/// Whether a comma-separated list of capability names declares `name`.
+pub fn declares(list: &[u8], name: &[u8]) -> bool {
+    list.split(|byte| *byte == b',').any(|it| it == name)
+}
+
+/// The value of the first `key: value` line in a reply.
+pub fn value_of<'a>(lines: &'a [Vec<u8>], key: &[u8]) -> Option<&'a [u8]> {
+    for line in lines {
+        if line.len() >= key.len() + 2 && &line[..key.len()] == key && &line[key.len()..key.len() + 2] == b": " {
+            return Some(&line[key.len() + 2..]);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Command {
+        let mut command = Command::new(b"restore-begin", &[b"1", b"s4", b"", b"two words\nand a line"]);
+        command.lines.push(vec![b"src/a b.rt".to_vec(), b"absent".to_vec(), vec![0xab; 3]]);
+        command.lines.push(vec![b"%n".to_vec(), b"\xff\x00".to_vec()]);
+        command
+    }
+
+    #[test]
+    fn round_trips() {
+        let command = sample();
+        let bytes = encode(&command).unwrap();
+        assert!(is_header(&bytes));
+        assert!(bytes.iter().filter(|byte| **byte == b'\n').count() == 3);
+        let back = parse(&bytes).unwrap();
+        assert!(back.verb == command.verb && back.words == command.words && back.lines == command.lines);
+        let bare = Command::new(b"status", &[]);
+        let back = parse(&encode(&bare).unwrap()).unwrap();
+        assert!(back.verb == b"status" && back.words.is_empty() && back.lines.is_empty());
+    }
+
+    #[test]
+    fn refuses_malformed_requests() {
+        assert!(parse(b"amber2 0 status").is_none());
+        assert!(parse(b"amber3 0 status\n").is_none());
+        assert!(parse(b"amber2 1 status\n").is_none());
+        assert!(parse(b"amber2 0 status\nextra\n").is_none());
+        assert!(parse(b"amber2 0 Status\n").is_none());
+        assert!(parse(b"amber2 0 \n").is_none());
+        assert!(parse(b"amber2 x status\n").is_none());
+        assert!(parse(b"amber2 0 status %zz\n").is_none());
+        assert!(parse(b"amber2 1 status\n\n").is_none());
+        assert!(parse(b"amber2 100001 status\n").is_none());
+        assert!(!is_header(b"amber2\n") && !is_header(b"status\n") && !is_header(b"amber20 0 x\n"));
+        let mut long = Command::new(b"x", &[]);
+        long.words.push(vec![b'a'; MAX_LINE]);
+        assert!(encode(&long).is_none());
+        let mut empty_line = Command::new(b"x", &[]);
+        empty_line.lines.push(Vec::new());
+        assert!(encode(&empty_line).is_none());
+        assert!(encode(&Command::new(b"Bad Verb", &[])).is_none());
+    }
+
+    #[test]
+    fn states_are_words() {
+        for state in [State::Absent, State::Unknown, State::Present([7u8; 32])] {
+            assert!(parse_state(&state_word(state)) == Some(state));
+        }
+        assert!(parse_state(b"present").is_none() && parse_state(b"").is_none());
+        assert!(parse_state(&[b'a'; 63]).is_none());
+    }
+
+    #[test]
+    fn names_capabilities() {
+        assert!(matches!(capability(b"restore.apply"), Some(Capability::RestoreApply)));
+        assert!(matches!(capability(b"task.started"), Some(Capability::TaskStarted)));
+        assert!(capability(b"restore").is_none() && capability(b"").is_none());
+        assert!(declares(b"task.started,test.result", b"test.result"));
+        assert!(!declares(b"task.started,test.result", b"test") && !declares(b"", b"test.result"));
+    }
+
+    #[test]
+    fn finds_reply_values() {
+        let lines = vec![b"restore: 12".to_vec(), b"checkpoint: 3".to_vec(), b"restore".to_vec()];
+        assert!(value_of(&lines, b"restore") == Some(&b"12"[..]));
+        assert!(value_of(&lines, b"checkpoint") == Some(&b"3"[..]));
+        assert!(value_of(&lines, b"check").is_none());
+    }
+}

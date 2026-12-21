@@ -1,0 +1,20 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# Amber's terminal views and the JSON of its stdio protocols. Pure code in Rattle's Rust dialect with
+# checked indexing: no system calls. Escaping and widths come from amber_review, and the protection
+# status that a view shows from the proved function of amber_plan.
+rattle_library(
+    name = "amber_term",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/core:amber_core",
+        "//crates/plan:amber_plan",
+        "//crates/review:amber_review",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "amber_term_test",
+    crate = ":amber_term",
+)

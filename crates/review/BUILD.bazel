@@ -1,0 +1,20 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# What Amber's interface shows and exchanges: activity grouping, per-file plans, diff and three-way
+# merge, the workspace registry, the client protocol and the terminal views. Pure code in Rattle's Rust
+# dialect with checked indexing: no system calls. Decisions about attribution and restoration are made
+# by the proved functions of amber_plan.
+rattle_library(
+    name = "amber_review",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/core:amber_core",
+        "//crates/plan:amber_plan",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "amber_review_test",
+    crate = ":amber_review",
+)

@@ -1,0 +1,289 @@
+//! Times that a person types and reads. Amber stores UTC nanoseconds. Rattle's std has no time zone
+//! database, so a clock time is UTC unless the user gives an offset, and every view says which it used.
+
+#![dialect(Rust)]
+
+use amber_core::timefmt;
+
+const SECOND: i64 = 1_000_000_000;
+const DAY_SECONDS: i64 = 86_400;
+
+/// Days from 1970-01-01 to a date, by Howard Hinnant's `days_from_civil`.
+pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month as i64 - 3 } else { month as i64 + 9 };
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 { 29 } else { 28 }
+        }
+    }
+}
+
+fn digits(bytes: &[u8]) -> Option<i64> {
+    if bytes.is_empty() || bytes.len() > 9 {
+        return None;
+    }
+    let mut value: i64 = 0;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value * 10 + (byte - b'0') as i64;
+    }
+    Some(value)
+}
+
+/// A UTC offset in seconds, from `Z`, `+HH:MM`, `-HH:MM`, `+HHMM` or `+HH`.
+pub fn parse_offset(text: &[u8]) -> Option<i64> {
+    if text == b"Z" || text == b"z" || text == b"UTC" {
+        return Some(0);
+    }
+    let sign = match text.first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let rest = &text[1..];
+    let (hours, minutes) = match rest.len() {
+        2 => (digits(rest)?, 0),
+        4 => (digits(&rest[..2])?, digits(&rest[2..])?),
+        5 if rest[2] == b':' => (digits(&rest[..2])?, digits(&rest[3..])?),
+        _ => return None,
+    };
+    if hours > 14 || minutes > 59 {
+        return None;
+    }
+    Some(sign * (hours * 3600 + minutes * 60))
+}
+
+/// A clock time as seconds of its day: `HH:MM` or `HH:MM:SS`.
+fn parse_clock(text: &[u8]) -> Option<i64> {
+    let parts: Vec<&[u8]> = text.split(|byte| *byte == b':').collect();
+    if parts.len() < 2 || parts.len() > 3 || parts.iter().any(|part| part.len() != 2) {
+        return None;
+    }
+    let hours = digits(parts[0])?;
+    let minutes = digits(parts[1])?;
+    let seconds = if parts.len() == 3 { digits(parts[2])? } else { 0 };
+    if hours > 23 || minutes > 59 || seconds > 59 {
+        return None;
+    }
+    Some(hours * 3600 + minutes * 60 + seconds)
+}
+
+/// A date as days since 1970: `YYYY-MM-DD`.
+fn parse_date(text: &[u8]) -> Option<i64> {
+    let parts: Vec<&[u8]> = text.split(|byte| *byte == b'-').collect();
+    if parts.len() != 3 || parts[0].len() != 4 || parts[1].len() != 2 || parts[2].len() != 2 {
+        return None;
+    }
+    let year = digits(parts[0])?;
+    let month = digits(parts[1])? as u32;
+    let day = digits(parts[2])? as u32;
+    if month < 1 || month > 12 || day < 1 || day > days_in_month(year, month) {
+        return None;
+    }
+    Some(days_from_civil(year, month, day))
+}
+
+/// Where a trailing offset starts in a date and time, if it has one.
+fn offset_start(text: &[u8]) -> Option<usize> {
+    if matches!(text.last(), Some(b'Z') | Some(b'z')) {
+        return Some(text.len() - 1);
+    }
+    // A sign after the time part. The date's own `-` signs come before the `T` or the space.
+    let time_at = text.iter().position(|byte| *byte == b'T' || *byte == b' ')?;
+    text[time_at..].iter().position(|byte| *byte == b'+' || *byte == b'-').map(|at| time_at + at)
+}
+
+/// The time that `text` names, in UTC nanoseconds. `now_ns` is the present, and `offset` is the
+/// offset from UTC, in seconds, of a time that carries none. The forms are:
+///
+/// - `now`, and `-90s`, `-15m`, `-2h` or `-1d` for that long ago
+/// - `@SECONDS`, Unix time
+/// - `HH:MM` or `HH:MM:SS`, today in the given offset
+/// - `YYYY-MM-DD`, the start of that day in the given offset
+/// - `YYYY-MM-DDTHH:MM[:SS]`, with a space in place of the `T` if you like, and optionally `Z` or
+///   `+HH:MM`
+pub fn parse(text: &[u8], now_ns: i64, offset: i64) -> Option<i64> {
+    if text == b"now" {
+        return Some(now_ns);
+    }
+    if let Some(rest) = text.strip_prefix(b"@") {
+        let seconds = digits(rest).or_else(|| if rest.len() <= 11 { crate::text::signed(rest) } else { None })?;
+        return seconds.checked_mul(SECOND);
+    }
+    if text.first() == Some(&b'-') && text.len() >= 3 {
+        let unit = match text[text.len() - 1] {
+            b's' => 1,
+            b'm' => 60,
+            b'h' => 3600,
+            b'd' => DAY_SECONDS,
+            _ => return None,
+        };
+        let count = digits(&text[1..text.len() - 1])?;
+        return now_ns.checked_sub(count.checked_mul(unit)?.checked_mul(SECOND)?);
+    }
+    if let Some(of_day) = parse_clock(text) {
+        let local_now = now_ns.div_euclid(SECOND) + offset;
+        let day = local_now.div_euclid(DAY_SECONDS);
+        return (day * DAY_SECONDS + of_day - offset).checked_mul(SECOND);
+    }
+    if let Some(days) = parse_date(text) {
+        return (days * DAY_SECONDS - offset).checked_mul(SECOND);
+    }
+    let (stamp, offset) = match offset_start(text) {
+        Some(at) => (&text[..at], parse_offset(&text[at..])?),
+        None => (text, offset),
+    };
+    let at = stamp.iter().position(|byte| *byte == b'T' || *byte == b' ')?;
+    let days = parse_date(&stamp[..at])?;
+    let of_day = parse_clock(&stamp[at + 1..])?;
+    (days * DAY_SECONDS + of_day - offset).checked_mul(SECOND)
+}
+
+fn two(out: &mut String, value: u32) {
+    if value < 10 {
+        out.push('0');
+    }
+    out.push_str(&value.to_string());
+}
+
+/// `HH:MM` of a time, in the given offset.
+pub fn clock(ns: i64, offset: i64) -> String {
+    let it = timefmt::civil(ns.saturating_add(offset.saturating_mul(SECOND)));
+    let mut out = String::new();
+    two(&mut out, it.hour);
+    out.push(':');
+    two(&mut out, it.minute);
+    out
+}
+
+/// `YYYY-MM-DD` of a time, in the given offset.
+pub fn date(ns: i64, offset: i64) -> String {
+    let it = timefmt::civil(ns.saturating_add(offset.saturating_mul(SECOND)));
+    let mut out = it.year.to_string();
+    out.push('-');
+    two(&mut out, it.month);
+    out.push('-');
+    two(&mut out, it.day);
+    out
+}
+
+/// The offset's name: `UTC`, or `UTC+01:00`.
+pub fn zone(offset: i64) -> String {
+    if offset == 0 {
+        return "UTC".to_string();
+    }
+    let mut out = String::from(if offset < 0 { "UTC-" } else { "UTC+" });
+    let minutes = offset.abs() / 60;
+    two(&mut out, (minutes / 60) as u32);
+    out.push(':');
+    two(&mut out, (minutes % 60) as u32);
+    out
+}
+
+/// A length of time, for a person: `45s`, `12m`, `3h 05m` or `2d 4h`.
+pub fn span(ns: i64) -> String {
+    let seconds = if ns < 0 { 0 } else { ns / SECOND };
+    if seconds < 60 {
+        format!("{}s", seconds)
+    } else if seconds < 3600 {
+        format!("{}m", seconds / 60)
+    } else if seconds < DAY_SECONDS {
+        let mut out = format!("{}h ", seconds / 3600);
+        two(&mut out, (seconds % 3600 / 60) as u32);
+        out.push('m');
+        out
+    } else {
+        format!("{}d {}h", seconds / DAY_SECONDS, seconds % DAY_SECONDS / 3600)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 2026-12-20T14:30:05Z
+    const NOW: i64 = 1_797_777_005 * SECOND;
+
+    #[test]
+    fn counts_days() {
+        assert!(days_from_civil(1970, 1, 1) == 0);
+        assert!(days_from_civil(1969, 12, 31) == -1);
+        assert!(days_from_civil(2000, 3, 1) == 11_017);
+        assert!(days_from_civil(2024, 2, 29) == 19_782);
+        // It is the inverse of the calendar that the history views use.
+        for days in [-100_000i64, -1, 0, 59, 60, 19_782, 20_000, 100_000] {
+            let it = timefmt::civil(days * DAY_SECONDS * SECOND);
+            assert!(days_from_civil(it.year, it.month, it.day) == days);
+        }
+    }
+
+    #[test]
+    fn reads_clock_times_in_the_given_offset() {
+        assert!(parse(b"14:00", NOW, 0) == Some(NOW - (30 * 60 + 5) * SECOND));
+        assert!(parse(b"14:30:05", NOW, 0) == Some(NOW));
+        // 14:00 at UTC+01:00 is 13:00 UTC.
+        assert!(parse(b"14:00", NOW, 3600) == Some(NOW - (3600 + 30 * 60 + 5) * SECOND));
+        // Near midnight, today is the offset's today: at UTC-10:00 it is still the 20th at 04:30.
+        assert!(date(parse(b"23:00", NOW, -36_000).unwrap(), -36_000) == "2026-12-20");
+        assert!(date(parse(b"01:00", NOW, 36_000).unwrap(), 36_000) == "2026-12-21");
+    }
+
+    #[test]
+    fn reads_dates_and_stamps() {
+        assert!(parse(b"2026-12-20", NOW, 0) == Some(days_from_civil(2026, 12, 20) * DAY_SECONDS * SECOND));
+        assert!(parse(b"2026-12-20T14:30:05Z", NOW, 7200) == Some(NOW));
+        assert!(parse(b"2026-12-20 14:30:05", NOW, 0) == Some(NOW));
+        assert!(parse(b"2026-12-20T15:30:05+01:00", NOW, 0) == Some(NOW));
+        assert!(parse(b"2026-12-20T09:00:05-05:30", NOW, 0) == Some(NOW));
+        assert!(parse(b"2026-12-20T14:30", NOW, 0) == Some(NOW - 5 * SECOND));
+        assert!(parse(b"@1797777005", NOW, 0) == Some(NOW));
+        assert!(parse(b"@-1", NOW, 0) == Some(-SECOND));
+        assert!(parse(b"now", NOW, 0) == Some(NOW));
+        assert!(parse(b"-15m", NOW, 0) == Some(NOW - 900 * SECOND));
+        assert!(parse(b"-2h", NOW, 0) == Some(NOW - 7200 * SECOND));
+        assert!(parse(b"-1d", NOW, 0) == Some(NOW - DAY_SECONDS * SECOND));
+    }
+
+    #[test]
+    fn refuses_what_is_not_a_time() {
+        for text in [
+            &b""[..], b"14", b"24:00", b"14:60", b"14:00:60", b"1:00", b"2026-13-01", b"2026-02-30", b"2025-02-29", b"2026-12-20T",
+            b"2026-12-20T25:00", b"2026-12-20T14:00+25:00", b"2026-12-20T14:00+0", b"yesterday", b"-m", b"-5x", b"@", b"@x",
+            b"@99999999999999999999",
+        ] {
+            assert!(parse(text, NOW, 0).is_none());
+        }
+        assert!(parse(b"2024-02-29", NOW, 0).is_some());
+    }
+
+    #[test]
+    fn reads_offsets() {
+        assert!(parse_offset(b"Z") == Some(0) && parse_offset(b"+01:00") == Some(3600) && parse_offset(b"-0530") == Some(-19_800));
+        assert!(parse_offset(b"+14") == Some(50_400));
+        assert!(parse_offset(b"+15:00").is_none() && parse_offset(b"01:00").is_none() && parse_offset(b"+1").is_none());
+        assert!(zone(0) == "UTC" && zone(3600) == "UTC+01:00" && zone(-19_800) == "UTC-05:30");
+    }
+
+    #[test]
+    fn writes_times() {
+        assert!(clock(NOW, 0) == "14:30" && clock(NOW, 3600) == "15:30");
+        assert!(date(NOW, 0) == "2026-12-20" && date(NOW, 36_000) == "2026-12-21");
+        assert!(span(45 * SECOND) == "45s" && span(12 * 60 * SECOND) == "12m");
+        assert!(span((3 * 3600 + 5 * 60) * SECOND) == "3h 05m");
+        assert!(span((2 * DAY_SECONDS + 4 * 3600) * SECOND) == "2d 4h");
+        assert!(span(-5) == "0s");
+    }
+}

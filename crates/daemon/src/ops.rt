@@ -1,0 +1,891 @@
+//! What a control command does. A mounted daemon runs these between two FUSE requests; with no
+//! mount, the command runs the ones that need no daemon itself, under the state lock. Either way
+//! one process changes the index at a time.
+//!
+//! Three kinds of command: those that only change records (`on_store`), those that also read the
+//! backing tree (`on_site`), and those that need the mount (`on_mount`): registrations, whose
+//! processes the daemon ties writers to, and restorations, whose steps the daemon guards.
+
+#![dialect(Rust)]
+
+use amber_core::{names, procfs};
+use amber_plan::integration::{self, Capability};
+use amber_plan::restore as planner;
+use amber_review::activity::State;
+use amber_review::protocol::{self, Command};
+use amber_review::text;
+
+use crate::backend::Backing;
+use crate::capture::Capture;
+use crate::fs::{Fs, Guard, Restoring};
+use crate::reconcile;
+use crate::records::{self, Adapter, Outcome, Session};
+use crate::store::{self, Revision, Store};
+use crate::sys;
+
+/// The exit status of a restoration that was refused because a file no longer holds what its
+/// preview showed.
+pub const STALE: u8 = 5;
+
+/// The exit status of a command that needs a mounted workspace and found none.
+pub const UNMOUNTED: u8 = 6;
+
+/// The most steps in one restoration.
+pub const MAX_STEPS: usize = 20_000;
+
+/// The process that sent a command.
+#[derive(Clone, Copy)]
+pub struct Peer {
+    pub pid: u32,
+    /// Its start time, if procfs still showed it.
+    pub start: Option<u64>,
+    /// The registered session that it, or an ancestor of it, belongs to.
+    pub session: Option<u64>,
+}
+
+pub type Reply = (Vec<String>, u8);
+
+fn refuse(message: &str) -> Reply {
+    (vec![format!("amber: {}", message)], 1)
+}
+
+fn failed(what: &str, errno: i32) -> Reply {
+    (vec![format!("amber: can't {}: {}", what, crate::describe(errno))], 1)
+}
+
+fn done(lines: Vec<String>) -> Reply {
+    (lines, 0)
+}
+
+fn id_of(word: Option<&[u8]>) -> Option<u64> {
+    text::number(word?)
+}
+
+/// A word that may be left empty.
+fn optional(word: Option<&[u8]>) -> Option<Vec<u8>> {
+    match word {
+        Some(word) if !word.is_empty() => Some(word.to_vec()),
+        _ => None,
+    }
+}
+
+fn time_of(word: Option<&[u8]>) -> Option<i64> {
+    text::signed(word?)
+}
+
+/// The connected adapter that holds `token`, if it may use `capability`.
+fn adapter_for(store: &Store, token: &[u8], capability: Capability, name: &[u8]) -> Result<Adapter, Reply> {
+    let adapters = store.adapters().map_err(|errno| failed("read the integrations", errno))?;
+    let adapter = match adapters.into_iter().find(|it| !token.is_empty() && it.token == token) {
+        Some(adapter) => adapter,
+        None => return Err(refuse("no integration is registered with that token")),
+    };
+    if !integration::serves(capability, adapter.connected, protocol::declares(&adapter.capabilities, name)) {
+        return Err(refuse(&format!(
+            "the integration {} is disconnected, or didn't declare {}",
+            text::display(&adapter.name),
+            String::from_utf8_lossy(name)
+        )));
+    }
+    Ok(adapter)
+}
+
+/// Commands that change records only.
+pub fn on_store(store: &mut Store, command: &Command) -> Option<Reply> {
+    if store.need_current().is_err() {
+        return Some(refuse("the state directory has an older format; mount it once to upgrade it"));
+    }
+    Some(match command.verb.as_slice() {
+        b"session-create" => session_create(store, command),
+        b"session-end" => session_end(store, command),
+        b"session-edit" => session_edit(store, command),
+        b"session-delete" => match id_of(command.word(0)) {
+            Some(id) => match store.forget_session(id) {
+                Ok(true) => done(vec![format!("deleted: s{}", id)]),
+                Ok(false) => refuse("no such session"),
+                Err(errno) => failed("delete the session", errno),
+            },
+            None => refuse("session-delete needs a session"),
+        },
+        b"result" => result(store, command),
+        b"checkpoint-rename" => match id_of(command.word(0)) {
+            Some(id) => match store.rename_checkpoint(id, optional(command.word(1)).as_deref()) {
+                Ok(true) => done(vec![format!("renamed: c{}", id)]),
+                Ok(false) => refuse("no such checkpoint"),
+                Err(errno) => failed("rename the checkpoint", errno),
+            },
+            None => refuse("checkpoint-rename needs a checkpoint"),
+        },
+        b"checkpoint-delete" => match id_of(command.word(0)) {
+            Some(id) => match store.delete_checkpoint(id) {
+                Ok(true) => done(vec![format!("deleted: c{}", id)]),
+                Ok(false) => refuse("no such checkpoint"),
+                Err(errno) => failed("delete the checkpoint", errno),
+            },
+            None => refuse("checkpoint-delete needs a checkpoint"),
+        },
+        b"proposal" => proposal(store, command),
+        // `setting task-text on|off`: whether the text that integrations send is stored.
+        b"setting" => match (command.word(0), command.word(1)) {
+            (Some(b"task-text"), Some(value)) if value == b"on" || value == b"off" => match store.set_task_text(value == b"on") {
+                Ok(()) => done(vec![format!("task-text: {}", String::from_utf8_lossy(value))]),
+                Err(errno) => failed("store the setting", errno),
+            },
+            _ => refuse("the setting is task-text, on or off"),
+        },
+        b"proposal-settle" => {
+            let state = match command.word(1) {
+                Some(b"dismissed") => records::PROPOSAL_DISMISSED,
+                Some(b"applied") => records::PROPOSAL_APPLIED,
+                _ => return Some(refuse("proposal-settle needs dismissed or applied")),
+            };
+            match id_of(command.word(0)).map(|id| store.settle_proposal(id, state)) {
+                Some(Ok(true)) => done(vec!["settled".to_string()]),
+                Some(Ok(false)) => refuse("no such open proposal"),
+                Some(Err(errno)) => failed("settle the proposal", errno),
+                None => refuse("proposal-settle needs a proposal"),
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// With no daemon, no integration is connected and no process is tied to a session, whatever the
+/// index still says: a daemon that was killed left them open. The caller holds the state lock.
+pub fn settle_offline(store: &mut Store) -> Result<(), String> {
+    store
+        .disconnect_adapters(None)
+        .and_then(|()| store.abandon_sessions(None))
+        .map_err(|errno| format!("can't close the integrations that the last mount left open: {}", crate::describe(errno)))
+}
+
+fn forgot(result: Result<(Vec<u64>, u64, u64), i32>) -> Reply {
+    match result {
+        Ok((revisions, objects, bytes)) => {
+            done(vec![format!("revisions removed: {}", revisions.len()), format!("objects removed: {}", objects), format!("bytes removed: {}", bytes)])
+        }
+        Err(errno) => failed("remove the history", errno),
+    }
+}
+
+/// `session-create NAME FROM TO COMM NOTE`: a session over a time window. TO, COMM and NOTE may be
+/// empty. It claims nothing about who made the changes in it.
+fn session_create(store: &mut Store, command: &Command) -> Reply {
+    let name = match optional(command.word(0)) {
+        Some(name) if name.len() <= 200 => name,
+        _ => return refuse("a session needs a name of at most 200 bytes"),
+    };
+    let from_ns = match time_of(command.word(1)) {
+        Some(it) => it,
+        None => return refuse("a session needs a start time"),
+    };
+    let to_ns = match optional(command.word(2)) {
+        Some(word) => match text::signed(&word) {
+            Some(it) if it >= from_ns => Some(it),
+            _ => return refuse("a session can't end before it starts"),
+        },
+        None => None,
+    };
+    let session = Session {
+        id: 0,
+        kind: records::SESSION_WINDOW,
+        name,
+        from_ns,
+        to_ns,
+        comm: optional(command.word(3)),
+        adapter: None,
+        pid: None,
+        start: None,
+        verified: false,
+        connected: false,
+        task: None,
+        note: optional(command.word(4)),
+        pinned: false,
+        outcome: None,
+        created_ns: 0,
+    };
+    match store.create_session(&session) {
+        Ok(id) => done(vec![format!("session: {}", id)]),
+        Err(errno) => failed("record the session", errno),
+    }
+}
+
+/// `session-end ID OUTCOME TOKEN`: OUTCOME is `completed`, `failed` or empty. With a token, the
+/// session has to be that integration's.
+fn session_end(store: &mut Store, command: &Command) -> Reply {
+    let mut session = match id_of(command.word(0)).map(|id| store.session(id)) {
+        Some(Ok(Some(session))) => session,
+        Some(Ok(None)) => return refuse("no such session"),
+        Some(Err(errno)) => return failed("read the session", errno),
+        None => return refuse("session-end needs a session"),
+    };
+    let outcome = match command.word(1) {
+        Some(b"failed") => records::OUTCOME_FAILED,
+        Some(b"completed") | Some(b"") | None => records::OUTCOME_COMPLETED,
+        _ => return refuse("a session ends as completed or failed"),
+    };
+    if let Some(token) = optional(command.word(2)) {
+        let (capability, name): (Capability, &[u8]) =
+            if outcome == records::OUTCOME_FAILED { (Capability::TaskFailed, b"task.failed") } else { (Capability::TaskCompleted, b"task.completed") };
+        match adapter_for(store, &token, capability, name) {
+            Ok(adapter) if session.adapter == Some(adapter.id) => {}
+            Ok(_) => return refuse("that session belongs to another integration"),
+            Err(reply) => return reply,
+        }
+    }
+    if session.to_ns.is_some() && session.kind == records::SESSION_REGISTERED {
+        return refuse("that session has already ended");
+    }
+    if session.to_ns.is_none() {
+        session.to_ns = Some(store::now_ns().max(session.from_ns));
+    }
+    session.outcome = Some(outcome);
+    match store.update_session(&session) {
+        Ok(_) => done(vec![format!("ended: s{}", session.id)]),
+        Err(errno) => failed("end the session", errno),
+    }
+}
+
+/// `session-edit ID FIELD VALUE`. A registered session's window and process aren't editable: its
+/// revisions are those that the daemon tied to it.
+fn session_edit(store: &mut Store, command: &Command) -> Reply {
+    let mut session = match id_of(command.word(0)).map(|id| store.session(id)) {
+        Some(Ok(Some(session))) => session,
+        Some(Ok(None)) => return refuse("no such session"),
+        Some(Err(errno)) => return failed("read the session", errno),
+        None => return refuse("session-edit needs a session"),
+    };
+    let value = command.word(2).unwrap_or(b"");
+    let window = session.kind == records::SESSION_WINDOW;
+    match command.word(1) {
+        Some(b"name") if !value.is_empty() && value.len() <= 200 => session.name = value.to_vec(),
+        Some(b"note") => session.note = optional(Some(value)),
+        Some(b"task") => session.task = optional(Some(value)),
+        Some(b"pinned") if value == b"1" || value == b"0" => session.pinned = value == b"1",
+        Some(b"from") if window => match text::signed(value) {
+            Some(it) if session.to_ns.map(|to| it <= to).unwrap_or(true) => session.from_ns = it,
+            _ => return refuse("a session can't start after it ends"),
+        },
+        Some(b"to") if window => match text::signed(value) {
+            Some(it) if it >= session.from_ns => session.to_ns = Some(it),
+            _ => return refuse("a session can't end before it starts"),
+        },
+        Some(b"comm") if window => session.comm = optional(Some(value)),
+        Some(b"from") | Some(b"to") | Some(b"comm") => {
+            return refuse("only a session over a time window has an editable window; this one's changes are those tied to it")
+        }
+        _ => return refuse("session-edit changes name, note, task, pinned, from, to or comm"),
+    }
+    match store.update_session(&session) {
+        Ok(_) => done(vec![format!("changed: s{}", session.id)]),
+        Err(errno) => failed("change the session", errno),
+    }
+}
+
+/// `result KIND PASSED NAME VALUE SUMMARY SESSION CHECKPOINT TOKEN`: KIND is `tests` or `benchmark`,
+/// PASSED is `pass`, `fail` or empty. Everything after it may be empty.
+fn result(store: &mut Store, command: &Command) -> Reply {
+    let (kind, capability, name): (i64, Capability, &[u8]) = match command.word(0) {
+        Some(b"tests") => (records::RESULT_TESTS, Capability::TestResult, b"test.result"),
+        Some(b"benchmark") => (records::RESULT_BENCHMARK, Capability::BenchmarkResult, b"benchmark.result"),
+        _ => return refuse("a result is of tests or of a benchmark"),
+    };
+    let passed = match command.word(1) {
+        Some(b"pass") => Some(true),
+        Some(b"fail") => Some(false),
+        Some(b"") | None => None,
+        _ => return refuse("a result passes, fails, or says neither"),
+    };
+    let adapter = match optional(command.word(7)) {
+        Some(token) => match adapter_for(store, &token, capability, name) {
+            Ok(adapter) => Some(adapter.id),
+            Err(reply) => return reply,
+        },
+        None => None,
+    };
+    let session = match optional(command.word(5)) {
+        Some(word) => match text::number(&word).map(|id| store.session(id)) {
+            Some(Ok(Some(session))) => Some(session.id),
+            _ => return refuse("no such session"),
+        },
+        None => None,
+    };
+    let checkpoint = match optional(command.word(6)) {
+        Some(word) => match text::number(&word).map(|id| store.checkpoint(id)) {
+            Some(Ok(Some(checkpoint))) => Some(checkpoint.id),
+            _ => return refuse("no such checkpoint"),
+        },
+        None => None,
+    };
+    let keep = adapter.is_none() || store.keeps_task_text();
+    let outcome = Outcome {
+        id: 0,
+        kind,
+        time_ns: 0,
+        passed,
+        name: optional(command.word(2)).filter(|_| keep),
+        value: optional(command.word(3)),
+        summary: optional(command.word(4)).filter(|_| keep),
+        session,
+        adapter,
+        checkpoint,
+    };
+    match store.add_result(&outcome) {
+        Ok(id) => done(vec![format!("result: {}", id)]),
+        Err(errno) => failed("record the result", errno),
+    }
+}
+
+/// `proposal TARGET NOTE TOKEN`: someone proposes a restoration of TARGET, a session, a group or a
+/// checkpoint. Nothing changes until the user reviews and applies it at Amber's own interface.
+fn proposal(store: &mut Store, command: &Command) -> Reply {
+    let target = match optional(command.word(0)) {
+        Some(target) if target.len() <= 200 => target,
+        _ => return refuse("a proposal names what to restore"),
+    };
+    let (proposer, adapter) = match optional(command.word(2)) {
+        Some(token) => match adapter_for(store, &token, Capability::RestorePropose, b"restore.propose") {
+            Ok(adapter) => (records::PROPOSER_ADAPTER, Some(adapter.id)),
+            Err(reply) => return reply,
+        },
+        None => (records::PROPOSER_TOOL, None),
+    };
+    let note = optional(command.word(1)).filter(|_| store.keeps_task_text());
+    match store.add_proposal(proposer, adapter, &target, note.as_deref()) {
+        Ok(id) => done(vec![format!("proposal: {}", id)]),
+        Err(errno) => failed("record the proposal", errno),
+    }
+}
+
+/// Validate under the same coordinator that removes the rows. Preview never publishes an object.
+fn check_forget<B: Backing>(capture: &Capture, root: u32, busy: &[Vec<u8>], command: &Command) -> Result<Vec<u8>, Reply> {
+    let path = command.word(0).unwrap_or(b"");
+    if shape_of(path) != (true, false) {
+        return Err(refuse("forget needs a relative file path"));
+    }
+    if busy.iter().any(|it| it == path) || capture.check_open().is_err() {
+        return Err(refuse("a writer is open or capture is suspended"));
+    }
+    let live = match B::open_beneath(root, path, sys::O_RDONLY | sys::O_NOFOLLOW | sys::O_NONBLOCK, 0) {
+        Err(sys::ENOENT) | Err(sys::ENOTDIR) => State::Absent,
+        Err(_) => State::Unknown,
+        Ok(fd) => {
+            let handle = crate::fs::Fd::<B>::new(fd);
+            match B::fstat(handle.0) {
+                Ok(stat) if stat.mode & sys::S_IFMT == sys::S_IFREG && stat.nlink == 1 => {
+                    let bytes = B::read_all(fd, store::MAX_CAPTURE).map_err(|errno| failed("read the current file", errno))?;
+                    let after = B::fstat(fd).map_err(|errno| failed("check the current file", errno))?;
+                    if !reconcile::stable(&stat, &after) {
+                        return Err(refuse("file changed while reading it"));
+                    }
+                    State::Present(amber_blake3::hash(&bytes))
+                }
+                _ => State::Unknown,
+            }
+        }
+    };
+    let (revisions, checkpoints, token) = capture.store.forget_plan(path, live).map_err(|message| refuse(&message))?;
+    if command.verb == b"forget-preview" {
+        return Err(done(vec![format!("revisions: {}", revisions), format!("checkpoints: {}", checkpoints),
+            format!("token: {}", String::from_utf8_lossy(&token))]));
+    }
+    if command.word(1) != Some(token.as_slice()) {
+        return Err((vec!["amber: history changed; preview forget again".to_string()], STALE));
+    }
+    Ok(path.to_vec())
+}
+
+/// Commands that read the backing tree below `root_fd`. `busy` lists the files that a writer has
+/// open through the mount. Returns the revisions that the command committed, for the history views.
+pub fn on_site<B: Backing>(capture: &mut Capture, root_fd: u32, busy: &[Vec<u8>], command: &Command) -> Option<(Reply, Vec<Revision>)> {
+    let is_busy = |path: &[u8]| busy.iter().any(|it| it.as_slice() == path);
+    match command.verb.as_slice() {
+        b"forget-preview" | b"forget" => {
+            let answer = match check_forget::<B>(capture, root_fd, busy, command) {
+                Err(reply) => reply,
+                Ok(path) => {
+                    let forgotten = capture.store.forget_path(&path, &[]);
+                    let _ = capture.store.replay_deletions();
+                    forgot(forgotten)
+                }
+            };
+            Some((answer, Vec::new()))
+        }
+        // `check MODE`: MODE is `full` to read every file, whatever its size and time say.
+        b"check" => {
+            let full = command.word(0) == Some(b"full");
+            Some(match reconcile::run::<B>(capture, root_fd, full, false, &is_busy) {
+                Ok((report, committed)) => (done(report.lines()), committed),
+                Err((errno, committed)) => (failed("compare the backing directory with the index", errno), committed),
+            })
+        }
+        // `checkpoint KIND NAME TOKEN`: KIND is `manual`, `baseline`, `tests` or `requested`.
+        b"checkpoint" => {
+            let kind = match command.word(0) {
+                Some(b"manual") => records::CHECKPOINT_MANUAL,
+                Some(b"baseline") => records::CHECKPOINT_BASELINE,
+                Some(b"tests") => records::CHECKPOINT_TESTS_PASSED,
+                Some(b"requested") => records::CHECKPOINT_REQUESTED,
+                _ => return Some((refuse("a checkpoint is manual, baseline, tests or requested"), Vec::new())),
+            };
+            if let Some(token) = optional(command.word(2)) {
+                if let Err(reply) = adapter_for(&capture.store, &token, Capability::CheckpointRequest, b"checkpoint.request") {
+                    return Some((reply, Vec::new()));
+                }
+            }
+            let name = optional(command.word(1)).filter(|_| optional(command.word(2)).is_none() || capture.store.keeps_task_text());
+            if name.as_ref().map(|it| it.len() > 200).unwrap_or(false) {
+                return Some((refuse("a checkpoint's name is at most 200 bytes"), Vec::new()));
+            }
+            let (report, committed) = match reconcile::run::<B>(capture, root_fd, false, true, &is_busy) {
+                Ok(it) => it,
+                Err((errno, committed)) => return Some((failed("record the files for the checkpoint", errno), committed)),
+            };
+            let complete = report.open == 0 && report.uncovered.is_empty();
+            let id = match capture.store.create_checkpoint(kind, name.as_deref(), complete, false, &report.held, &report.uncovered) {
+                Ok(id) => id,
+                Err(errno) => return Some((failed("record the checkpoint", errno), committed)),
+            };
+            let mut lines = vec![format!("checkpoint: {}", id), format!("complete: {}", if complete { "yes" } else { "no" })];
+            if report.open > 0 {
+                lines.push(format!("  {} files are open for writing, and are not held", report.open));
+            }
+            lines.extend(report.lines());
+            Some((done(lines), committed))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `path` is a relative path of valid names, and whether its first name is the reserved one.
+fn shape_of(path: &[u8]) -> (bool, bool) {
+    if path.is_empty() || path.len() >= 4096 {
+        return (false, false);
+    }
+    let mut parts = path.split(|byte| *byte == b'/');
+    let first = parts.next().unwrap_or(b"");
+    let relative = names::is_valid_name(first) && parts.all(names::is_valid_name);
+    (relative, first == names::RESERVED)
+}
+
+/// The directory part of a path, with its slash, or nothing for a name at the top.
+fn directory_of(path: &[u8]) -> &[u8] {
+    match path.iter().rposition(|byte| *byte == b'/') {
+        Some(at) => &path[..at + 1],
+        None => b"",
+    }
+}
+
+/// The name that step `index` of restoration `id` stages its bytes under, next to `path`. The
+/// name ends in `.tmp`, which is never tracked, so the rename onto `path` is an atomic save.
+pub fn staged_name(nonce: &[u8], index: usize, path: &[u8]) -> Vec<u8> {
+    let mut name = directory_of(path).to_vec();
+    name.extend_from_slice(format!(".amber-restore-{}-{}.tmp", String::from_utf8_lossy(nonce), index).as_bytes());
+    name
+}
+
+/// Removes what a restoration's command staged and never renamed into place: the command was
+/// killed, or its step was refused. The backing directory keeps none of Amber's files.
+pub fn sweep_staged<B: Backing>(store: &Store, root_fd: u32, id: u64) {
+    let steps = match store.restore_steps(id) {
+        Ok(steps) => steps,
+        Err(_) => return,
+    };
+    for step in steps.iter().filter(|step| step.outcome != records::STEP_APPLIED && step.target != State::Absent) {
+        let (staged, dev, ino) = match store.stage(id, step.step) {
+            Some(it) => it,
+            None => continue,
+        };
+        let (dir, name): (&[u8], &[u8]) = match staged.iter().rposition(|byte| *byte == b'/') {
+            Some(at) => (&staged[..at], &staged[at + 1..]),
+            None => (b".", &staged),
+        };
+        if let Ok(fd) = B::open_beneath(root_fd, dir, sys::O_PATH | sys::O_DIRECTORY, 0) {
+            if let Ok(stat) = B::stat_at(fd, name) {
+                if stat.dev == dev && stat.ino == ino && stat.nlink == 1 && stat.mode & sys::S_IFMT == sys::S_IFREG {
+                    let _ = B::unlink_at(fd, name, false);
+                }
+            }
+            B::close(fd);
+        }
+    }
+}
+
+/// What the file at `path` holds now. Its bytes become an object, so a checkpoint can hold them.
+fn current_state<B: Backing>(capture: &mut Capture, root_fd: u32, path: &[u8]) -> Result<State, i32> {
+    let fd = match B::open_beneath(root_fd, path, sys::O_PATH | sys::O_NOFOLLOW, 0) {
+        Ok(fd) => fd,
+        Err(sys::ENOENT) | Err(sys::ENOTDIR) => return Ok(State::Absent),
+        Err(errno) => return Err(errno),
+    };
+    let stat = B::fstat(fd);
+    B::close(fd);
+    let stat = stat?;
+    if stat.mode & sys::S_IFMT != sys::S_IFREG || stat.nlink != 1 {
+        return Err(sys::EINVAL);
+    }
+    let (published, _, _) = capture.publish_path::<B>(root_fd, path)?;
+    capture.store.insert_object(&published)?;
+    Ok(State::Present(published.digest))
+}
+
+/// Whether the process `pid` that started at `start` is still running.
+fn is_alive(pid: u32, start: Option<u64>) -> bool {
+    match (crate::capture::start_of(pid), start) {
+        (Some(now), Some(then)) => now == then,
+        _ => false,
+    }
+}
+
+/// Commands on a mounted workspace. `peer` is the process that sent the command.
+pub fn on_mount<B: Backing>(fs: &mut Fs<B>, command: &Command, peer: Option<Peer>) -> Reply {
+    match command.verb.as_slice() {
+        // Like a restoration, these are the user's to ask for, not an agent's: a process that a
+        // registered session is tied to can't remove or rewrite what history says.
+        b"forget" | b"setting" | b"session-delete" | b"session-edit" | b"session-create" | b"checkpoint-delete" | b"checkpoint-rename"
+        | b"proposal-settle" | b"stop"
+            if matches!(peer, Some(Peer { session: Some(_), .. })) =>
+        {
+            refuse("a process in a registered session can't do that; it is the user's to ask for")
+        }
+        // An integration ends its own sessions, with its token.
+        b"session-end" if matches!(peer, Some(Peer { session: Some(_), .. })) && optional(command.word(2)).is_none() => {
+            refuse("a process in a registered session ends a session with its integration's token")
+        }
+        b"forget" => match check_forget::<B>(&fs.capture, fs.root_fd, &fs.writer_paths(), command) {
+            Ok(path) => forgot(fs.forget_history(&path)),
+            Err(reply) => reply,
+        },
+        // After `amber unmount` detached the mount: end, unless something still has a file open
+        // through a copy of the mount in another mount namespace.
+        b"stop" => {
+            fs.capture_pending("a file's pending changes couldn't be recorded before the daemon ended");
+            let (files, dirs, past) = fs.open_handles();
+            if files.len() as u64 + dirs + past > 0 {
+                let mut lines = vec![format!("open: {} files, {} directories, {} history files", files.len(), dirs, past)];
+                for path in files.iter().take(20) {
+                    lines.push(format!("  open: {}", crate::show(path)));
+                }
+                (lines, amber_core::control::BUSY)
+            } else {
+                fs.stopping = true;
+                done(Vec::new())
+            }
+        }
+        b"adapter-register" => adapter_register(fs, command, peer),
+        b"adapter-disconnect" => {
+            let token = command.word(0).unwrap_or(b"");
+            let adapter = match adapter_for(&fs.capture.store, token, Capability::ApplicationDisconnect, b"application.disconnect") {
+                Ok(adapter) => adapter,
+                // An integration may always leave, whatever it declared.
+                Err(_) => match fs.capture.store.adapters().ok().and_then(|all| all.into_iter().find(|it| !token.is_empty() && it.token == token)) {
+                    Some(adapter) => adapter,
+                    None => return refuse("no integration is registered with that token"),
+                },
+            };
+            let ended = fs.capture.store.abandon_sessions(Some(adapter.id)).and_then(|()| fs.capture.store.disconnect_adapters(Some(adapter.id)));
+            fs.capture.refresh_registrations();
+            match ended {
+                Ok(()) => done(vec![format!("disconnected: {}", adapter.id)]),
+                Err(errno) => failed("disconnect the integration", errno),
+            }
+        }
+        b"session-register" => session_register(fs, command, peer),
+        b"restore-begin" => restore_begin(fs, command, peer),
+        b"restore-end" => restore_end(fs, command),
+        _ => {
+            // Bring the index up to what open files hold before anything reads it.
+            if matches!(command.verb.as_slice(), b"check" | b"checkpoint") {
+                fs.capture_pending("a file's pending changes couldn't be recorded before a checkpoint");
+            }
+            let busy = fs.writer_paths();
+            if let Some((reply, committed)) = on_site::<B>(&mut fs.capture, fs.root_fd, &busy, command) {
+                fs.add_history(&committed);
+                return reply;
+            }
+            match on_store(&mut fs.capture.store, command) {
+                Some(reply) => {
+                    if command.verb.starts_with(b"session-") {
+                        fs.capture.refresh_registrations();
+                    }
+                    reply
+                }
+                None => (vec![format!("amber: this daemon doesn't know the request {}", text::display(&command.verb))], 2),
+            }
+        }
+    }
+}
+
+/// `adapter-register NAME CAPABILITIES`: an integration introduces itself. CAPABILITIES is a
+/// comma-separated list. The reply carries a token, which the integration sends with what it
+/// reports later. The kernel says which process connected; the name is only a label.
+fn adapter_register<B: Backing>(fs: &mut Fs<B>, command: &Command, peer: Option<Peer>) -> Reply {
+    let name = match optional(command.word(0)) {
+        Some(name) if name.len() <= 100 => name,
+        _ => return refuse("an integration needs a name of at most 100 bytes"),
+    };
+    let mut declared: Vec<&[u8]> = Vec::new();
+    for word in command.word(1).unwrap_or(b"").split(|byte| *byte == b',') {
+        if word.is_empty() {
+            continue;
+        }
+        match protocol::capability(word) {
+            // No integration applies a restoration, whatever it declares.
+            Some(Capability::RestoreApply) => return refuse("restore.apply isn't a capability that an integration can have"),
+            Some(_) => declared.push(word),
+            None => return refuse(&format!("unknown capability {}", text::display(word))),
+        }
+    }
+    let mut random = [0u8; 16];
+    if let Err(errno) = sys::random(&mut random) {
+        return failed("make a token", errno);
+    }
+    let token = text::hex(&random);
+    let adapter = Adapter {
+        id: 0,
+        name: if fs.capture.store.keeps_task_text() { name } else { b"integration".to_vec() },
+        capabilities: declared.join(&b","[..]),
+        token: token.clone(),
+        pid: peer.map(|it| it.pid),
+        start: peer.and_then(|it| it.start),
+        verified: peer.map(|it| it.start.is_some()).unwrap_or(false),
+        connected: true,
+        time_ns: 0,
+    };
+    match fs.capture.store.register_adapter(&adapter) {
+        Ok(id) => done(vec![format!("adapter: {}", id), format!("token: {}", String::from_utf8_lossy(&token))]),
+        Err(errno) => failed("record the integration", errno),
+    }
+}
+
+/// `session-register TOKEN NAME TASK PID`: an integration says that the process PID, and what it
+/// starts, does one task. PID may be empty, for the integration's own process. From here until
+/// the session ends, the daemon ties each change by that process tree to the session.
+fn session_register<B: Backing>(fs: &mut Fs<B>, command: &Command, peer: Option<Peer>) -> Reply {
+    let adapter = match adapter_for(&fs.capture.store, command.word(0).unwrap_or(b""), Capability::TaskStarted, b"task.started") {
+        Ok(adapter) => adapter,
+        Err(reply) => return reply,
+    };
+    let name = match optional(command.word(1)) {
+        Some(name) if name.len() <= 200 => name,
+        _ => return refuse("a session needs a name of at most 200 bytes"),
+    };
+    let pid = match optional(command.word(3)) {
+        Some(word) => match text::number(&word) {
+            Some(pid) if pid > 1 && pid <= u32::MAX as u64 => pid as u32,
+            _ => return refuse("a session's process is named by its PID"),
+        },
+        None => match peer {
+            Some(peer) => peer.pid,
+            None => return refuse("the kernel didn't say which process is registering"),
+        },
+    };
+    // The process has to be running, and be this user's: another user's can't write here anyway.
+    let start = match crate::capture::start_of(pid) {
+        Some(start) => start,
+        None => return refuse("that process isn't running"),
+    };
+    match sys::stat_at(sys::AT_FDCWD, format!("/proc/{}", pid).as_bytes()) {
+        Ok(stat) if stat.uid == sys::uid() => {}
+        _ => return refuse("that process belongs to another user, or is gone"),
+    }
+    if crate::capture::start_of(pid) != Some(start) {
+        return refuse("that process ended while it was being registered");
+    }
+    let own = match peer {
+        Some(Peer { pid: asking, start: Some(asking_start), .. }) => crate::capture::is_self_or_ancestor(pid, start, asking, asking_start),
+        _ => false,
+    };
+    // With task text off, the session is kept and what the integration called it isn't.
+    let keeps_text = fs.capture.store.keeps_task_text();
+    let name = if keeps_text { name } else { b"task".to_vec() };
+    let session = Session {
+        id: 0,
+        kind: records::SESSION_REGISTERED,
+        name,
+        from_ns: store::now_ns(),
+        to_ns: None,
+        comm: None,
+        adapter: Some(adapter.id),
+        pid: Some(pid),
+        start: Some(start),
+        // The token matched, and the kernel named the process and its start time. An integration
+        // vouches only for the tree that it runs in: a session of some other process is kept and
+        // tied, but its changes are observed, never confirmed.
+        verified: adapter.verified && own,
+        connected: true,
+        task: optional(command.word(2)).filter(|_| keeps_text),
+        note: None,
+        pinned: false,
+        outcome: None,
+        created_ns: 0,
+    };
+    let created = fs.capture.store.create_session(&session);
+    fs.capture.refresh_registrations();
+    match created {
+        Ok(id) if !own => done(vec![
+            format!("session: {}", id),
+            format!("unconfirmed: process {} isn't the registering process or one of its ancestors, so its changes will need review", pid),
+        ]),
+        Ok(id) => done(vec![format!("session: {}", id)]),
+        Err(errno) => failed("record the session", errno),
+    }
+}
+
+/// `restore-begin KIND SOURCE`, then one line per step: `PATH EXPECTED TARGET`. KIND is `undo`,
+/// `checkpoint`, `file` or `import`. The daemon checks every step against the files as they are,
+/// records a checkpoint of what the steps would replace, journals the steps and arms them. Then
+/// each step is one rename or unlink through the mount, which goes ahead only if the file still
+/// holds EXPECTED. Nothing is armed unless every step passes.
+fn restore_begin<B: Backing>(fs: &mut Fs<B>, command: &Command, peer: Option<Peer>) -> Reply {
+    // A process that a registered session covers is the agent's, and an agent can't approve a
+    // restoration: it proposes, and the user applies at Amber's own interface.
+    let confirmer = match peer {
+        Some(Peer { session: None, .. }) => planner::Party::User,
+        _ => planner::Party::Agent,
+    };
+    if !matches!(planner::approval(planner::Party::User, confirmer, true, true), planner::Approval::ApprovedByUser) {
+        return refuse("a process in a registered session can't apply a restoration; propose it, and apply it yourself");
+    }
+    let kind = match command.word(0) {
+        Some(b"undo") => records::RESTORE_UNDO,
+        Some(b"checkpoint") => records::RESTORE_CHECKPOINT,
+        Some(b"file") => records::RESTORE_FILE,
+        Some(b"import") => records::RESTORE_IMPORT,
+        _ => return refuse("a restoration is an undo, a checkpoint, a file or an import"),
+    };
+    if let Some(expected) = command.word(2) {
+        if fs.capture.store.identity().ok().as_deref() != Some(expected) {
+            return (vec!["amber: the workspace changed since preview".to_string()], 5);
+        }
+    }
+    let source = command.word(1).unwrap_or(b"").to_vec();
+    if let Some(restoring) = &fs.restoring {
+        if is_alive(restoring.owner.0, restoring.owner.1) {
+            return (vec![format!("amber: restoration {} is in progress", restoring.id)], sys::EBUSY as u8);
+        }
+        // Its command is gone. Each of its steps ran whole or didn't.
+        let id = restoring.id;
+        sweep_staged::<B>(&fs.capture.store, fs.root_fd, id);
+        let _ = fs.capture.store.end_restore(id, records::RESTORE_INTERRUPTED);
+        fs.restoring = None;
+    }
+    if fs.capture.check_open().is_err() {
+        return refuse("capture is suspended until the next mount, so nothing can be restored now");
+    }
+    if command.lines.is_empty() || command.lines.len() > MAX_STEPS {
+        return refuse("a restoration has between 1 and 20000 steps");
+    }
+    if !fs.capture_pending("a file's pending changes couldn't be recorded before a restoration").is_empty() {
+        return refuse("some pending changes couldn't be recorded, so nothing was restored");
+    }
+    let busy = fs.writer_paths();
+    let mut steps: Vec<(Vec<u8>, State, State)> = Vec::new();
+    let mut problems = Vec::new();
+    for line in &command.lines {
+        let (path, expected, target) = match line.as_slice() {
+            [path, expected, target] => match (protocol::parse_state(expected), protocol::parse_state(target)) {
+                (Some(expected), Some(target)) => (path.clone(), expected, target),
+                _ => return refuse("a step names a path, what it holds and what it should hold"),
+            },
+            _ => return refuse("a step names a path, what it holds and what it should hold"),
+        };
+        let shown = text::display(&path);
+        let (relative, reserved) = shape_of(&path);
+        let tracked = relative && fs.capture.is_tracked(&path, false);
+        // Every step is in this daemon's own workspace: a path is relative to its backing root.
+        if !planner::may_target(b"", b"", relative, reserved, tracked) {
+            problems.push(format!("refused: {} (not a tracked file of this workspace)", shown));
+            continue;
+        }
+        if expected == State::Unknown || target == State::Unknown || expected == target {
+            problems.push(format!("refused: {} (nothing to change, or a state that isn't known)", shown));
+            continue;
+        }
+        if steps.iter().any(|step| step.0 == path) {
+            problems.push(format!("refused: {} (named twice)", shown));
+            continue;
+        }
+        if busy.iter().any(|it| it == &path) {
+            problems.push(format!("busy: {} (open for writing)", shown));
+            continue;
+        }
+        steps.push((path, expected, target));
+    }
+    if !problems.is_empty() {
+        problems.push("amber: nothing was restored".to_string());
+        return (problems, 1);
+    }
+    // What each file holds now. A file that changed since the preview stops the whole plan.
+    let mut stale = Vec::new();
+    for (path, expected, _) in &steps {
+        match current_state::<B>(&mut fs.capture, fs.root_fd, path) {
+            Ok(current) if current == *expected => {}
+            Ok(_) => stale.push(format!("changed: {}", text::display(path))),
+            Err(sys::EINVAL) => stale.push(format!("refused: {} (not a single-link regular file)", text::display(path))),
+            Err(errno) => return failed(&format!("read {}", text::display(path)), errno),
+        }
+    }
+    if !stale.is_empty() {
+        stale.push("amber: files changed since the preview, so nothing was restored; review it again".to_string());
+        return (stale, STALE);
+    }
+    let held: Vec<(Vec<u8>, State)> = steps.iter().map(|step| (step.0.clone(), step.1)).collect();
+    let checkpoint = match fs.capture.store.create_checkpoint(records::CHECKPOINT_BEFORE_RESTORE, Some(&source), true, true, &held, &[]) {
+        Ok(id) => id,
+        Err(errno) => return failed("record the checkpoint before the restoration", errno),
+    };
+    let mut random = [0u8; 16];
+    if let Err(errno) = sys::random(&mut random) {
+        return failed("allocate a staging name", errno);
+    }
+    let nonce = text::hex(&random);
+    let id = match fs.capture.store.begin_restore(kind, &source, checkpoint, &steps) {
+        Ok(id) => id,
+        Err(errno) => return failed("journal the restoration", errno),
+    };
+    let mut guards = Vec::new();
+    for (index, (path, expected, target)) in steps.into_iter().enumerate() {
+        let staged = staged_name(&nonce, index, &path);
+        if fs.capture.is_tracked(&staged, false) {
+            let _ = fs.capture.store.end_restore(id, records::RESTORE_INTERRUPTED);
+            return refuse("the ignore rules track the names that a restoration stages under");
+        }
+        guards.push(Guard { step: index as u64, path, staged, expected, target, settled: false });
+    }
+    fs.restoring = Some(Restoring { id, guards, owner: (peer.map(|it| it.pid).unwrap_or(0), peer.and_then(|it| it.start)) });
+    done(vec![format!("restore: {}", id), format!("checkpoint: {}", checkpoint), format!("stage: {}", String::from_utf8_lossy(&nonce))])
+}
+
+/// `restore-end ID`: disarms the restoration and says how each step ended.
+fn restore_end<B: Backing>(fs: &mut Fs<B>, command: &Command) -> Reply {
+    let id = match (&fs.restoring, id_of(command.word(0))) {
+        (Some(restoring), Some(id)) if restoring.id == id => id,
+        _ => return refuse("that restoration isn't in progress"),
+    };
+    sweep_staged::<B>(&fs.capture.store, fs.root_fd, id);
+    fs.restoring = None;
+    if let Err(errno) = fs.capture.store.end_restore(id, records::RESTORE_FINISHED) {
+        return failed("record the restoration's end", errno);
+    }
+    let steps = match fs.capture.store.restore_steps(id) {
+        Ok(steps) => steps,
+        Err(errno) => return failed("read the restoration's steps", errno),
+    };
+    let mut lines = Vec::new();
+    let mut applied = 0;
+    for step in &steps {
+        let outcome = match step.outcome {
+            records::STEP_APPLIED => {
+                applied += 1;
+                "applied"
+            }
+            records::STEP_REFUSED => "refused",
+            _ => "pending",
+        };
+        lines.push(format!("step: {} {} {}", step.step, outcome, String::from_utf8_lossy(&text::escape(&step.path))));
+    }
+    lines.push(format!("applied: {}", applied));
+    let code = if applied == steps.len() { 0 } else { STALE };
+    (lines, code)
+}

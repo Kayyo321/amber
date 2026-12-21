@@ -4,7 +4,7 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements
 from native.List use elements, lengths
 from std.List use all, append-nil, append_assoc
-from Rattle.amber.crate.needs use sys-poll_two-poll-requires-clause-buffer_1_form-goal, sys-terminated-loop-byte-init-goal, sys-terminated-loop-byte-preserved-goal
+from Rattle.amber.crate.needs use sys-wait_writable-poll-requires-clause-buffer_1_form-goal, sys-poll_two-poll-requires-clause-buffer_1_form-goal, sys-terminated-loop-byte-init-goal, sys-terminated-loop-byte-preserved-goal
 from RattleSpecs.SystemCalls use next_entry, no_entries
 from Rattle.core.specs.Lemmas.Lists use all-append
 from Rattle.std.specs.System.Linux use ends_at_first_zero
@@ -21,6 +21,9 @@ pub ruleset default_tactic = (auto, with_elements, elements, lengths, append-nil
 
 pub sys-poll_two-poll-requires-clause-buffer_1_form {𝓁} : sys-poll_two-poll-requires-clause-buffer_1_form-goal {𝓁}
 sys-poll_two-poll-requires-clause-buffer_1_form known = next_entry (next_entry no_entries)
+
+pub sys-wait_writable-poll-requires-clause-buffer_1_form {𝓁} : sys-wait_writable-poll-requires-clause-buffer_1_form-goal {𝓁}
+sys-wait_writable-poll-requires-clause-buffer_1_form known = next_entry no_entries
 
 pub sys-terminated-loop-byte-init {𝓁} : sys-terminated-loop-byte-init-goal {𝓁}
 unfolding all
