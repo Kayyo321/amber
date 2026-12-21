@@ -366,9 +366,10 @@ fn list(args: &Args) -> Result<u8, Problem> {
             (false, _) => "no",
         };
         let peer = match (adapter.verified, adapter.pid) {
-            (true, Some(pid)) => format!("verified (process {})", pid),
-            (true, None) => "verified".to_string(),
-            (false, _) => "not verified".to_string(),
+            // The process that registered, as the kernel named it then. It may have ended since.
+            (true, Some(pid)) => format!("process {} at registration", pid),
+            (true, None) => "seen at registration".to_string(),
+            (false, _) => "not seen".to_string(),
         };
         rows.push(vec![
             adapter.id.to_string(),

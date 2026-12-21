@@ -1411,13 +1411,9 @@ pub fn coverage_of(target: &Target) -> (Vec<Seen>, bool) {
         Err(_) => (Protection::Inactive, vec!["never mounted: nothing has been recorded".to_string()], 0, None),
     };
     let registered = target.entry.is_some();
-    // The mount counts as seeing changes only while it records them.
-    let recording = matches!(protection, Protection::Protected);
-    let through = if registered || live.is_some() {
-        places::sight(Place::ThroughMount, true, recording, false)
-    } else {
-        places::sight(Place::ThroughMount, false, false, false)
-    };
+    // A degraded mount still records what comes through it, so it is partly observed, not unobserved.
+    let recording = !matches!(protection, Protection::Inactive);
+    let through = places::mount_sight(registered || live.is_some(), protection);
     let mut out = Vec::new();
     let seen = |place: String, sight: Sight, notes: Vec<String>| Seen { place, sight, after: String::new(), notes };
     let mount = live.as_ref().map(|it| it.mountpoint.clone()).or(target.mountpoint.clone());
@@ -1447,11 +1443,13 @@ pub fn coverage_of(target: &Target) -> (Vec<Seen>, bool) {
             out.push(Seen { place: format!("Git worktree {}", text::display(&tree)), sight, after, notes: Vec::new() });
         }
     }
-    out.push(seen(
-        "Container that binds the mounted workspace".to_string(),
-        places::sight(Place::Container, registered || live.is_some(), recording, true),
-        vec!["Its changes are recorded; its processes can't be named from outside it.".to_string()],
-    ));
+    let bound = places::sight(Place::Container, registered || live.is_some(), recording, true);
+    let mut container = Vec::new();
+    if matches!(bound, Sight::PartlyObserved) {
+        container.push("What it changes through the mount is recorded; its processes can't be named from outside it.".to_string());
+    }
+    container.push("A runtime that runs as another user, as rootful Docker does, can't open the mount at all.".to_string());
+    out.push(seen("Container that binds the mounted workspace".to_string(), bound, container));
     out.push(seen(
         "Container that binds the backing directory".to_string(),
         places::sight(Place::Container, registered || live.is_some(), recording, false),
@@ -1462,7 +1460,7 @@ pub fn coverage_of(target: &Target) -> (Vec<Seen>, bool) {
         places::sight(Place::Remote, registered, recording, false),
         vec!["What it changes reaches history only if it arrives through this mount, as whatever wrote it here.".to_string()],
     ));
-    (out, recording)
+    (out, matches!(protection, Protection::Protected))
 }
 
 /// `amber coverage`: what Amber sees of each place that can change the workspace's files.

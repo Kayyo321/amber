@@ -406,7 +406,7 @@ Description=Amber workspace my-project
 [Service]
 Type=exec
 ExecStart=$amber workspace open my-project
-ExecStop=$amber workspace close my-project
+ExecStop=-$amber workspace close my-project
 Restart=on-failure
 RestartSec=5
 

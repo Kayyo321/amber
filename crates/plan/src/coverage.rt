@@ -89,9 +89,35 @@ pub fn sight(place: Place, registered: bool, mounted: bool, binds_the_mount: boo
     }
 }
 
+/// What Amber sees of the workspace's own mount. It is observed whole only while the workspace is
+/// protected. A mount that records while something limits its history is partly observed, and one
+/// that doesn't record is unobserved.
+#[total]
+pub fn mount_sight(registered: bool, protection: Protection) -> Sight
+    ensures local { result ≡ types.ObservedLocal → (registered ≡ true) × (protection ≡ types.Protected) }
+{
+    if !registered {
+        Sight::Unregistered
+    } else {
+        match protection {
+            Protection::Protected => Sight::ObservedLocal,
+            Protection::Degraded => Sight::PartlyObserved,
+            Protection::Inactive => Sight::Unobserved,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_degraded_mount_is_partly_observed_never_protected() {
+        assert!(matches!(mount_sight(true, Protection::Protected), Sight::ObservedLocal));
+        assert!(matches!(mount_sight(true, Protection::Degraded), Sight::PartlyObserved));
+        assert!(matches!(mount_sight(true, Protection::Inactive), Sight::Unobserved));
+        assert!(matches!(mount_sight(false, Protection::Protected), Sight::Unregistered));
+    }
 
     #[test]
     fn protected_needs_a_live_registered_mount() {

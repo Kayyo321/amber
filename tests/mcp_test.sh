@@ -908,7 +908,7 @@ out=$("$amber" adapter register hook --state "$state")
 token=$(sed -n 's/^token: //p' <<< "$out")
 check "adapter register prints the integration's number" matches "$out" '^adapter: [0-9]+'
 check "adapter register prints a token" matches "$token" '^[0-9a-f]{32}$'
-check "adapter list shows it as connected" matches "$("$amber" adapter list --state "$state")" 'hook +task\.started,[a-z.,]+ +yes +verified'
+check "adapter list shows it as connected" matches "$("$amber" adapter list --state "$state")" 'hook +task\.started,[a-z.,]+ +yes +process [0-9]+ at registration'
 
 # The worker stands for the agent. Its hook registers it, as an integration confirms only its own
 # process tree. It writes, and a child of it writes, once the session is open.

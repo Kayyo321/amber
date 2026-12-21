@@ -1293,7 +1293,9 @@ fn unit_text(binary: &[u8], name: &[u8]) -> Vec<u8> {
     out.extend_from_slice(binary);
     out.extend_from_slice(b" workspace open ");
     out.extend_from_slice(name);
-    out.extend_from_slice(b"\nExecStop=");
+    // A leading "-" lets a stop pass when the user already closed the workspace by hand; without
+    // it that counts as a failure, and the unit would mount again.
+    out.extend_from_slice(b"\nExecStop=-");
     out.extend_from_slice(binary);
     out.extend_from_slice(b" workspace close ");
     out.extend_from_slice(name);

@@ -128,7 +128,8 @@ fn title_of(actor: &Actor, all: &[Profile]) -> (Vec<u8>, Vec<u8>) {
             }
             let title: &[u8] = match activity::profile(comm) {
                 NameHint::AgentName => b"Changes by a process with an agent's name",
-                NameHint::EditorName => b"Manual edits",
+                // An editor's name says what wrote, not that a person typed.
+                NameHint::EditorName => b"Editor changes",
                 NameHint::ToolName => b"Tool activity",
                 NameHint::OtherName => b"Changes",
             };

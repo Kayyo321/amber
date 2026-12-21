@@ -498,7 +498,7 @@ pub fn on_mount<B: Backing>(fs: &mut Fs<B>, command: &Command, peer: Option<Peer
         // Like a restoration, these are the user's to ask for, not an agent's: a process that a
         // registered session is tied to can't remove or rewrite what history says.
         b"forget" | b"setting" | b"session-delete" | b"session-edit" | b"session-create" | b"checkpoint-delete" | b"checkpoint-rename"
-        | b"proposal-settle"
+        | b"proposal-settle" | b"stop"
             if matches!(peer, Some(Peer { session: Some(_), .. })) =>
         {
             refuse("a process in a registered session can't do that; it is the user's to ask for")
@@ -511,6 +511,22 @@ pub fn on_mount<B: Backing>(fs: &mut Fs<B>, command: &Command, peer: Option<Peer
             Some(path) if !path.is_empty() => forgot(fs.forget_history(path)),
             _ => refuse("forget needs a path"),
         },
+        // After `amber unmount` detached the mount: end, unless something still has a file open
+        // through a copy of the mount in another mount namespace.
+        b"stop" => {
+            fs.capture_pending("a file's pending changes couldn't be recorded before the daemon ended");
+            let (files, dirs, past) = fs.open_handles();
+            if files.len() as u64 + dirs + past > 0 {
+                let mut lines = vec![format!("open: {} files, {} directories, {} history files", files.len(), dirs, past)];
+                for path in files.iter().take(20) {
+                    lines.push(format!("  open: {}", crate::show(path)));
+                }
+                (lines, amber_core::control::BUSY)
+            } else {
+                fs.stopping = true;
+                done(Vec::new())
+            }
+        }
         b"adapter-register" => adapter_register(fs, command, peer),
         b"adapter-disconnect" => {
             let token = command.word(0).unwrap_or(b"");

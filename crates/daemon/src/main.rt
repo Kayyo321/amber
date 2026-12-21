@@ -643,6 +643,10 @@ fn serve<V: VfsBackend>(session: &mut V, fs: &mut fs::Fs<V::Backing>, server: co
             if let Some(connection) = server.accept() {
                 answer_control(fs, connection);
             }
+            if fs.stopping {
+                eprintln!("amber: ended after its mount was detached");
+                break 0;
+            }
         }
     };
     fs.shutdown();
@@ -817,9 +821,57 @@ fn unmount(options: Options) -> u8 {
         None => eprintln!("amber: cannot open the state directory, detaching without draining"),
     }
     match LinuxFuse::unmount(&mountpoint) {
-        Ok(()) => code,
+        Ok(()) => end_daemon(&state, &mountpoint, code),
         Err(sys::EBUSY) => fail("the mount is busy: something under it was opened after the drain"),
         Err(errno) => fail(&format!("can't unmount {}: {}", show(&mountpoint), describe(errno))),
+    }
+}
+
+/// After the mount was detached here: waits for its daemon to end. A daemon that is still there
+/// serves a copy of the mount in another mount namespace, as a container or a sandboxed
+/// application keeps one. It is asked to end, and does unless something is open there.
+fn end_daemon(state: &[u8], mountpoint: &[u8], code: u8) -> u8 {
+    let held = || match lock_state(state) {
+        Ok((dir, held, lock)) => {
+            sys::close(lock);
+            sys::close(dir);
+            held
+        }
+        Err(_) => false,
+    };
+    let gone = |tries: u32| {
+        for _ in 0..tries {
+            if !held() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        false
+    };
+    if gone(40) {
+        return code;
+    }
+    let dir = match sys::open_absolute(state, sys::O_PATH | sys::O_DIRECTORY, 0) {
+        Ok(dir) => dir,
+        Err(_) => return code,
+    };
+    let answer = control::ask_command(dir, &amber_review::protocol::Command::new(b"stop", &[]));
+    sys::close(dir);
+    match answer {
+        Some((lines, BUSY)) => {
+            print_lines(&lines);
+            eprintln!(
+                "amber: {} is unmounted here, but another mount namespace (a container or a sandboxed application) keeps a copy of the mount with files open; the daemon serves it until they close",
+                show(mountpoint)
+            );
+            sys::EBUSY as u8
+        }
+        Some((_, 0)) => {
+            gone(40);
+            code
+        }
+        // An older daemon, or one that is on its way out.
+        _ => code,
     }
 }
 

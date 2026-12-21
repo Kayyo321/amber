@@ -49,6 +49,12 @@ exits() {
 holds() {
     [[ $(cat "$1" 2>/dev/null) == "$2" ]]
 }
+# revisions_of STATE PATH: how many revisions the index holds of a path.
+revisions_of() {
+    python3 -c 'import sqlite3, sys
+db = sqlite3.connect("file:" + sys.argv[1] + "/amber.db?mode=ro", uri=True)
+print(db.execute("SELECT count(*) FROM revisions WHERE path = ?", (sys.argv[2].encode(),)).fetchone()[0])' "$1" "$2"
+}
 token() {
     grep -o 'apply [0-9a-f]\{16\}' | cut -d' ' -f2 | tail -1
 }
@@ -355,7 +361,40 @@ check "the new file is recorded as made outside the mount" says "outside the mou
 check "the status isn't protected after it" exits 3 "$amber" status --state "$o/state" --ascii
 check "coverage counts it" says "1 file changed that way" "$amber" coverage --state "$o/state"
 check "coverage isn't protected then" exits 3 "$amber" coverage --state "$o/state"
+# A degraded mount still records what comes through it: partly observed, never protected or unobserved.
+check "coverage calls a degraded mount partially observed" says "Local workspace, opened at $o/mnt: partially observed" "$amber" coverage --state "$o/state"
+check "coverage says what a container sees of it" says "Container that binds the mounted workspace: partially observed" "$amber" coverage --state "$o/state"
+check "coverage says a container's changes through the mount are recorded" says "What it changes through the mount is recorded" "$amber" coverage --state "$o/state"
+check "coverage says a runtime of another user can't open the mount" says "can't open the mount at all" "$amber" coverage --state "$o/state"
+# Editors' swap files and backup copies aren't history.
+echo "swap" > "$o/mnt/.s.txt.swo"
+echo "probe" > "$o/mnt/.s.txt.swx"
+echo "kate" > "$o/mnt/.s.txt.kate-swp"
+echo "backup" > "$o/mnt/s.txt~"
+echo "kept" > "$o/mnt/notes.save"
+for name in .s.txt.swo .s.txt.swx .s.txt.kate-swp "s.txt~"; do
+    check "no history is kept of $name" test "$(revisions_of "$o/state" "$name")" = 0
+    check "$name is in the backing directory" test -f "$o/backing/$name"
+done
+check "a file that only looks like an editor's keeps its history" test "$(revisions_of "$o/state" notes.save)" != 0
+rm -f "$o/mnt/.s.txt.swo" "$o/mnt/.s.txt.swx" "$o/mnt/.s.txt.kate-swp" "$o/mnt/s.txt~"
+# A copy of the mount in another mount namespace, as a sandbox or a container keeps one, outlives
+# the unmount here. The daemon ends anyway once nothing is open through it.
+if unshare -Ur -m true 2> /dev/null; then
+    unshare -Ur -m sleep 30 &
+    holder=$!
+    sleep 0.3
+    served=${daemons[$o/mnt]}
+    check "unmount succeeds while another mount namespace keeps a copy" exits 0 "$amber" unmount --mountpoint "$o/mnt"
+    check "the mount is gone here" bash -c "! mountpoint -q '$o/mnt'"
+    check "the daemon ended with it" bash -c "! kill -0 $served 2> /dev/null"
+    kill "$holder" 2> /dev/null || true
+    wait "$holder" 2> /dev/null || true
+    start "$o/backing" "$o/mnt" "$o/state"
+    check "the workspace mounts again afterwards" mountpoint -q "$o/mnt"
+fi
 stop "$o/mnt"
+check "a container's changes aren't called recorded once unmounted" lacks "is recorded" "$amber" coverage --state "$o/state"
 check "coverage of an unmounted, unregistered workspace says so" says "Local workspace: unregistered" "$amber" coverage --state "$o/state"
 
 echo "# checkpoints and retention"

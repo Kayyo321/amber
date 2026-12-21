@@ -13,7 +13,7 @@
 use crate::names;
 
 /// The rules that apply even without a file.
-pub const DEFAULTS: &[u8] = b".git/\nnode_modules/\ntarget/\nbazel-*\n*.swp\n.DS_Store\n";
+pub const DEFAULTS: &[u8] = b".git/\nnode_modules/\ntarget/\nbazel-*\n*.swp\n.*.sw?\n.*.swpx\n*.kate-swp\n*~\n.DS_Store\n";
 
 /// One element of a component's pattern.
 #[derive(Clone, Copy)]
@@ -330,6 +330,15 @@ mod tests {
         assert!(ignored(&rules, b"target", true));
         assert!(ignored(&rules, b"bazel-out", true));
         assert!(ignored(&rules, b"src/.main.rt.swp", false));
+        // Vim's other swap names and its probes, Kate's swap, and editors' backup copies.
+        assert!(ignored(&rules, b"src/.main.rt.swo", false));
+        assert!(ignored(&rules, b"src/.main.rt.swx", false));
+        assert!(ignored(&rules, b"src/.main.rt.swpx", false));
+        assert!(ignored(&rules, b"src/.main.rt.kate-swp", false));
+        assert!(ignored(&rules, b"src/main.rt~", false));
+        // A name that only looks like one stays tracked.
+        assert!(!ignored(&rules, b"src/movie.swf", false));
+        assert!(!ignored(&rules, b"src/notes.save", false));
         assert!(ignored(&rules, b"photos/.DS_Store", false));
         assert!(!ignored(&rules, b"src/main.rt", false));
     }

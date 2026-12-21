@@ -144,6 +144,9 @@ pub struct Fs<B: Backing> {
     pub mounted: bool,
     /// The row of this mount in the index's list of mounts.
     pub epoch: u64,
+    /// Whether the user asked the daemon to end after its mount was detached. A copy of the mount in
+    /// another mount namespace would otherwise keep it serving.
+    pub stopping: bool,
     backing: PhantomData<B>,
 }
 
@@ -233,6 +236,7 @@ impl<B: Backing> Fs<B> {
             capture,
             history,
             restoring: None,
+            stopping: false,
             hide_history: false,
             mounted: false,
             epoch: 0,
