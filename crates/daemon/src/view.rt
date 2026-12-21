@@ -363,7 +363,10 @@ impl View {
             Some(since) => since,
             None => return 0,
         };
-        let mut paths: Vec<&[u8]> = self.changes.iter().filter(|it| it.external && it.time_ns >= since).map(|it| it.path.as_slice()).collect();
+        // What the mount found when it began had changed while nothing was mounted.
+        let base = self.store.meta_int(b"mount_base").unwrap_or(0) as u64;
+        let mut paths: Vec<&[u8]> =
+            self.changes.iter().filter(|it| it.external && it.time_ns >= since && it.id > base).map(|it| it.path.as_slice()).collect();
         paths.sort();
         paths.dedup();
         paths.len() as u64

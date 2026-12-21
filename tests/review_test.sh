@@ -342,7 +342,20 @@ check "nothing changed without a mount" holds "$o/backing/s.txt" "by tool too"
 echo "edited while unmounted" > "$o/backing/s.txt"
 start "$o/backing" "$o/mnt" "$o/state"
 check "a change made while unmounted is found at the next mount" says "outside the mount" "$amber" history s.txt --state "$o/state"
+check "what changed while unmounted doesn't count against the new mount" exits 0 "$amber" status --state "$o/state" --ascii
+check "coverage says the mount is protected" says "Local workspace, opened at $o/mnt: protected" "$amber" coverage --state "$o/state"
+check "coverage says direct writes are unobserved" says "written directly: unobserved" "$amber" coverage --state "$o/state"
+check "coverage never calls a remote machine observed" says "Remote machine or cloud agent: unobserved" "$amber" coverage --state "$o/state"
+# Once every tracked file is recorded, a file that the index has never seen was made past the mount.
+"$amber" checkpoint create everything --state "$o/state" > /dev/null
+echo "made behind the mount" > "$o/backing/made.txt"
+check "check finds a file made in the backing directory" exits 3 "$amber" check --state "$o/state"
+check "the new file is recorded as made outside the mount" says "outside the mount" "$amber" history made.txt --state "$o/state"
+check "the status isn't protected after it" exits 3 "$amber" status --state "$o/state" --ascii
+check "coverage counts it" says "1 file changed that way" "$amber" coverage --state "$o/state"
+check "coverage isn't protected then" exits 3 "$amber" coverage --state "$o/state"
 stop "$o/mnt"
+check "coverage of an unmounted, unregistered workspace says so" says "Local workspace: unregistered" "$amber" coverage --state "$o/state"
 
 echo "# checkpoints and retention"
 c=$work/checkpoint
@@ -473,7 +486,7 @@ check "import brings a new file with its mode" test -x "$p/tool.sh"
 check "import removes what the experiment deleted" test ! -e "$p/c.txt"
 check "the import is a restoration that can be undone" says "import" "$amber" restores --workspace main
 check "the experiment keeps a checkpoint of what was imported" says "imported into main" "$amber" checkpoint list --workspace fast
-check "the experiment's version is taken only by name" bash -c "t=\$('$amber' experiment import fast | grep -o 'apply [0-9a-f]*' | cut -d' ' -f2); '$amber' experiment import fast --apply \$t --theirs b.txt"
+check "the experiment's version is taken only by name" bash -c "t=\$('$amber' experiment import fast | grep -o 'apply [0-9a-f]\{16\}' | cut -d' ' -f2); '$amber' experiment import fast --apply \$t --theirs b.txt"
 check "the named file has the experiment's version" holds "$p/b.txt" "b from experiment"
 check "a second experiment is made" exits 0 "$amber" experiment new slow --workspace main
 echo "b slow" > "$XDG_DATA_HOME/amber/experiments/slow/b.txt"
@@ -500,15 +513,22 @@ cat > "$r/agent.sh" << AGENT
 "$amber" notify task-started --token "$tok" --name job --state "$r/state" --pid \$\$ > "$r/started"
 echo "by agent" > "$r/mnt/x.txt"
 python3 -c "open('$r/mnt/y.txt', 'w').write('by agent child\n')"
-t=\$("$amber" undo s1 --state "$r/state" | grep -o 'apply [0-9a-f]*' | cut -d' ' -f2)
+t=\$("$amber" undo s1 --state "$r/state" | grep -o 'apply [0-9a-f]\{16\}' | cut -d' ' -f2)
 "$amber" undo s1 --state "$r/state" --apply "\$t" > "$r/self" 2>&1
 echo "exit \$?" >> "$r/self"
+"$amber" forget x.txt --state "$r/state" --yes > "$r/forget" 2>&1
+"$amber" session delete s1 --state "$r/state" > "$r/delete" 2>&1
+"$amber" session end s1 --state "$r/state" > "$r/end" 2>&1
 "$amber" notify task-completed --token "$tok" --session s1 --state "$r/state"
 AGENT
 bash "$r/agent.sh" || true
 check "the session is registered" says "s1" cat "$r/started"
 check "an agent can't apply a restoration itself" says "can't apply a restoration" cat "$r/self"
 check "the agent's attempt changed nothing" holds "$r/backing/x.txt" "by agent"
+check "an agent can't remove history" says "registered session" cat "$r/forget"
+check "an agent can't delete its session" says "registered session" cat "$r/delete"
+check "an agent ends a session only with its token" says "token" cat "$r/end"
+check "the history is still there" says "x.txt" "$amber" history x.txt --state "$r/state"
 echo unrelated > "$r/mnt/z.txt"
 check "a registered session's attribution is confirmed" says "confirmed" "$amber" review s1 --state "$r/state"
 check "the session holds its process's change" says "x.txt" "$amber" review s1 --state "$r/state"

@@ -141,6 +141,9 @@ pub fn run<B: Backing>(
     for (path, present, digest, stamp) in capture.store.live_entries()? {
         known.insert(path, (present, digest, stamp));
     }
+    // Once every tracked file has been recorded, a file that the index has never seen was made
+    // outside the mount, or came into the rules' sight since.
+    let complete_before = capture.store.meta_int(b"baselined") == Some(1);
     let mut report =
         Report { seen: 0, read: 0, changed: Vec::new(), removed: Vec::new(), baselined: 0, unrecorded: 0, open: 0, uncovered: Vec::new() };
     let mut pending = Pending { objects: Vec::new(), revisions: Vec::new(), committed: Vec::new() };
@@ -207,7 +210,7 @@ pub fn run<B: Backing>(
                 }
                 _ => None,
             };
-            if entry.is_none() && !baseline {
+            if entry.is_none() && !baseline && !complete_before {
                 report.unrecorded += 1;
                 continue;
             }
@@ -259,8 +262,12 @@ pub fn run<B: Backing>(
                 }
                 // The index has never seen it. What it held before isn't known.
                 None => {
-                    pending.push(capture, Some(published), external(Kind::Capture, &path, digest, true, State::Unknown, false, stamp))?;
-                    report.baselined += 1;
+                    pending.push(capture, Some(published), external(Kind::Capture, &path, digest, true, State::Unknown, complete_before, stamp))?;
+                    if complete_before {
+                        report.changed.push(path);
+                    } else {
+                        report.baselined += 1;
+                    }
                 }
             }
         }
@@ -289,6 +296,9 @@ pub fn run<B: Backing>(
         }
     }
     pending.flush(capture)?;
+    if baseline && !complete_before {
+        capture.store.set_meta_int(b"baselined", 1)?;
+    }
     report.changed.sort();
     report.uncovered.sort();
     Ok((report, pending.committed))

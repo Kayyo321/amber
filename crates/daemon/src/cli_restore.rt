@@ -1106,12 +1106,14 @@ fn coverage(args: &[Vec<u8>]) -> Result<u8, Problem> {
     let target = client::resolve(&args, None)?;
     let live = client::live(&target);
     // A workspace that was never mounted has no history to load, and nothing is seen of it.
-    let (protection, notes, outside) = match View::load(&target) {
+    let (protection, notes, outside, recorded) = match View::load(&target) {
         Ok(view) => {
             let (protection, notes) = view.protection(&target, live.as_ref());
-            (protection, notes, view.outside_since_mount())
+            // The index says which tree its history is of, if the registry doesn't.
+            let recorded = view.store.backing().ok().flatten().map(|it| it.2);
+            (protection, notes, view.outside_since_mount(), recorded)
         }
-        Err(_) => (Protection::Inactive, vec!["never mounted: nothing has been recorded".to_string()], 0),
+        Err(_) => (Protection::Inactive, vec!["never mounted: nothing has been recorded".to_string()], 0, None),
     };
     let registered = target.entry.is_some();
     // The mount counts as seeing changes only while it records them.
@@ -1129,7 +1131,7 @@ fn coverage(args: &[Vec<u8>]) -> Result<u8, Problem> {
     for note in &notes {
         println!("  {}", note);
     }
-    if let Some(backing) = &target.backing {
+    if let Some(backing) = target.backing.as_ref().or(recorded.as_ref()) {
         println!("Backing directory {}, written directly: {}", text::display(backing), sight_words(places::sight(Place::BackingDirect, registered, recording, false)));
         println!("  `amber check` finds such changes afterwards, as external ones: without who made them or what the file held in between.");
         if outside > 0 {

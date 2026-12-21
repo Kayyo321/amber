@@ -160,6 +160,15 @@ pub fn on_store(store: &mut Store, command: &Command) -> Option<Reply> {
     })
 }
 
+/// With no daemon, no integration is connected and no process is tied to a session, whatever the
+/// index still says: a daemon that was killed left them open. The caller holds the state lock.
+pub fn settle_offline(store: &mut Store) -> Result<(), String> {
+    store
+        .disconnect_adapters(None)
+        .and_then(|()| store.abandon_sessions(None))
+        .map_err(|errno| format!("can't close the integrations that the last mount left open: {}", crate::describe(errno)))
+}
+
 fn forgot(result: Result<(Vec<u64>, u64, u64), i32>) -> Reply {
     match result {
         Ok((revisions, objects, bytes)) => {
@@ -486,8 +495,18 @@ fn is_alive(pid: u32, start: Option<u64>) -> bool {
 /// Commands on a mounted workspace. `peer` is the process that sent the command.
 pub fn on_mount<B: Backing>(fs: &mut Fs<B>, command: &Command, peer: Option<Peer>) -> Reply {
     match command.verb.as_slice() {
-        // Like a restoration, removing history is the user's to ask for, not an agent's.
-        b"forget" if matches!(peer, Some(Peer { session: Some(_), .. })) => refuse("a process in a registered session can't remove history"),
+        // Like a restoration, these are the user's to ask for, not an agent's: a process that a
+        // registered session is tied to can't remove or rewrite what history says.
+        b"forget" | b"setting" | b"session-delete" | b"session-edit" | b"session-create" | b"checkpoint-delete" | b"checkpoint-rename"
+        | b"proposal-settle"
+            if matches!(peer, Some(Peer { session: Some(_), .. })) =>
+        {
+            refuse("a process in a registered session can't do that; it is the user's to ask for")
+        }
+        // An integration ends its own sessions, with its token.
+        b"session-end" if matches!(peer, Some(Peer { session: Some(_), .. })) && optional(command.word(2)).is_none() => {
+            refuse("a process in a registered session ends a session with its integration's token")
+        }
         b"forget" => match command.word(0) {
             Some(path) if !path.is_empty() => forgot(fs.forget_history(path)),
             _ => refuse("forget needs a path"),

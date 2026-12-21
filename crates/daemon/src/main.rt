@@ -474,6 +474,11 @@ fn serve_site(site: Site, mountpoint: &[u8], hide_history: bool, baseline: bool)
     match reconcile::run::<backend::LinuxBacking>(&mut capture, root_fd, false, baseline, &|_| false) {
         Ok((report, _)) => {
             let outside = report.changed.len() + report.removed.len();
+            // What was found now happened before this mount. Only what is found later counts
+            // against the mount's protection.
+            if let Err(errno) = capture.store.latest_revision().and_then(|latest| capture.store.set_meta_int(b"mount_base", latest as i64)) {
+                return fail(&format!("can't record the mount: {}", describe(errno)));
+            }
             if outside > 0 {
                 eprintln!("amber: {} files changed in the backing directory while it wasn't mounted; they are recorded as changed outside the mount", outside);
             }

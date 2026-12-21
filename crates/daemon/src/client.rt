@@ -296,6 +296,10 @@ pub fn send(target: &Target, command: &Command) -> Result<(Vec<Vec<u8>>, u8), St
             None => recorded_backing(&target.state)?,
         };
         let mut site = crate::open_site(&backing, None, Some(target.state.clone()))?;
+        if let Err(message) = ops::settle_offline(&mut site.capture.store) {
+            site.close();
+            return Err(message);
+        }
         let reply = ops::on_site::<LinuxBacking>(&mut site.capture, site.root_fd, &[], command);
         // A command may send more than one request, so nothing stays held between them.
         site.close();
@@ -314,7 +318,10 @@ pub fn send(target: &Target, command: &Command) -> Result<(Vec<Vec<u8>>, u8), St
         sys::close(lock);
         return Err("a daemon holds this state directory but doesn't answer on its control socket".to_string());
     }
-    let reply = Store::open(dir, &target.state, false, false).map(|mut store| ops::on_store(&mut store, command));
+    let reply = Store::open(dir, &target.state, false, false).and_then(|mut store| {
+        ops::settle_offline(&mut store)?;
+        Ok(ops::on_store(&mut store, command))
+    });
     sys::close(lock);
     sys::close(dir);
     match reply? {
