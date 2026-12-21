@@ -7,7 +7,12 @@ about other versions or set-ups.
 
 ## Runs
 
-- Date: 2026-12-21, 00:55 to 01:31 UTC.
+- First run: 2026-12-21, 00:55 to 01:31 UTC. Second run: the same day, 02:01 to 02:06 UTC, after
+  the fixes that the first run led to: the Vim, nano, Kate, container, backing-directory, worktree,
+  temporary-copy and login-service scripts again, on a build of the same branch with sha256
+  `2cc8cb5a887d317ac49f6095408e556fac1a4811e18ed0b5e805a6ff7b20f5f1`. Their rows below are the second
+  run's. Cursor and the command-line AI agents were not run again, so their rows are the first
+  run's, on the build named next.
 - Amber: the `bazel-bin/crates/daemon/amber` build of branch `amendment/gui-first-ai-integration`
   at 9f5ab5f, sha256 `4bf52fdc8d021d3791833ff7e23c679991a4d185d8deaa7f2ae496421e18848b`.
 - Machine: Debian 13, kernel 7.1.13+deb13-amd64, x86-64. fuse3 3.17.2. Every mount was made by an
@@ -52,9 +57,9 @@ project outside `/tmp` gets.
 
 | Operation | What Amber showed |
 |---|---|
-| Open the folder (netrw), browse | 2 revisions by `vim` of a `.swpx` probe file; no file changed |
+| Open the folder (netrw), browse | nothing recorded |
 | `:w` on an existing file, backup skipped | one `captured` revision by `vim`; bytes match; earlier revision is the preimage |
-| `:w` with write-backup | `words.txt` "moved away" (the old bytes), then `captured` (the new bytes); `words.txt~` "moved here from src/words.txt", then "deleted". The review sums it to one modification with the right before and after |
+| `:w` with write-backup | `words.txt` "moved away" (the old bytes), then `captured` (the new bytes), both by `vim`; nothing recorded for the backup copy `words.txt~`. The review sums it to one modification with the right before and after |
 | Two `:w` in one session | two `captured` revisions, each matching |
 | `:w` of a new file | `captured`, matching |
 | `rename()` | "moved away" / "moved here from", by `vim` |
@@ -62,10 +67,10 @@ project outside `/tmp` gets.
 | `:vimgrep` across the tree | nothing recorded |
 | `:!make build`, `:!make test` | `out/all.txt` (written by `cat` through a shell redirection) recorded with no observed process; tests wrote nothing |
 | `:!git add/commit/stash/stash pop/checkout` | each checkout rewrote the file as delete and create, by `git`; `.git/` not recorded |
-| Vim killed, reopened, "Edit anyway", `:w` | `.words.txt.swp` stayed in the backing directory, not recorded; the second session's `.words.txt.swo` was recorded (3 revisions) |
+| Vim killed, reopened, "Edit anyway", `:w` | `.words.txt.swp` stayed in the backing directory, not recorded; the second session's swap file was not recorded either; the save was `captured` |
 | Automatic saving | not applicable: Vim has none by default |
-| Swap files | `.swp` not recorded; `.swx`, `.swpx` and `.swo` recorded, and listed by `amber review` as "unchanged +0 -0" rows |
-| Grouping | all Vim sessions of the run, minutes apart, form one group, titled "Manual edits" |
+| Swap files | none recorded: `.swp`, `.swo`, `.swx` and `.swpx` are left out by the built-in ignore rules |
+| Grouping | all Vim sessions of the run, minutes apart, form one group, titled "Editor changes" |
 
 ### nano
 
@@ -96,7 +101,7 @@ Kate's window and panels were driven by coordinates in its default 800x533 windo
 | Git panel: Stage All, Commit | commit made; no working-tree file changed, nothing recorded |
 | Quit and restart, save | `captured` by `kate` |
 | Autosave (`Auto Save=true`, 3 s) | the autosave wrote the edit; one `captured` revision by `kate`, matching |
-| Swap file `.words.txt.kate-swp` | recorded (8 revisions in one run: created and deleted around each editing spell) and listed by `amber review` as "unchanged". In an earlier run that left Kate with an unsaved change to `new.txt`, its `.new.txt.kate-swp` stayed in the tree and the undo plan listed it as "delete" |
+| Swap file `.words.txt.kate-swp` | not recorded ("nothing is recorded for src/.words.txt.kate-swp"), nor the one of an unsaved `new.txt` |
 
 ### Cursor
 
@@ -138,10 +143,10 @@ observed for it:
 
 | `amber coverage` says | Observed |
 |---|---|
-| Local workspace, opened at MNT: **protected** | Through-mount writes recorded. After `amber check` finds a change made past the mount, the same line says **unobserved** ("N files changed outside the mount since it was mounted") while `amber status` says "Protection degraded" |
+| Local workspace, opened at MNT: **protected** | Through-mount writes recorded. After `amber check` finds a change made past the mount, the same line says **partially observed** ("N files changed outside the mount since it was mounted") and `amber status` says "Protection degraded"; the mount keeps recording |
 | Backing directory, written directly: **unobserved** | Writes while mounted are invisible until `amber check` or a checkpoint; `amber status` says "protected" in between. They are then recorded as "outside the mount", with the earlier content as preimage and no writer. Writes while unmounted are found the same way at the next mount, which stays "protected" |
 | Git worktree PATH: **unregistered** (or "unobserved here; it is the workspace NAME, with its own history" once registered) | A worktree added outside the mount: its edits and commits were not seen; a later `git merge` in the mount was recorded as `git`. Because the worktree was added through the mount, its Git metadata lives in the mount's `.git/`, and its commit printed `warning: unable to unlink '.../mnt/.git/objects/maintenance.lock': Device or resource busy` |
-| Container that binds the mounted workspace: **partially observed** ("Its changes are recorded; its processes can't be named from outside it") | Not observed: rootful Docker refused to start the container, as root and with `--user` set to the mounting user: `Error response from daemon: error while creating mount source path '.../mnt': mkdir .../mnt: file exists`. Nothing was written or recorded. Rootless Docker and Podman were not tested |
+| Container that binds the mounted workspace: **partially observed** ("What it changes through the mount is recorded; its processes can't be named from outside it. A runtime that runs as another user, as rootful Docker does, can't open the mount at all.") | Not observed: rootful Docker refused to start the container, as root and with `--user` set to the mounting user: `Error response from daemon: error while creating mount source path '.../mnt': mkdir .../mnt: file exists`. Nothing was written or recorded. Rootless Docker and Podman were not tested |
 | Container that binds the backing directory: **unobserved** | Writes from inside succeeded; `amber check` reported them as changed outside the mount, writer unknown |
 | Remote machine or cloud agent: **unobserved** | Not tested: no `ssh`, no remote host, no network filesystem on this machine. Remote SSH editing, remote and cloud agents and network-mounted directories are all not tested |
 
@@ -160,7 +165,7 @@ Other cases:
 ### Login service
 
 `amber service install compat` (with a scratch `XDG_CONFIG_HOME`) wrote `amber-compat.service`
-(`Type=exec`, `ExecStart=amber workspace open compat`, `ExecStop=amber workspace close compat`,
+(`Type=exec`, `ExecStart=amber workspace open compat`, `ExecStop=-amber workspace close compat`,
 `Restart=on-failure`, `RestartSec=5`) and a `default.target.wants` link, and printed the
 `systemctl --user` commands without running them. The unit was copied under a unique name into
 `$XDG_RUNTIME_DIR/systemd/user/` with two added lines, `Environment=XDG_STATE_HOME=...` and
@@ -170,7 +175,8 @@ Other cases:
 - `systemctl --user start`: mounted; `amber status` "protected"; a write through the mount was
   recorded.
 - `systemctl --user stop`: unmounted cleanly, `Result=success`, the backing file intact.
-- `amber workspace close` while the unit runs: the daemon left with status 0, then the unit's
-  `ExecStop` failed ("the workspace compat isn't mounted", status 1), the unit counted as failed,
-  and `Restart=on-failure` mounted the workspace again 5 s later.
+- `amber workspace close` while the unit runs: the daemon left with status 0 and the unit became
+  inactive (`Result=success`, `NRestarts=0`); 8 s later the workspace was still not mounted. In the
+  first run, with `ExecStop=` lacking its `-`, the stop command failed on the workspace that was
+  already closed and `Restart=on-failure` mounted it again.
 - The runtime unit was removed and systemd reloaded; no unit or mount remained.

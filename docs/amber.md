@@ -223,7 +223,7 @@ Editors write a temp file and rename it over the target. v1 does not record revi
 | `.#file` (`.#*`) | Emacs lock |
 | `4913` | Vim probe file |
 
-Matching is on the final path component. Creates, writes, and unlinks of these names pass through to the backing directory and produce no `revisions` row. Editors' other working files are left out by the built-in ignore rules of section 8, which a user rule can negate: Vim's other swap names and probes (`.*.sw?`, `.*.swpx`), Kate's swap (`*.kate-swp`) and backup copies (`*~`). nano's emergency `*.save` holds unsaved work and stays tracked.
+Matching is on the final path component. Creates, writes, and unlinks of these names pass through to the backing directory and produce no `revisions` row. Editors' other working files are left out by the built-in ignore rules of section 8, which a user rule can negate: Vim's other swap names and probes (`.*.sw?`, `.sw?`, `*.swpx`), Kate's swap (`*.kate-swp`) and backup copies (`*~`). nano's emergency `*.save` holds unsaved work and stays tracked.
 
 ### Rename coalescing
 
@@ -254,7 +254,7 @@ Built-in defaults, applied even without a file:
 - `node_modules/`
 - `target/`
 - `bazel-*`
-- `*.swp`, `.*.sw?`, `.*.swpx`
+- `*.swp`, `.*.sw?`, `.sw?`, `*.swpx`
 - `*.kate-swp`
 - `*~`
 - `.DS_Store`

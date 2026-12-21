@@ -13,7 +13,7 @@
 use crate::names;
 
 /// The rules that apply even without a file.
-pub const DEFAULTS: &[u8] = b".git/\nnode_modules/\ntarget/\nbazel-*\n*.swp\n.*.sw?\n.*.swpx\n*.kate-swp\n*~\n.DS_Store\n";
+pub const DEFAULTS: &[u8] = b".git/\nnode_modules/\ntarget/\nbazel-*\n*.swp\n.*.sw?\n.sw?\n*.swpx\n*.kate-swp\n*~\n.DS_Store\n";
 
 /// One element of a component's pattern.
 #[derive(Clone, Copy)]
@@ -334,6 +334,9 @@ mod tests {
         assert!(ignored(&rules, b"src/.main.rt.swo", false));
         assert!(ignored(&rules, b"src/.main.rt.swx", false));
         assert!(ignored(&rules, b"src/.main.rt.swpx", false));
+        // The same for a buffer with no name, as when Vim browses a directory.
+        assert!(ignored(&rules, b"src/.swpx", false));
+        assert!(ignored(&rules, b"src/.swo", false));
         assert!(ignored(&rules, b"src/.main.rt.kate-swp", false));
         assert!(ignored(&rules, b"src/main.rt~", false));
         // A name that only looks like one stays tracked.
