@@ -48,7 +48,8 @@ Use the compiler and proof kernel from `RATTLE_COMMIT` on x86-64 Linux. The daem
 | Grouping can't upgrade uncertain attribution | `evidence::join` (`confirmed`, `left`, `right`), `evidence::group` (`confirmed`) |
 | Closeness in time, a process name or an application label never gives more than "observed" | `evidence::classify` (`confirmed`) |
 | A participant is confirmed only by a registration or a dedicated workspace; a profile, a process name or a user's window never confirms it | `evidence::attribute` (`confirmed`, `labels`) |
-| Only a confirmed, fully covered, unchanged file is restored without review | `restore::decide` (`exact`, `later_changes`), `restore::may_apply` (`reviewed`, `conflict`, `merged`, `untouched`) |
+| Only a confirmed, fully covered, unchanged file is restored without review | `restore::decide` (`exact`, `later_changes`), `restore::may_apply` (`reviewed`, `untouched`) |
+| A conflict is applied only with the earlier state or the user's edited text; a merge only as merged, earlier or edited | `restore::may_apply` (`conflict`, `merged`) |
 | A retrospective session gets the coverage that its revisions have | `session::window` (`complete`, `inactive`), `evidence::inherit` |
 | A missing or inferred integration event is never a registration | `integration::boundary` (`registered`, `missing`, `inferred`) |
 | A disconnected integration is served nothing, and no integration applies a restoration | `integration::serves` (`connected`, `declared`, `never_applies`) |
@@ -318,9 +319,13 @@ A checkpoint records which object each tracked file held at one moment, after a 
 | Exact | The file still holds what the change left, attribution is confirmed, coverage is complete and nothing changed outside the mount | Applied unless `--keep PATH` |
 | Review | The same, without one of those conditions; every file of a checkpoint restore | `--select PATH` or `--all` |
 | Merged | The file changed since, and a three-way merge of the reversal applies cleanly | `--select PATH`; `--earlier PATH` takes the earlier state instead |
-| Conflict | The file changed since and the merge overlaps, or the file isn't mergeable text | Only `--earlier PATH`, which discards the later changes to that file |
+| Conflict | The file changed since and the merge overlaps, or the file isn't mergeable text | Only `--earlier PATH`, which discards the later changes to that file, or the user's edited text |
 | Already restored | The file already holds the earlier state | Nothing |
 | Missing history | The earlier state isn't recorded, or its object is gone | Nothing; never guessed |
+
+`amber restore vN --hunks` numbers the changes between the file now and that revision; `amber restore vN --hunk N...` plans only those, and the result is the file now with those changes taken from the revision. It needs review, has a token of its own, and is a restoration like any other, undone with `amber undo rN`. Taking every change is the whole restore. A part of a revision is never exact, because the file it leaves was never recorded.
+
+A merged or conflicting file whose three versions are text can instead take text that the user edited from the merge, through a client (`apply` with `edited`, [client protocol](client-protocol.md)); `may_apply` accepts that choice (`TakeEdited`) for those two decisions only. The edited text is written like every other step: under the plan's token, which covers the versions it was made against, behind the same `restore-begin` that refuses a process of a registered session, after the pre-restore checkpoint, and through `may_swap`, so a file changed since the preview is stale or left as it is.
 
 The preview ends with a plan token: a hash of the source and, per file, its states, decision and merged content. `--apply TOKEN` recomputes the plan and refuses a token that no longer matches (exit 5), printing the new preview. Applying needs the workspace mounted (exit 6 otherwise). Undoing a restoration (`amber undo rN`) reverses exactly the steps it applied, and is how a restoration is redone or taken back.
 
@@ -338,6 +343,8 @@ If the command dies, the next `restore-begin`, unmount or mount ends the restora
 
 `amber experiment new NAME` gives one attempt a workspace of its own: it checkpoints the parent, copies that checkpoint's files (with the parent's modes) into a new directory outside the parent's trees, registers it as a workspace with the parent's name, and takes its baseline checkpoint. It has its own mountpoint, state and history. Amber can't start a process, so opening the experiment in an application, or making it a Git worktree, is the user's step.
 
+`--from cN` starts it from that checkpoint of the parent instead of taking a new one; a checkpoint scoped to a restoration is refused. `--dir DIR` may name a directory that already holds files, which is registered as it is. With `--overlay`, the starting checkpoint's files are written over such a directory, which has to be one of the other Git worktrees of the parent's repository; each file goes to a staged name and is renamed over the one there, nothing is deleted, and the files there that the checkpoint doesn't have are named. `--application LABEL` records the application the user means to open it in.
+
 `review`, `diff` and `compare` describe what the experiment changed against its baseline; `compare` puts several experiments side by side with their recorded test and benchmark results, and reports none that weren't recorded. They take a checkpoint of the experiment to read it and delete it afterwards, so they aren't read-only on the experiment's state. `import` is a guarded restoration into the parent: a three-way merge per file with the baseline as base, the same decisions, token and guards as section 12, and `--theirs PATH` to take the experiment's version over a conflict. The parent's independent changes are never overwritten unasked. `discard` removes the registration and the experiment's state, and leaves its directory.
 
 ## 14. Integrations and MCP
@@ -346,7 +353,7 @@ An integration is optional. `amber adapter register NAME` gives it a token and a
 
 `amber mcp` is a Model Context Protocol server on standard input and output for one workspace. Its read tools return the status, activity, a session, a diff, a file's history and a restoration preview; its other tools open and end the server's own session (tied to the process that started the server), ask for a checkpoint, report a result and propose a restoration. There is no tool that applies, undoes, deletes or configures anything. A proposal is listed by `amber proposals`; only the user applies it, with `amber undo` or `amber restore`, after the preview.
 
-`amber client` serves a user interface on standard input and output: [client protocol 1](client-protocol.md), one JSON request and one answer per line. Every answer comes from the code that the commands use; a restoration it applies goes through the same plan, token, approval and mount as `amber undo --apply`.
+`amber client` serves a user interface on standard input and output: [client protocol 1](client-protocol.md), one JSON request and one answer per line. Every answer comes from the code that the commands use; a restoration it applies goes through the same plan, token, approval and mount as `amber undo --apply`. It also filters the timeline, compares any two versions of a file, and exports a revision's content or a set of changes as a patch to a new file (`O_EXCL`, mode 0600) outside every workspace's backing directory, mountpoint and state, compared after resolving symlinks.
 
 A process that a registered session is tied to can't begin a restoration, remove history, delete or edit sessions and checkpoints, settle proposals, or end a session without its integration's token. This is a check on the control socket's peer, not isolation: see the assumptions in section 2.
 
@@ -414,11 +421,13 @@ amber diff REF [PATH] [--stat]
 amber undo REF [--apply TOKEN] [--all] [--select PATH]... [--earlier PATH]... [--keep PATH]...
 amber undo vN [vM]... [--apply TOKEN] [--all] [--select PATH]... [--earlier PATH]... [--keep PATH]...
 amber restore REF [PATH]... [--apply TOKEN] [--all] [--select PATH]... [--keep PATH]...
+amber restore vN --hunks
+amber restore vN --hunk N... [--apply TOKEN] [--select PATH]
 amber restores
 amber proposals
 amber proposal dismiss N
 
-amber experiment new NAME [--dir DIR] [--mountpoint DIR]
+amber experiment new NAME [--dir DIR] [--mountpoint DIR] [--from cN] [--overlay] [--application LABEL]
 amber experiment list | review NAME | diff NAME [PATH]... | compare [NAME]... | discard NAME
 amber experiment import NAME [PATH]... [--apply TOKEN] [--all] [--select PATH]... [--theirs PATH]... [--keep PATH]...
 

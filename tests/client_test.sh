@@ -33,7 +33,7 @@ cleanup() {
 trap cleanup EXIT
 
 cat > "$work/client.py" <<'PY'
-import json, os, re, select, signal, subprocess, sys, time
+import json, os, re, select, shutil, signal, subprocess, sys, tempfile, time
 
 AMBER, WORK = os.environ['AMBER'], os.environ['WORK']
 failures = 0
@@ -147,20 +147,32 @@ WORKSPACE = {'name': TEXT, 'backing': TEXT, 'mountpoint': TEXT, 'state': TEXT, '
 ENTRY = {'ref': (TEXT, None), 'kind': TEXT, 'time': TIME, 'who': TEXT, 'title': TEXT, 'summary': TEXT, 'confidence': (TEXT, None),
          'coverage': (TEXT, None), 'in_progress': BOOL, 'lines': [TEXT], 'actions': [TEXT]}
 PROPOSAL = {'id': INT, 'ref': TEXT, 'note': (TEXT, None), 'by': TEXT}
-FILE = {'path': TEXT, 'change': TEXT, 'added': INT, 'removed': INT, 'revisions': INT, 'outside': BOOL, 'writers': [TEXT]}
+FILE = {'path': TEXT, 'change': TEXT, 'added': INT, 'removed': INT, 'revisions': INT, 'outside': BOOL, 'writers': [TEXT],
+        'confidence': (TEXT, None), 'renamed_from': (TEXT, None)}
 SUBJECT = {'ref': TEXT, 'kind': TEXT, 'title': TEXT, 'who': TEXT, 'from': TIME, 'to': (TIME, None), 'confidence': (TEXT, None),
            'coverage': (TEXT, None), 'notes': [TEXT], 'files': [FILE], 'results': [RESULT], 'pinned': (BOOL, None)}
+# A session's or a group's SUBJECT also counts its files.
+WORK_SUBJECT = dict(SUBJECT, counts={'modified': INT, 'created': INT, 'deleted': INT, 'revisions': INT},
+                    attribution={'confirmed': INT, 'observed': INT, 'mixed': INT, 'unattributed': INT})
 SIDE = {'state': TEXT, 'text': (TEXT, None), 'binary': BOOL, 'bytes': INT}
 HUNK = {'before_start': INT, 'after_start': INT, 'lines': [{'kind': TEXT, 'text': TEXT}]}
 DIFF = {'path': TEXT, 'before': SIDE, 'after': SIDE, 'hunks': [HUNK]}
-REVISION = {'ref': TEXT, 'time': TIME, 'what': TEXT, 'bytes': (INT, None), 'writer': TEXT, 'session': (TEXT, None), 'outside': BOOL, 'held': BOOL}
+REVISION = {'ref': TEXT, 'path': TEXT, 'time': TIME, 'what': TEXT, 'bytes': (INT, None), 'writer': TEXT, 'session': (TEXT, None), 'outside': BOOL,
+            'held': BOOL, 'renamed_from': (TEXT, None)}
 PLANNED = {'path': TEXT, 'decision': TEXT, 'note': TEXT, 'added': INT, 'removed': INT, 'conflicts': INT, 'choices': [TEXT], 'default': TEXT}
+# The restore of a revision also lists the changes it can take one by one.
+PLANNED_PARTS = dict(PLANNED, hunks=[{'before_start': INT, 'after_start': INT, 'lines': [{'kind': TEXT, 'text': TEXT}]}])
 PREVIEW = {'token': TEXT, 'title': TEXT, 'facts': [TEXT], 'mounted': BOOL, 'files': [PLANNED], 'text': TEXT}
 APPLIED = {'restoration': (TEXT, None), 'checkpoint': (TEXT, None), 'applied': INT, 'total': INT,
            'files': [{'path': TEXT, 'outcome': TEXT, 'reason': (TEXT, None)}], 'lines': [TEXT]}
 RESTORATION = {'ref': TEXT, 'time': TIME, 'kind': TEXT, 'source': TEXT, 'state': TEXT, 'applied': INT, 'steps': INT, 'checkpoint': (TEXT, None)}
 CHECKPOINT = {'ref': TEXT, 'kind': TEXT, 'name': (TEXT, None), 'time': TIME, 'files': INT, 'complete': BOOL, 'results': [RESULT]}
-EXPERIMENT = {'name': TEXT, 'dir': TEXT, 'mountpoint': TEXT, 'mounted': BOOL, 'protection': TEXT, 'changed': (INT, None), 'results': [RESULT]}
+EXPERIMENT = {'name': TEXT, 'dir': TEXT, 'mountpoint': TEXT, 'mounted': BOOL, 'protection': TEXT, 'application': (TEXT, None), 'started': (TIME, None),
+              'changed': (INT, None), 'results': [RESULT]}
+DETAIL = {'path': TEXT, 'decision': TEXT, 'note': TEXT, 'before': SIDE, 'after': SIDE, 'current': SIDE, 'proposed': (SIDE, None), 'marked': (TEXT, None),
+          'conflicts': INT}
+OVERVIEW = {'workspace': WORKSPACE, 'applications': [{'label': TEXT, 'connected': (BOOL, None), 'last_seen': TIME}],
+            'recent': {'since': TIME, 'modified': INT, 'created': INT, 'deleted': INT}, 'storage': {'logical': INT, 'physical': INT}, 'exclusions': [TEXT]}
 PLACE = {'place': TEXT, 'sight': TEXT, 'notes': [TEXT]}
 INTEGRATION = {'id': INT, 'name': TEXT, 'capabilities': [TEXT], 'connected': BOOL, 'verified': BOOL}
 ENUMS = {
@@ -173,7 +185,7 @@ ENUMS = {
     'side': {'absent', 'present', 'unknown'},
     'line': {' ', '-', '+'},
     'decision': {'exact', 'review', 'merged', 'conflict', 'already-restored', 'missing-history'},
-    'choice': {'keep', 'apply', 'earlier', 'theirs'},
+    'choice': {'keep', 'apply', 'earlier', 'theirs', 'edited'},
     'sight': {'protected', 'partially observed', 'unregistered', 'unobserved'},
 }
 
@@ -381,7 +393,12 @@ write(mnt + '/c.txt', lines(8, {2: 'mine 2'}))
 
 # Review.
 subject = c.ok('subject', {'workspace': 'main', 'ref': 's1'})
-shaped('subject of a session has the SUBJECT shape', subject, SUBJECT)
+shaped('subject of a session has the SUBJECT shape', subject, WORK_SUBJECT)
+check('a session counts its files by change', subject['counts'] == {'modified': 3, 'created': 0, 'deleted': 1, 'revisions': subject['counts']['revisions']}
+      and subject['counts']['revisions'] >= 4, subject['counts'])
+check('a registered session\'s files are all confirmed', subject['attribution'] == {'confirmed': 4, 'observed': 0, 'mixed': 0, 'unattributed': 0},
+      subject['attribution'])
+check('each file of a registered session is confirmed', all(it['confidence'] == 'confirmed' for it in subject['files']), subject['files'])
 paths = {it['path']: it for it in subject['files']}
 check('the session lists the files it changed', set(paths) == {'e.txt', 'm.txt', 'c.txt', 'd.txt'}, sorted(paths))
 check('a deleted file is deleted', paths.get('d.txt', {}).get('change') == 'deleted', paths.get('d.txt'))
@@ -391,7 +408,9 @@ check('a session has a pinned flag', subject['pinned'] is False, subject)
 check('the session\'s confidence is confirmed', subject['confidence'] == 'confirmed', subject)
 check('every change word is the protocol\'s', all(it['change'] in ENUMS['change'] for it in subject['files']), subject['files'])
 gsubject = c.ok('subject', {'workspace': 'main', 'ref': group.get('ref', 'g1')})
-shaped('subject of a group has the SUBJECT shape', gsubject, SUBJECT)
+shaped('subject of a group has the SUBJECT shape', gsubject, WORK_SUBJECT)
+check('a process name\'s files are observed, not confirmed', all(it['confidence'] == 'observed' for it in gsubject['files']), gsubject['files'])
+check('a group\'s attribution counts its files', sum(gsubject['attribution'].values()) == len(gsubject['files']), gsubject)
 check('a group has no pinned flag', gsubject['pinned'] is None, gsubject)
 check('a group lists its files', {'a.txt', 'bin.dat'} <= {it['path'] for it in gsubject['files']}, gsubject['files'])
 bad = c.call('subject', {'workspace': 'main', 'ref': 'q9'})
@@ -454,9 +473,9 @@ check('preview says the workspace is mounted', p['mounted'], p)
 check('an untouched file of a confirmed session is exact', planned.get('e.txt', {}).get('decision') == 'exact' and planned['e.txt']['default'] == 'apply', planned.get('e.txt'))
 check('an exact file can be kept or applied', planned.get('e.txt', {}).get('choices') == ['keep', 'apply'], planned.get('e.txt'))
 check('a file changed since, apart, is merged', planned.get('m.txt', {}).get('decision') == 'merged' and planned['m.txt']['default'] == 'keep', planned.get('m.txt'))
-check('a merged file can be kept, merged or taken earlier', planned.get('m.txt', {}).get('choices') == ['keep', 'apply', 'earlier'], planned.get('m.txt'))
+check('a merged text file can be kept, merged, taken earlier or edited', planned.get('m.txt', {}).get('choices') == ['keep', 'apply', 'earlier', 'edited'], planned.get('m.txt'))
 check('a file changed since, in the same place, conflicts', planned.get('c.txt', {}).get('decision') == 'conflict' and planned['c.txt']['conflicts'] == 1, planned.get('c.txt'))
-check('a conflict can be kept or taken earlier', planned.get('c.txt', {}).get('choices') == ['keep', 'earlier'], planned.get('c.txt'))
+check('a text conflict can be kept, taken earlier or edited', planned.get('c.txt', {}).get('choices') == ['keep', 'earlier', 'edited'], planned.get('c.txt'))
 check('every decision and choice is the protocol\'s', all(it['decision'] in ENUMS['decision'] and set(it['choices']) <= ENUMS['choice'] for it in p['files']), p['files'])
 check('the preview text carries the token', p['token'] in p['text'], p['text'])
 again = c.ok('preview', {'workspace': 'main', 'kind': 'undo', 'ref': 's1'})
@@ -465,6 +484,21 @@ bad = c.call('preview', {'workspace': 'main', 'kind': 'restore', 'ref': 's1'})
 check('a session is not restored', code(bad) == 'usage', bad)
 bad = c.call('preview', {'workspace': 'main', 'kind': 'undo', 'ref': 's1', 'paths': ['e.txt']})
 check('an undo takes no paths', code(bad) == 'usage', bad)
+
+# One file of the plan, in detail.
+de = c.ok('preview.file', {'workspace': 'main', 'kind': 'undo', 'ref': 's1', 'path': 'e.txt'})
+shaped('preview.file gives a DETAIL', de, DETAIL)
+check('an exact file\'s detail has its three versions', (de['before']['text'], de['after']['text'], de['current']['text']) == ('e before\n', 'e by agent\n', 'e by agent\n'), de)
+check('an exact file proposes the earlier version', de['decision'] == 'exact' and de['proposed']['text'] == 'e before\n' and de['marked'] == 'e before\n', de)
+dm = c.ok('preview.file', {'workspace': 'main', 'kind': 'undo', 'ref': 's1', 'path': 'm.txt'})
+check('a merged file proposes the merge', dm['decision'] == 'merged' and dm['proposed']['text'] == lines(8, {8: 'mine 8'}).decode() and dm['marked'] == dm['proposed']['text'], dm)
+dc = c.ok('preview.file', {'workspace': 'main', 'kind': 'undo', 'ref': 's1', 'path': 'c.txt'})
+check('a conflict proposes nothing', dc['decision'] == 'conflict' and dc['proposed'] is None and dc['conflicts'] == 1, dc)
+check('a conflict is marked, the file now first', dc['marked'] is not None and dc['marked'].index('mine 2') < dc['marked'].index('=======') < dc['marked'].index('line 2')
+      and '<<<<<<<' in dc['marked'] and '>>>>>>>' in dc['marked'], dc['marked'])
+bad = c.call('preview.file', {'workspace': 'main', 'kind': 'undo', 'ref': 's1', 'path': 'nothere.txt'})
+check('preview.file of a file that isn\'t planned is a usage error', code(bad) == 'usage', bad)
+check('preview.file changes nothing', c.ok('preview', {'workspace': 'main', 'kind': 'undo', 'ref': 's1'})['token'] == p['token'])
 
 # A stale token changes nothing.
 write(mnt + '/m.txt', lines(8, {1: 'agent 1', 7: 'mine 7', 8: 'mine 8'}))
@@ -618,6 +652,259 @@ check('forget removes history', gone['revisions'] >= 1, gone)
 bad = c.call('forget.preview', {'workspace': 'main', 'path': 'never.txt'})
 check('forgetting what history does not hold is refused', code(bad) == 'refused', bad)
 
+# Revisions of a session, history across a rename, and comparisons of any two versions.
+revs = c.ok('revisions', {'workspace': 'main', 'ref': 's1'})
+shaped('revisions has REVISIONs', revs, {'revisions': [REVISION]})
+ids = [int(it['ref'][1:]) for it in revs['revisions']]
+check('a session\'s revisions are oldest first', ids == sorted(ids) and len(ids) >= 4, ids)
+check('a session\'s revisions are its own', all(it['session'] == 's1' for it in revs['revisions']) and {it['path'] for it in revs['revisions']} == {'e.txt', 'm.txt', 'c.txt', 'd.txt'}, revs)
+bad = c.call('revisions', {'workspace': 'main', 'ref': cp['ref']})
+check('revisions takes only a session or a group', code(bad) == 'usage', bad)
+write(mnt + '/r1.txt', b'r one\n')
+write(mnt + '/r1.txt', b'r one\nmore\n')
+os.rename(mnt + '/r1.txt', mnt + '/r2.txt')
+write(mnt + '/r2.txt', b'r one\nmore\nlast\n')
+until(lambda: len(c.ok('history', {'workspace': 'main', 'path': 'r2.txt'})['revisions']) >= 2)
+plain = c.ok('history', {'workspace': 'main', 'path': 'r2.txt'})['revisions']
+followed = c.ok('history', {'workspace': 'main', 'path': 'r2.txt', 'follow': True})['revisions']
+check('history without follow keeps to one name', {it['path'] for it in plain} == {'r2.txt'}, plain)
+check('history with follow goes on under the earlier name', {it['path'] for it in followed} == {'r1.txt', 'r2.txt'} and len(followed) > len(plain), followed)
+check('the arrival names what it was renamed from', any(it['renamed_from'] == 'r1.txt' for it in followed), followed)
+older = [it for it in followed if it['path'] == 'r1.txt']
+first_r1 = older[-1]['ref']
+d = c.ok('diff', {'workspace': 'main', 'path': 'r2.txt', 'from': first_r1, 'to': 'current'})
+check('an END may be a revision under the file\'s earlier name', d['before']['text'] == 'r one\n' and d['after']['text'] == 'r one\nmore\nlast\n', d)
+renamed_group = [it['ref'] for it in entries('group') if any(f['path'] == 'r2.txt' and f['renamed_from'] == 'r1.txt'
+                                                              for f in c.ok('subject', {'workspace': 'main', 'ref': it['ref']})['files'])]
+check('a FILE names what it was renamed from', renamed_group, entries('group'))
+e_rev = [it['ref'] for it in c.ok('history', {'workspace': 'main', 'path': 'e.txt'})['revisions'] if it['session'] == 's1'][0]
+d = c.ok('diff', {'workspace': 'main', 'path': 'e.txt', 'from': 'before:' + e_rev, 'to': e_rev})
+check('before:vN to vN is the revision\'s own change', d == c.ok('diff', {'workspace': 'main', 'ref': e_rev, 'path': 'e.txt'}), d)
+d = c.ok('diff', {'workspace': 'main', 'path': 'e.txt', 'from': 'start:s1', 'to': 'current'})
+check('start:sN is the file when the session began, current is the file now',
+      d['before']['text'] == 'e before\n' and d['after']['text'] == read(mnt + '/e.txt').decode(), d)
+d = c.ok('diff', {'workspace': 'main', 'path': 'e.txt', 'from': cp['ref'], 'to': {'text': 'e by agent\n'}})
+check('cN is the checkpoint\'s version, and {"text"} is the client\'s', d['before']['text'] == 'e by agent\n' and d['hunks'] == [], d)
+d = c.ok('diff', {'workspace': 'main', 'path': 'e.txt', 'from': {'text': 'from git\n'}, 'to': 'current'})
+check('text that the client supplies is one side', d['before']['text'] == 'from git\n' and [l['kind'] for h in d['hunks'] for l in h['lines']] == ['-', '+'], d)
+for wrong in ['nonsense', 'before:c3', 'start:g1', 5]:
+    bad = c.call('diff', {'workspace': 'main', 'path': 'e.txt', 'from': wrong, 'to': 'current'})
+    check('an END that isn\'t one is a usage error: %r' % (wrong,), code(bad) == 'usage', bad)
+bad = c.call('diff', {'workspace': 'main', 'path': 'e.txt', 'ref': 's1', 'from': 'current', 'to': 'current'})
+check('diff takes ref or from and to, not both', code(bad) == 'usage', bad)
+
+# The timeline, filtered. A filter only chooses entries; it changes none.
+os.makedirs(mnt + '/dir/sub', exist_ok=True)
+write(mnt + '/dir/sub/x.txt', b'deep\n')
+until(lambda: any(f['path'] == 'dir/sub/x.txt' for it in entries('group') for f in c.ok('subject', {'workspace': 'main', 'ref': it['ref']})['files']))
+everything = c.ok('status', {'workspace': 'main'})['entries']
+s1_entry = [it for it in everything if it['ref'] == 's1']
+
+
+def listed(filter):
+    return c.ok('status', {'workspace': 'main', 'filter': filter})['entries']
+
+
+def files_of(ref):
+    return {f['path'] for f in c.ok('subject', {'workspace': 'main', 'ref': ref})['files']}
+
+
+people = c.ok('integrations.list', {'workspace': 'main'})['participants']
+agent_id = [it['id'] for it in people if it['sessions'] == ['s1']]
+got = listed({'participant': agent_id[0] if agent_id else 'p0'})
+check('a participant filter lists its session and nothing of another writer', s1_entry and s1_entry[0] in got and all(it['ref'] == 's1' or it['ref'] is None for it in got), got)
+got = listed({'application': 'agent'})
+check('an application filter lists what its label wrote', s1_entry and s1_entry[0] in got and all(it['kind'] != 'group' for it in got), got)
+got = listed({'session': 's1'})
+check('a session filter lists the session and its results', s1_entry and s1_entry[0] in got and all(it['ref'] in ('s1', None) for it in got), got)
+got = listed({'path': 'e.txt'})
+check('a path filter lists what changed the file', s1_entry and s1_entry[0] in got and all(it['ref'] is None or 'e.txt' in files_of(it['ref']) or it['kind'] in ('restoration', 'external')
+                                                                                       for it in got if it['kind'] in ('session', 'group')), got)
+got = listed({'path': 'dir'})
+check('a directory filter lists what changed below it', got and all('dir/sub/x.txt' in files_of(it['ref']) for it in got if it['kind'] in ('session', 'group'))
+      and not any(it['ref'] == 's1' for it in got), got)
+got = listed({'change': 'deleted'})
+check('a change filter lists what deleted a file', s1_entry and s1_entry[0] in got, got)
+got = listed({'change': 'renamed'})
+check('a renamed filter lists what renamed a file', renamed_group and any(it['ref'] == renamed_group[0] for it in got) and not any(it['ref'] == 's1' for it in got), got)
+got = listed({'confidence': 'confirmed'})
+check('a confidence filter lists only entries of that confidence', s1_entry and s1_entry[0] in got and all(it['confidence'] == 'confirmed' for it in got), got)
+got = listed({'coverage': 'complete'})
+check('a coverage filter lists only entries of that coverage', got and all(it['coverage'] == 'complete' for it in got), got)
+got = listed({'result': 'passed'})
+check('a result filter lists entries with a passing result', s1_entry and s1_entry[0] in got and all(it['kind'] in ('session', 'checkpoint', 'result') for it in got), got)
+check('no entry has a failing result', listed({'result': 'failed'}) == [])
+later = s1_entry[0]['time']['unix'] + 1 if s1_entry else 0
+got = listed({'from': '@%d' % later})
+check('from leaves out what is older', got and all(it['time']['unix'] >= later for it in got) and not any(it['ref'] == 's1' for it in got), got)
+got = listed({'to': '@%d' % later})
+check('to leaves out what is newer', s1_entry and s1_entry[0] in got and all(it['time']['unix'] <= later for it in got), got)
+got = listed({'session': 's1', 'path': 'dir'})
+check('every field of a filter has to match', got == [], got)
+for wrong in [{'branch': 'main'}, {'change': 'moved'}, {'participant': 'x'}, {'from': 'whenever'}, []]:
+    bad = c.call('status', {'workspace': 'main', 'filter': wrong})
+    check('a filter that isn\'t one is a usage error: %r' % (wrong,), code(bad) == 'usage', bad)
+
+# Exports.
+exports = WORK + '/exports'
+os.makedirs(exports)
+out = c.ok('export', {'workspace': 'main', 'ref': e_rev, 'to': exports + '/e.txt'})
+shaped('export has its shape', out, {'bytes': INT, 'lines': [TEXT]})
+check('export writes what a revision left', read(exports + '/e.txt') == b'e by agent\n' and out['bytes'] == 11, out)
+check('an exported file is the user\'s alone', os.stat(exports + '/e.txt').st_mode & 0o777 == 0o600, oct(os.stat(exports + '/e.txt').st_mode))
+git = shutil.which('git')
+check('git is installed, to check patches', git is not None)
+
+
+def git_apply(files, patch, really=False):
+    repo = tempfile.mkdtemp(dir=WORK)
+    subprocess.run(['git', 'init', '-q', repo], check=True)
+    for name, data in files.items():
+        os.makedirs(os.path.dirname(os.path.join(repo, name)), exist_ok=True)
+        write(os.path.join(repo, name), data)
+    ran = subprocess.run(['git', '-C', repo, 'apply', '--check', patch], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if really and ran.returncode == 0:
+        subprocess.run(['git', '-C', repo, 'apply', patch], check=True)
+    return ran, repo
+
+
+c.ok('export', {'workspace': 'main', 'ref': 's1', 'to': exports + '/s1.patch', 'format': 'patch'})
+patch = read(exports + '/s1.patch')
+check('a session\'s patch has its files', all(b'a/' + name in patch for name in (b'e.txt', b'm.txt', b'c.txt', b'd.txt')) and b'deleted file mode' in patch, patch)
+ran, _ = git_apply({'e.txt': b'e before\n', 'm.txt': lines(8), 'c.txt': lines(8), 'd.txt': b'd before\n'}, exports + '/s1.patch')
+check('git apply takes a session\'s patch', ran.returncode == 0, ran)
+write(mnt + '/nonl.txt', b'a\nb')
+write(mnt + '/nonl.txt', b'a\nc')
+until(lambda: len(c.ok('history', {'workspace': 'main', 'path': 'nonl.txt'})['revisions']) >= 2)
+nonl = c.ok('history', {'workspace': 'main', 'path': 'nonl.txt'})['revisions'][0]['ref']
+c.ok('export', {'workspace': 'main', 'ref': nonl, 'to': exports + '/nonl.patch', 'format': 'patch'})
+check('a patch marks a last line without a newline', b'\\ No newline at end of file' in read(exports + '/nonl.patch'), read(exports + '/nonl.patch'))
+ran, repo = git_apply({'nonl.txt': b'a\nb'}, exports + '/nonl.patch', really=True)
+check('git apply takes it and gives the revision\'s bytes', ran.returncode == 0 and read(repo + '/nonl.txt') == b'a\nc', ran)
+write(mnt + '/zdel.txt', b'to delete\n')
+write(mnt + '/zmod.txt', b'one\ntwo\n')
+zcp = c.ok('checkpoints.create', {'workspace': 'main', 'name': 'for a patch'})['ref']
+os.unlink(mnt + '/zdel.txt')
+write(mnt + '/zmod.txt', b'one\nTWO\n')
+write(mnt + '/znew.txt', b'made\n')
+write(mnt + '/zbin.dat', b'\x00\x01binary')
+out = c.ok('export', {'workspace': 'main', 'ref': zcp, 'to': exports + '/c.patch', 'format': 'patch'})
+patch = read(exports + '/c.patch')
+check('a binary change is named and not carried', any('zbin.dat' in line for line in out['lines']) and b'not carried: zbin.dat' in patch and b'\x00' not in patch, out)
+check('a patch creates with /dev/null and deletes to /dev/null', b'--- /dev/null\n+++ b/znew.txt' in patch and b'--- a/zdel.txt\n+++ /dev/null' in patch, patch)
+ran, repo = git_apply({'zdel.txt': b'to delete\n', 'zmod.txt': b'one\ntwo\n'}, exports + '/c.patch', really=True)
+check('git apply takes a checkpoint\'s patch', ran.returncode == 0, ran)
+check('applied, it gives the files as they are now', not os.path.exists(repo + '/zdel.txt') and read(repo + '/zmod.txt') == b'one\nTWO\n' and read(repo + '/znew.txt') == b'made\n')
+bad = c.call('export', {'workspace': 'main', 'ref': e_rev, 'to': exports + '/e.txt'})
+check('export refuses a file that is there', code(bad) == 'refused' and read(exports + '/e.txt') == b'e by agent\n', bad)
+bad = c.call('export', {'workspace': 'main', 'ref': e_rev, 'to': 'relative.txt'})
+check('export refuses a relative path', code(bad) == 'refused', bad)
+state_dir = c.ok('workspaces.list')['workspaces'][0]['state']
+for inside in [ws + '/out.txt', mnt + '/out.txt', state_dir + '/out.txt']:
+    bad = c.call('export', {'workspace': 'main', 'ref': e_rev, 'to': inside})
+    check('export refuses a path in a workspace: %s' % inside.replace(WORK, ''), code(bad) == 'refused' and not os.path.exists(inside), bad)
+os.symlink(ws, WORK + '/link')
+bad = c.call('export', {'workspace': 'main', 'ref': e_rev, 'to': WORK + '/link/out.txt'})
+check('export refuses a workspace reached through a symlinked parent', code(bad) == 'refused' and not os.path.exists(ws + '/out.txt'), bad)
+os.unlink(WORK + '/link')
+bad = c.call('export', {'workspace': 'main', 'ref': 's1', 'to': exports + '/s1.txt'})
+check('content is exported from a revision only', code(bad) == 'usage', bad)
+
+# Part of a revision's change.
+write(mnt + '/h.txt', lines(12))
+write(mnt + '/h.txt', lines(12, {2: 'two', 11: 'eleven'}))
+until(lambda: len(c.ok('history', {'workspace': 'main', 'path': 'h.txt'})['revisions']) >= 2)
+h_first = c.ok('history', {'workspace': 'main', 'path': 'h.txt'})['revisions'][-1]['ref']
+p = c.ok('preview', {'workspace': 'main', 'kind': 'restore', 'ref': h_first})
+shaped('the restore of a revision lists its changes', p['files'][0] if p['files'] else None, PLANNED_PARTS)
+parts = p['files'][0]['hunks'] if p['files'] else []
+check('it has the two changes from the file now', len(parts) == 2 and [l['text'] for l in parts[0]['lines'] if l['kind'] == '-'] == ['two'], parts)
+listing = amber('restore', h_first, '--hunks', '--workspace', 'main')
+check('`amber restore vN --hunks` numbers the same changes', listing.returncode == 0 and b'change 0:' in listing.stdout and b'change 1:' in listing.stdout and b'-two' in listing.stdout, listing)
+p0 = c.ok('preview', {'workspace': 'main', 'kind': 'restore', 'ref': h_first, 'hunks': [0]})
+check('a part of a revision has a token of its own, and needs review', p0['token'] != p['token'] and [f['decision'] for f in p0['files']] == ['review'], p0)
+check('its preview text applies the same part', '--hunk 0' in p0['text'], p0['text'])
+done = c.ok('apply', {'workspace': 'main', 'kind': 'restore', 'ref': h_first, 'hunks': [0], 'token': p0['token'], 'select': ['h.txt']})
+check('applying one change takes only that one', read(mnt + '/h.txt') == lines(12, {11: 'eleven'}), read(mnt + '/h.txt'))
+p = c.ok('preview', {'workspace': 'main', 'kind': 'undo', 'ref': done['restoration']})
+c.ok('apply', {'workspace': 'main', 'kind': 'undo', 'ref': done['restoration'], 'token': p['token']})
+check('undoing that restoration puts both changes back', read(mnt + '/h.txt') == lines(12, {2: 'two', 11: 'eleven'}), read(mnt + '/h.txt'))
+both = c.ok('preview', {'workspace': 'main', 'kind': 'restore', 'ref': h_first, 'hunks': [1, 0]})
+whole_plan = c.ok('preview', {'workspace': 'main', 'kind': 'restore', 'ref': h_first})
+check('taking every change is the whole restore', both['token'] == whole_plan['token'], (both['title'], whole_plan['title']))
+for wrong in [[5], [-1], 'all']:
+    bad = c.call('preview', {'workspace': 'main', 'kind': 'restore', 'ref': h_first, 'hunks': wrong})
+    check('hunks that aren\'t the revision\'s are refused: %r' % (wrong,), code(bad) in ('usage', 'refused'), bad)
+bad = c.call('preview', {'workspace': 'main', 'kind': 'undo', 'ref': 's1', 'hunks': [0]})
+check('only the restore of a revision takes hunks', code(bad) == 'usage', bad)
+cli = amber('restore', h_first, '--hunk', '1', '--workspace', 'main')
+check('`amber restore vN --hunk N` previews that part', cli.returncode == 0 and b'--hunk 1 --apply' in cli.stdout, cli)
+
+# The user's own text for a conflict and for a merge.
+write(mnt + '/ed.txt', lines(8))
+write(mnt + '/ed.txt', lines(8, {2: 'two'}))
+write(mnt + '/ed.txt', lines(8, {2: 'TWO again'}))
+write(mnt + '/em.txt', lines(8))
+write(mnt + '/em.txt', lines(8, {1: 'ONE'}))
+write(mnt + '/em.txt', lines(8, {1: 'ONE', 8: 'EIGHT'}))
+until(lambda: len(c.ok('history', {'workspace': 'main', 'path': 'em.txt'})['revisions']) >= 3)
+ed_rev = c.ok('history', {'workspace': 'main', 'path': 'ed.txt'})['revisions'][1]['ref']
+em_rev = c.ok('history', {'workspace': 'main', 'path': 'em.txt'})['revisions'][1]['ref']
+p = c.ok('preview', {'workspace': 'main', 'kind': 'undo', 'ref': ed_rev})
+check('undoing a change that a later one overlaps is a conflict that can be edited',
+      [(f['decision'], f['choices']) for f in p['files']] == [('conflict', ['keep', 'earlier', 'edited'])], p['files'])
+detail = c.ok('preview.file', {'workspace': 'main', 'kind': 'undo', 'ref': ed_rev, 'path': 'ed.txt'})
+check('the conflict\'s marked text is where an edit starts', '<<<<<<<' in (detail['marked'] or '') and 'TWO again' in detail['marked'], detail)
+mine = lines(8, {2: 'my own two'}).decode()
+done = c.call('apply', {'workspace': 'main', 'kind': 'undo', 'ref': ed_rev, 'token': p['token'], 'edited': {'ed.txt': mine}})
+check('apply writes the edited text over a conflict', done.get('ok') and read(mnt + '/ed.txt') == mine.encode(), done)
+done = done.get('result', {})
+check('the edited restoration took a checkpoint first', done.get('checkpoint') in [it['ref'] for it in c.ok('checkpoints.list', {'workspace': 'main'})['checkpoints']], done)
+p = c.ok('preview', {'workspace': 'main', 'kind': 'undo', 'ref': done.get('restoration', 'r0')})
+c.ok('apply', {'workspace': 'main', 'kind': 'undo', 'ref': done.get('restoration', 'r0'), 'token': p['token']})
+check('undoing the edited restoration puts the file back', read(mnt + '/ed.txt') == lines(8, {2: 'TWO again'}), read(mnt + '/ed.txt'))
+p = c.ok('preview', {'workspace': 'main', 'kind': 'undo', 'ref': em_rev})
+check('undoing a change apart from a later one is a merge that can be edited', [(f['decision'], f['choices']) for f in p['files']] == [('merged', ['keep', 'apply', 'earlier', 'edited'])], p['files'])
+mine = 'my own merge\n'
+write(mnt + '/em.txt', lines(8, {1: 'ONE', 8: 'EIGHT', 4: 'four since'}))
+stale = c.call('apply', {'workspace': 'main', 'kind': 'undo', 'ref': em_rev, 'token': p['token'], 'edited': {'em.txt': mine}})
+check('an edit of a file that changed since the preview is stale', code(stale) == 'stale', stale)
+check('and the file that changed is left as it is', read(mnt + '/em.txt') == lines(8, {1: 'ONE', 8: 'EIGHT', 4: 'four since'}), read(mnt + '/em.txt'))
+p = c.ok('preview', {'workspace': 'main', 'kind': 'undo', 'ref': em_rev})
+done = c.ok('apply', {'workspace': 'main', 'kind': 'undo', 'ref': em_rev, 'token': p['token'], 'edited': {'em.txt': mine}})
+check('apply writes the edited text over a merge, byte for byte', read(mnt + '/em.txt') == mine.encode() and done['applied'] == 1, done)
+bad = c.call('apply', {'workspace': 'main', 'kind': 'undo', 'ref': e_rev, 'token': c.ok('preview', {'workspace': 'main', 'kind': 'undo', 'ref': e_rev})['token'],
+                       'edited': {'e.txt': 'x\n'}})
+check('edited text is only for a merge or a conflict', code(bad) in ('usage', 'refused') and read(mnt + '/e.txt') != b'x\n', bad)
+# A process in a registered session can't apply, edited text or not.
+write(mnt + '/ag.txt', lines(8))
+write(mnt + '/ag.txt', lines(8, {3: 'three'}))
+write(mnt + '/ag.txt', lines(8, {3: 'THREE'}))
+until(lambda: len(c.ok('history', {'workspace': 'main', 'path': 'ag.txt'})['revisions']) >= 3)
+ag_rev = c.ok('history', {'workspace': 'main', 'path': 'ag.txt'})['revisions'][1]['ref']
+with open(WORK + '/agent_apply.py', 'w') as f:
+    f.write("""
+import json, subprocess, sys
+p = subprocess.Popen([sys.argv[1], 'client'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+def call(n, method, params):
+    p.stdin.write((json.dumps({'id': n, 'method': method, 'params': params}) + '\\n').encode()); p.stdin.flush()
+    return json.loads(p.stdout.readline())
+call(1, 'hello', {'client': 'agent'})
+plan = call(2, 'preview', {'workspace': 'main', 'kind': 'undo', 'ref': sys.argv[2]})['result']
+reply = call(3, 'apply', {'workspace': 'main', 'kind': 'undo', 'ref': sys.argv[2], 'token': plan['token'], 'edited': {'ag.txt': 'by the agent\\n'}})
+open(sys.argv[3], 'w').write(json.dumps(reply))
+""")
+agent = '''
+"%(amber)s" notify task-started --token %(token)s --name editing --workspace main --pid $$ > "%(work)s/started2"
+python3 "%(work)s/agent_apply.py" "%(amber)s" %(rev)s "%(work)s/agent_reply"
+''' % {'amber': AMBER, 'token': token, 'work': WORK, 'rev': ag_rev}
+subprocess.run(['bash', '-c', agent], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+second = re.search(r'\bs\d+\b', open(WORK + '/started2').read())
+amber('notify', 'task-completed', '--token', token, '--session', second.group(0) if second else 's2', '--workspace', 'main')
+reply = json.loads(open(WORK + '/agent_reply').read()) if os.path.exists(WORK + '/agent_reply') else {}
+check('a process in a registered session can\'t apply edited text', code(reply) == 'refused' and 'registered session' in reply['error']['message'], reply)
+check('and the file is left as it is', read(mnt + '/ag.txt') == lines(8, {3: 'THREE'}), read(mnt + '/ag.txt'))
+
 # Experiments.
 emnt = WORK + '/exp-mnt'
 made = c.call('experiments.new', {'workspace': 'main', 'name': 'exp1', 'mountpoint': emnt})
@@ -640,6 +927,11 @@ check('surveying the experiment keeps no checkpoint', [it['kind'] for it in c.ok
       c.ok('checkpoints.list', {'workspace': 'exp1'}))
 ed = c.ok('diff', {'workspace': 'exp1', 'ref': 'experiment', 'path': 'new.txt'})
 check('the experiment\'s diff is from its baseline', ed['before']['state'] == 'absent' and ed['after']['text'] == 'from the experiment\n', ed)
+c.ok('export', {'workspace': 'exp1', 'ref': 'experiment', 'to': exports + '/exp1.patch', 'format': 'patch'})
+ran, repo = git_apply({'m.txt': read(exp_dir + '/m.txt').replace(b'exp line\n', b'')}, exports + '/exp1.patch', really=True)
+check('an experiment\'s patch is what it changed from its start', ran.returncode == 0 and read(repo + '/new.txt') == b'from the experiment\n'
+      and read(repo + '/m.txt') == read(emnt + '/m.txt'), ran)
+check('exporting an experiment\'s patch keeps no checkpoint', [it['kind'] for it in c.ok('checkpoints.list', {'workspace': 'exp1'})['checkpoints']] == ['baseline'])
 bad = c.call('subject', {'workspace': 'main', 'ref': 'experiment'})
 check('a workspace that is not an experiment has no experiment subject', code(bad) == 'usage', bad)
 cmp = c.ok('experiments.compare', {'workspace': 'main'})
@@ -649,6 +941,10 @@ p = c.ok('preview', {'workspace': 'main', 'kind': 'import', 'ref': 'exp1'})
 iplanned = {it['path']: it for it in p['files']}
 check('a file made only in the experiment is imported exactly', iplanned.get('new.txt', {}).get('decision') == 'exact', iplanned)
 check('a file changed on both sides merges, or takes theirs', iplanned.get('m.txt', {}).get('decision') == 'merged' and 'theirs' in iplanned['m.txt']['choices'], iplanned)
+di = c.ok('preview.file', {'workspace': 'main', 'kind': 'import', 'ref': 'exp1', 'path': 'm.txt'})
+check('an import\'s detail runs from the baseline to the experiment, beside the file now',
+      di['after']['text'] == read(emnt + '/m.txt').decode() and di['current']['text'] == read(mnt + '/m.txt').decode()
+      and di['before']['text'] == read(emnt + '/m.txt').decode().replace('exp line\n', '') and di['proposed'] is not None, di)
 imported = c.ok('apply', {'workspace': 'main', 'kind': 'import', 'ref': 'exp1', 'token': p['token'], 'theirs': ['m.txt']})
 check('import brings the experiment\'s files over', read(mnt + '/new.txt') == b'from the experiment\n' and read(mnt + '/m.txt') == read(emnt + '/m.txt'), imported)
 check('APPLIED of an import has its shape', fits(imported, APPLIED) is None, imported)
@@ -661,6 +957,70 @@ un = c.ok('workspaces.unmount', {'name': 'exp1'})
 check('the experiment is unmounted', not mounted(emnt) and un['open_files'] == [], un)
 gone = c.ok('experiments.discard', {'workspace': 'main', 'name': 'exp1'})
 check('an experiment is discarded', gone['lines'] and 'exp1' not in [it['name'] for it in c.ok('workspaces.list')['workspaces']], gone)
+
+# An experiment from a checkpoint, over a Git worktree, for an application.
+write(mnt + '/fromtest.txt', b'old\n')
+start_cp = c.ok('checkpoints.create', {'workspace': 'main', 'name': 'experiment start'})['ref']
+write(mnt + '/fromtest.txt', b'new\n')
+made = c.call('experiments.new', {'workspace': 'main', 'name': 'exp2', 'from': start_cp, 'application': 'editor-x', 'mountpoint': WORK + '/exp2-mnt'})
+check('experiments.new starts from a checkpoint', made.get('ok') and read(made['result']['experiment']['dir'] + '/fromtest.txt') == b'old\n', made)
+x2 = made.get('result', {}).get('experiment', {})
+check('the experiment names its application and when it started', x2.get('application') == 'editor-x' and x2.get('started') is not None, x2)
+check('no new checkpoint of the workspace was taken', any(start_cp in line for line in made.get('result', {}).get('lines', [])), made)
+bad = c.call('experiments.new', {'workspace': 'main', 'name': 'exp9', 'from': 'c999999'})
+check('an experiment from a checkpoint that isn\'t there is refused', code(bad) == 'refused' and 'exp9' not in [it['name'] for it in c.ok('workspaces.list')['workspaces']], bad)
+write(mnt + '/seed.txt', b'seed\n')
+quiet = ['-c', 'user.name=test', '-c', 'user.email=', '-c', 'commit.gpgsign=false']
+subprocess.run(['git', '-C', ws, 'init', '-q'], check=True)
+subprocess.run(['git', '-C', ws] + quiet + ['add', 'seed.txt'], check=True)
+subprocess.run(['git', '-C', ws] + quiet + ['commit', '-q', '-m', 'seed'], check=True)
+tree = WORK + '/tree'
+subprocess.run(['git', '-C', ws, 'worktree', 'add', '-q', tree], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+write(tree + '/only-here.txt', b'mine\n')
+made = c.call('experiments.new', {'workspace': 'main', 'name': 'exp3', 'dir': tree, 'overlay': True, 'from': start_cp, 'mountpoint': WORK + '/exp3-mnt'})
+check('overlay writes a checkpoint over a Git worktree of the workspace', made.get('ok') and read(tree + '/fromtest.txt') == b'old\n' and read(tree + '/e.txt') == read(ws + '/e.txt'), made)
+check('overlay deletes nothing, and names what the checkpoint doesn\'t have',
+      read(tree + '/only-here.txt') == b'mine\n' and os.path.exists(tree + '/.git') and any('only-here.txt' in line for line in made.get('result', {}).get('lines', [])), made)
+plain_dir = WORK + '/plain'
+os.makedirs(plain_dir)
+write(plain_dir + '/keep.txt', b'keep\n')
+bad = c.call('experiments.new', {'workspace': 'main', 'name': 'exp4', 'dir': plain_dir, 'overlay': True})
+check('overlay is refused over a directory that isn\'t a worktree', code(bad) == 'refused' and os.listdir(plain_dir) == ['keep.txt']
+      and 'exp4' not in [it['name'] for it in c.ok('workspaces.list')['workspaces']], bad)
+bad = c.call('experiments.new', {'workspace': 'main', 'name': 'exp5', 'dir': ws, 'overlay': True})
+check('overlay is refused over the workspace itself', code(bad) == 'refused', bad)
+for name in ('exp2', 'exp3'):
+    c.ok('experiments.discard', {'workspace': 'main', 'name': name})
+check('the experiments are discarded', not [it for it in c.ok('workspaces.list')['workspaces'] if it['experiment_of']])
+
+# The overview of a workspace whose history is known.
+fresh, fresh_mnt = WORK + '/fresh', WORK + '/fresh-mnt'
+os.makedirs(fresh)
+write(fresh + '/old1.txt', b'old one\n')
+write(fresh + '/old2.txt', b'old two\n')
+write(fresh + '/.amberignore', b'*.log\n')
+c.ok('workspaces.add', {'dir': fresh, 'name': 'fresh', 'mountpoint': fresh_mnt})
+open_workspace('fresh', fresh_mnt)
+until(lambda: c.ok('status', {'workspace': 'fresh'})['workspace']['protection'] == 'protected')
+write(fresh_mnt + '/new.txt', b'new\n')
+write(fresh_mnt + '/old1.txt', b'old one, changed\n')
+os.unlink(fresh_mnt + '/old2.txt')
+write(fresh_mnt + '/skip.log', b'not recorded\n')
+want = {'modified': 1, 'created': 1, 'deleted': 1}
+until(lambda: {k: c.ok('overview', {'workspace': 'fresh'})['recent'][k] for k in want} == want)
+ov = c.ok('overview', {'workspace': 'fresh'})
+shaped('overview has its shape', ov, OVERVIEW)
+check('overview counts the last day\'s changed files', {k: ov['recent'][k] for k in want} == want, ov['recent'])
+recorded = sum(r['bytes'] or 0 for name in ('old1.txt', 'old2.txt', 'new.txt', '.amberignore', 'skip.log')
+               for r in c.ok('history', {'workspace': 'fresh', 'path': name})['revisions'])
+check('logical storage is every recorded version\'s size', ov['storage']['logical'] == recorded and recorded > 0, (ov['storage'], recorded))
+check('physical storage is what the object store holds', ov['storage']['physical'] > 0, ov['storage'])
+check('exclusions are the built-in rules and .amberignore\'s', '.git/' in ov['exclusions'] and '*.log' in ov['exclusions'], ov['exclusions'])
+check('the writer of the last day is an application, by its process name', any(it['label'].startswith('python') and it['connected'] is None for it in ov['applications']), ov['applications'])
+main_ov = c.ok('overview', {'workspace': 'main'})
+check('a connected integration is an application', any(it['label'] == 'agent' and it['connected'] in (True, False) for it in main_ov['applications']), main_ov['applications'])
+c.ok('workspaces.unmount', {'name': 'fresh'})
+c.ok('workspaces.remove', {'name': 'fresh'})
 
 # A change in the backing directory, found by check.
 write(ws + '/outside.txt', b'written behind the mount\n')

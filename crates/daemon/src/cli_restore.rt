@@ -40,8 +40,11 @@ pub const USAGE: &str = "  amber review REF                       what a session
                                          preview reversing exactly those revisions, keeping later changes
   amber restore REF [PATH]... [--apply TOKEN] [--all] [--select PATH]... [--keep PATH]...
                                          preview restoring a checkpoint (cN) or a revision (vN)
+  amber restore vN --hunks               the changes from the file now to that revision, numbered
+  amber restore vN --hunk N... [--apply TOKEN] [--select PATH]
+                                         preview taking only those of them
   amber restores                         the restorations that were applied
-  amber experiment new NAME [--dir DIR] [--mountpoint DIR]
+  amber experiment new NAME [--dir DIR] [--mountpoint DIR] [--from cN] [--overlay] [--application LABEL]
                                          a workspace of its own for one attempt, from a checkpoint of this one
   amber experiment list | review NAME | diff NAME [PATH]... | compare [NAME]... | discard NAME
   amber experiment import NAME [PATH]... [--apply TOKEN] [--all] [--select PATH]... [--theirs PATH]... [--keep PATH]...
@@ -597,6 +600,80 @@ fn plan_revision(view: &View, root: &[u8], id: u64) -> Result<Plan, String> {
     })
 }
 
+/// The changes from what a file holds now to what revision `id` left, numbered from 0 in file
+/// order: the file's path, its bytes now, the revision's bytes, and the changes. Both have to be
+/// text that is there.
+pub fn revision_hunks(view: &View, root: &[u8], id: u64) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<diff::Hunk>), String> {
+    let change = view.changes.iter().find(|it| it.id == id).ok_or(format!("no revision v{} in this workspace", id))?;
+    let wanted = activity::after(change);
+    let (current, current_bytes) = view::current_state(root, &change.path);
+    let wanted_bytes = view.bytes(wanted);
+    if wanted == State::Absent || current == State::Absent || !is_plain_text(&wanted_bytes) || !is_plain_text(&current_bytes) {
+        return Err(format!(
+            "{} can't be taken in parts: the file now and the revision both have to be text that is there",
+            text::display(&change.path)
+        ));
+    }
+    let (now, then) = (current_bytes.unwrap_or_default(), wanted_bytes.unwrap_or_default());
+    let hunks = diff::hunks(&diff::lines(&now), &diff::lines(&then));
+    Ok((change.path.clone(), now, then, hunks))
+}
+
+/// The plan that takes only some of the changes from a file as it is now to what revision `id`
+/// left: the file now, with those changes made. It needs the user's choice, as any restore of a
+/// revision does; taking every change is the whole restore.
+pub fn plan_revision_hunks(view: &View, root: &[u8], id: u64, chosen: &[usize]) -> Result<Plan, String> {
+    let (path, now, then, hunks) = revision_hunks(view, root, id)?;
+    let mut chosen = chosen.to_vec();
+    chosen.sort();
+    chosen.dedup();
+    if chosen.is_empty() {
+        return Err("name the changes to take, by number".to_string());
+    }
+    if let Some(bad) = chosen.iter().find(|it| **it >= hunks.len()) {
+        return Err(format!("v{} has {} changes from the file now, numbered from 0; there is no {}", id, hunks.len(), bad));
+    }
+    if chosen.len() == hunks.len() {
+        return plan_revision(view, root, id);
+    }
+    let a = diff::lines(&now);
+    let b = diff::lines(&then);
+    let mut result: Vec<u8> = Vec::new();
+    let mut at = 0;
+    for (number, hunk) in hunks.iter().enumerate() {
+        if !chosen.contains(&number) {
+            continue;
+        }
+        for line in &a[at..hunk.a] {
+            result.extend_from_slice(line);
+        }
+        for line in &b[hunk.b..hunk.b + hunk.b_len] {
+            result.extend_from_slice(line);
+        }
+        at = hunk.a + hunk.a_len;
+    }
+    for line in &a[at..] {
+        result.extend_from_slice(line);
+    }
+    let (current, _) = view::current_state(root, &path);
+    let target = State::Present(amber_blake3::hash(&result));
+    let mut planned = judge(root, &path, target, Some(result), current, &|| None, Confidence::Observed, false, false);
+    if matches!(planned.decision, Decision::Review) {
+        planned.note = format!("takes {} of its {} changes", chosen.len(), hunks.len());
+    }
+    let numbers: Vec<String> = chosen.iter().map(|it| it.to_string()).collect();
+    let flags: Vec<String> = chosen.iter().map(|it| format!("--hunk {}", it)).collect();
+    let change = view.changes.iter().find(|it| it.id == id).ok_or(format!("no revision v{} in this workspace", id))?;
+    Ok(Plan {
+        kind: records::RESTORE_FILE,
+        command: "restore".to_string(),
+        source: format!("v{} {}", id, flags.join(" ")),
+        title: format!("Restore part of {} to revision v{}: changes {} of {}", text::display(&path), id, numbers.join(", "), hunks.len()),
+        facts: vec![format!("recorded {} UTC", View::stamp(change.time_ns, 0))],
+        files: if current == target { Vec::new() } else { vec![planned] },
+    })
+}
+
 fn decision_number(decision: Decision) -> u8 {
     match decision {
         Decision::OtherWorkspace => 0,
@@ -831,6 +908,18 @@ pub struct Choices {
     pub earlier: Vec<Vec<u8>>,
     pub keep: Vec<Vec<u8>>,
     pub all: bool,
+    /// Text that the user wrote or approved for a merged or conflicting file, by path.
+    pub edited: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+/// Whether the user may write their own text for a file of a plan: a merge or a conflict whose
+/// versions on both sides are text.
+pub fn may_edit(file: &Planned) -> bool {
+    matches!(file.decision, Decision::Merged | Decision::Conflict)
+        && file.earlier != State::Absent
+        && file.current != State::Absent
+        && is_plain_text(&file.earlier_bytes)
+        && is_plain_text(&file.current_bytes)
 }
 
 /// A restoration that ran.
@@ -879,15 +968,30 @@ pub fn apply_choices(target: &Target, live: Option<&Live>, plan: &Plan, choices:
         Ok(values.to_vec())
     };
     let (selects, earlier, keeps) = (named(&choices.select)?, named(&choices.earlier)?, named(&choices.keep)?);
+    for (path, text) in &choices.edited {
+        match plan.files.iter().find(|file| file.path == *path) {
+            None => return Err(Problem::Failed(format!("{} isn't a file of this plan", text::display(path)))),
+            Some(file) if !may_edit(file) => {
+                return Err(Problem::Failed(format!("{} can't take edited text: only a merged or conflicting text file can", text::display(path))))
+            }
+            Some(_) if text.len() as u64 > crate::store::MAX_CAPTURE => {
+                return Err(Problem::Failed(format!("{} can't take edited text: it is larger than Amber records", text::display(path))))
+            }
+            Some(_) => {}
+        }
+    }
     let all = choices.all;
     // The user confirms here, at Amber's own interface, a preview that was shown.
     let approval = planner::approval(Party::User, Party::User, true, shown);
     let mut steps: Vec<Step> = Vec::new();
     for file in &plan.files {
         let takes_earlier = earlier.contains(&file.path);
-        let selected = all || takes_earlier || selects.contains(&file.path);
+        let edit = choices.edited.iter().find(|it| it.0 == file.path).map(|it| it.1.as_slice());
+        let selected = all || takes_earlier || edit.is_some() || selects.contains(&file.path);
         let choice = if keeps.contains(&file.path) {
             Choice::KeepCurrent
+        } else if edit.is_some() {
+            Choice::TakeEdited
         } else if takes_earlier {
             Choice::TakeEarlier
         } else {
@@ -902,6 +1006,10 @@ pub fn apply_choices(target: &Target, live: Option<&Live>, plan: &Plan, choices:
             continue;
         }
         let (target, bytes) = match (choice, &file.merged) {
+            (Choice::TakeEdited, _) => match edit {
+                Some(edit) => (State::Present(amber_blake3::hash(edit)), Some(edit)),
+                None => continue,
+            },
             (Choice::TakeMerged, Some(merged)) => (State::Present(amber_blake3::hash(merged)), Some(merged.as_slice())),
             (Choice::TakeMerged, None) => continue,
             _ => (file.earlier, file.earlier_bytes.as_deref()),
@@ -999,6 +1107,7 @@ pub fn apply(target: &Target, live: Option<&Live>, plan: &Plan, args: &Args, giv
         earlier,
         keep: args.values(b"--keep").iter().map(|it| it.to_vec()).collect(),
         all: args.has(b"--all"),
+        edited: Vec::new(),
     };
     match apply_choices(target, live, plan, &choices, given)? {
         Applying::Stale => {
@@ -1044,8 +1153,18 @@ fn subject_of(args: &Args) -> Result<Subject, Problem> {
 /// `amber undo REF`, `amber undo vN [vM]...` and `amber restore REF [PATH]...`: the preview, or
 /// with `--apply TOKEN` the change.
 fn change(args: &[Vec<u8>], undo: bool) -> Result<u8, Problem> {
-    let args = Args::parse(args, &[b"--apply", b"--select", b"--earlier", b"--keep"], &[b"--all"])?;
+    let args = Args::parse(args, &[b"--apply", b"--select", b"--earlier", b"--keep", b"--hunk"], &[b"--all", b"--hunks"])?;
     let subject = subject_of(&args)?;
+    let mut chosen: Vec<usize> = Vec::new();
+    for word in args.values(b"--hunk") {
+        match text::number(word) {
+            Some(number) if number < 1 << 32 => chosen.push(number as usize),
+            _ => return usage("--hunk takes a change's number, as `amber restore vN --hunks` numbers them"),
+        }
+    }
+    if (!chosen.is_empty() || args.has(b"--hunks")) && (undo || !matches!(subject, Subject::Revision(_)) || args.positional.len() != 1) {
+        return usage("--hunk and --hunks go with the restore of one revision: `amber restore vN --hunk N`");
+    }
     match (undo, &subject) {
         (true, Subject::Checkpoint(_)) => return usage("a checkpoint is restored: `amber restore cN`"),
         (false, Subject::Session(_)) | (false, Subject::Group(_)) | (false, Subject::Restoration(_)) => {
@@ -1071,7 +1190,27 @@ fn change(args: &[Vec<u8>], undo: bool) -> Result<u8, Problem> {
     let live = client::live(&target);
     let view = View::load(&target)?;
     let root = root_of(&target, live.as_ref(), &view)?;
-    let plan = if revisions.is_empty() {
+    if args.has(b"--hunks") {
+        if let Subject::Revision(id) = subject {
+            let (path, now, then, hunks) = revision_hunks(&view, &root, id)?;
+            let (a, b) = (diff::lines(&now), diff::lines(&then));
+            println!("The changes from {} now to revision v{}, for --hunk N:", text::display(&path), id);
+            for (number, hunk) in hunks.iter().enumerate() {
+                println!("change {}:", number);
+                print!("{}", String::from_utf8_lossy(&diff::unified(&a, &b, &[*hunk], 3, true)));
+            }
+            if hunks.is_empty() {
+                println!("There is nothing to change.");
+            }
+        }
+        return Ok(0);
+    }
+    let plan = if !chosen.is_empty() {
+        match subject {
+            Subject::Revision(id) => plan_revision_hunks(&view, &root, id, &chosen)?,
+            _ => return usage("--hunk goes with the restore of one revision"),
+        }
+    } else if revisions.is_empty() {
         plan_for(&view, &root, &target, &subject, &filters)?
     } else {
         plan_undo_revisions(&view, &root, &revisions, is_apart(&target), client::now_ns())?

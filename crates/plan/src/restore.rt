@@ -133,6 +133,8 @@ pub enum Choice {
     TakeEarlier,
     /// Take the proposed merge.
     TakeMerged,
+    /// Write the text that the user edited from the merge, where the three versions are text.
+    TakeEdited,
 }
 
 /// The approval that a confirmation amounts to. Only the developer approves, and only at Amber's own
@@ -158,8 +160,11 @@ pub fn may_apply(decision: Decision, selected: bool, choice: Choice, approval: A
     ensures approved { result ≡ true → approval ≡ types.ApprovedByUser }
     ensures checkpoint { result ≡ true → checkpoint_durable ≡ true }
     ensures reviewed { result ≡ true → (decision ≡ types.Exact) ⊎ (selected ≡ true) }
-    ensures conflict { result ≡ true → decision ≡ types.Conflict → choice ≡ types.TakeEarlier }
-    ensures merged { result ≡ true → decision ≡ types.Merged → (choice ≡ types.TakeMerged) ⊎ (choice ≡ types.TakeEarlier) }
+    ensures conflict { result ≡ true → decision ≡ types.Conflict → (choice ≡ types.TakeEarlier) ⊎ (choice ≡ types.TakeEdited) }
+    ensures merged {
+        result ≡ true → decision ≡ types.Merged
+        → (choice ≡ types.TakeMerged) ⊎ ((choice ≡ types.TakeEarlier) ⊎ (choice ≡ types.TakeEdited))
+    }
     ensures untouched {
         result ≡ true
         → (decision ≢ types.OtherWorkspace) × (decision ≢ types.MissingHistory) × (decision ≢ types.AlreadyRestored)
@@ -171,8 +176,8 @@ pub fn may_apply(decision: Decision, selected: bool, choice: Choice, approval: A
     match decision {
         Decision::Exact => !matches!(choice, Choice::KeepCurrent),
         Decision::Review => selected && !matches!(choice, Choice::KeepCurrent),
-        Decision::Merged => selected && matches!(choice, Choice::TakeMerged | Choice::TakeEarlier),
-        Decision::Conflict => selected && matches!(choice, Choice::TakeEarlier),
+        Decision::Merged => selected && matches!(choice, Choice::TakeMerged | Choice::TakeEarlier | Choice::TakeEdited),
+        Decision::Conflict => selected && matches!(choice, Choice::TakeEarlier | Choice::TakeEdited),
         Decision::OtherWorkspace | Decision::MissingHistory | Decision::AlreadyRestored => false,
     }
 }
@@ -258,7 +263,7 @@ mod tests {
     #[test]
     fn nothing_applies_without_approval_and_a_checkpoint() {
         for decision in DECISIONS {
-            for choice in [Choice::Undecided, Choice::KeepCurrent, Choice::TakeEarlier, Choice::TakeMerged] {
+            for choice in [Choice::Undecided, Choice::KeepCurrent, Choice::TakeEarlier, Choice::TakeMerged, Choice::TakeEdited] {
                 assert!(!may_apply(decision, true, choice, Approval::NotApproved, true));
                 assert!(!may_apply(decision, true, choice, Approval::ApprovedByUser, false));
             }
@@ -278,6 +283,11 @@ mod tests {
         assert!(!may_apply(Decision::Conflict, true, Choice::TakeMerged, yes, true));
         assert!(!may_apply(Decision::Conflict, false, Choice::TakeEarlier, yes, true));
         assert!(may_apply(Decision::Conflict, true, Choice::TakeEarlier, yes, true));
+        // The user's own text, for a conflict or a merge, and only for a file they selected.
+        assert!(may_apply(Decision::Conflict, true, Choice::TakeEdited, yes, true));
+        assert!(!may_apply(Decision::Conflict, false, Choice::TakeEdited, yes, true));
+        assert!(may_apply(Decision::Merged, true, Choice::TakeEdited, yes, true));
+        assert!(!may_apply(Decision::Merged, false, Choice::TakeEdited, yes, true));
         for decision in [Decision::OtherWorkspace, Decision::MissingHistory, Decision::AlreadyRestored] {
             assert!(!may_apply(decision, true, Choice::TakeEarlier, yes, true));
         }

@@ -261,7 +261,112 @@ fn write_new(path: &[u8], bytes: &[u8], mode: u32) -> Result<(), i32> {
     result
 }
 
-/// `amber experiment new NAME [--dir DIR] [--mountpoint DIR]`
+/// Opens each directory of `path` below `root`, making the ones that are missing, and gives the last
+/// and the file's name in it. No symlink is followed and nothing leads out of `root`.
+fn parent_beneath<'a>(root: u32, path: &'a [u8]) -> Result<(u32, &'a [u8]), i32> {
+    let parts: Vec<&[u8]> = path.split(|byte| *byte == b'/').collect();
+    let name = parts[parts.len() - 1];
+    let mut at = sys::open_beneath(root, b".", sys::O_RDONLY | sys::O_DIRECTORY, 0)?;
+    for part in &parts[..parts.len() - 1] {
+        let flags = sys::O_RDONLY | sys::O_DIRECTORY | sys::O_NOFOLLOW;
+        let next = match sys::open_beneath(at, part, flags, 0) {
+            Err(sys::ENOENT) => match sys::mkdir_at(at, part, 0o755) {
+                Ok(()) | Err(sys::EEXIST) => sys::open_beneath(at, part, flags, 0),
+                Err(errno) => Err(errno),
+            },
+            other => other,
+        };
+        sys::close(at);
+        at = next?;
+    }
+    Ok((at, name))
+}
+
+/// Writes `bytes` in a new file in `dir` and renames it onto `name`. A file that is there keeps its
+/// mode; anything there that isn't a regular file is left, and refused.
+fn overlay_in(dir: u32, name: &[u8], bytes: &[u8], mode: u32) -> Result<(), i32> {
+    let mode = match sys::stat_at(dir, name) {
+        Ok(stat) if stat.mode & sys::S_IFMT == sys::S_IFREG => stat.mode & 0o7777,
+        Ok(_) => return Err(sys::EISDIR),
+        Err(sys::ENOENT) => mode,
+        Err(errno) => return Err(errno),
+    };
+    let mut staged = b".amber-overlay-".to_vec();
+    staged.extend_from_slice(name);
+    let _ = sys::unlink_at(dir, &staged, false);
+    let fd = sys::open_beneath(dir, &staged, sys::O_WRONLY | sys::O_CREAT | sys::O_EXCL | sys::O_NOFOLLOW, 0o600)?;
+    let mut written = 0;
+    let mut result = Ok(());
+    while written < bytes.len() && result.is_ok() {
+        match sys::write(fd, &bytes[written..]) {
+            Ok(0) => result = Err(sys::EIO),
+            Ok(count) => written += count,
+            Err(sys::EINTR) => {}
+            Err(errno) => result = Err(errno),
+        }
+    }
+    let result = result.and_then(|()| sys::fchmod(fd, mode));
+    sys::close(fd);
+    let result = result.and_then(|()| sys::rename_at(dir, &staged, dir, name, false));
+    if result.is_err() {
+        let _ = sys::unlink_at(dir, &staged, false);
+    }
+    result
+}
+
+/// Writes `bytes` over the file at `path` below `root`.
+fn overlay_file(root: u32, path: &[u8], bytes: &[u8], mode: u32) -> Result<(), i32> {
+    let (dir, name) = parent_beneath(root, path)?;
+    let result = overlay_in(dir, name, bytes, mode);
+    sys::close(dir);
+    result
+}
+
+/// The tracked files below `root` whose paths aren't in `known`, which is in path order. Ignored
+/// directories, such as `.git`, aren't read.
+fn files_not_in(root: u32, rules: &amber_core::ignore::Rules, known: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pending: Vec<Vec<u8>> = vec![Vec::new()];
+    while let Some(dir) = pending.pop() {
+        let names = match crate::store::list_dir(root, if dir.is_empty() { b"." } else { dir.as_slice() }) {
+            Ok(names) => names,
+            Err(_) => continue,
+        };
+        for name in names {
+            let mut path = dir.clone();
+            if !path.is_empty() {
+                path.push(b'/');
+            }
+            path.extend_from_slice(&name);
+            let kind = match sys::stat_at(root, &path) {
+                Ok(stat) => stat.mode & sys::S_IFMT,
+                Err(_) => continue,
+            };
+            let components: Vec<Vec<u8>> = path.split(|byte| *byte == b'/').map(|it| it.to_vec()).collect();
+            let is_dir = kind == sys::S_IFDIR;
+            if !rules.is_tracked(&components, is_dir) {
+                continue;
+            }
+            if is_dir {
+                pending.push(path);
+            } else if kind == sys::S_IFREG && known.binary_search(&path).is_err() {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A checkpoint named on the command line: `cN`.
+pub fn checkpoint_named(word: &[u8]) -> Option<u64> {
+    match word.split_first() {
+        Some((b'c', digits)) => text::number(digits),
+        _ => None,
+    }
+}
+
+/// `amber experiment new NAME [--dir DIR] [--mountpoint DIR] [--from cN] [--overlay] [--application LABEL]`
 fn new(args: &Args) -> Result<u8, Problem> {
     let name = match args.positional.get(1) {
         Some(name) if args.positional.len() == 2 => name.clone(),
@@ -288,9 +393,59 @@ fn new(args: &Args) -> Result<u8, Problem> {
         None => default_dir(&name).ok_or("set HOME or XDG_DATA_HOME, or name the experiment's directory with --dir".to_string())?,
     };
     let filled = has_entries(&dir).map_err(|errno| format!("can't read {}: {}", text::display(&dir), crate::describe(errno)))?;
+    let from = match args.value(b"--from") {
+        Some(word) => match checkpoint_named(word) {
+            Some(id) => Some(id),
+            None => return cli_restore::usage("--from takes a checkpoint of the workspace, such as c7"),
+        },
+        None => None,
+    };
+    let overlay = args.has(b"--overlay");
+    if overlay {
+        // Only a Git worktree of the workspace's own repository is written over: a directory that
+        // holds the same project, under version control of its own.
+        let resolved = match crate::canonical(&dir) {
+            Ok((fd, path)) => {
+                sys::close(fd);
+                path
+            }
+            Err(errno) => {
+                return failed(format!("--overlay writes over a directory that is there; can't open {}: {}", text::display(&dir), crate::describe(errno)))
+            }
+        };
+        let mut trees: Vec<Vec<u8>> = Vec::new();
+        for tree in workspace::other_worktrees(&main_entry.backing) {
+            if let Ok((fd, path)) = crate::canonical(&tree) {
+                sys::close(fd);
+                trees.push(path);
+            }
+        }
+        if !trees.contains(&resolved) || resolved == main_entry.backing {
+            return failed(format!(
+                "--overlay writes only over a Git worktree of the repository of {}, and {} isn't one; `git worktree add DIR` makes one",
+                text::display(&main_entry.name),
+                text::display(&resolved)
+            ));
+        }
+    }
 
-    // What the experiment starts from is recorded in the workspace's own history first.
-    let (start, whole) = checkpoint(&main, format!("before experiment {}", shown).as_bytes())?;
+    // What the experiment starts from is recorded in the workspace's own history first, or is the
+    // checkpoint that was named.
+    let (start, whole) = match from {
+        Some(id) => {
+            let view = View::load(&main)?;
+            let found = view.checkpoint(id).map(|it| (it.complete, it.scoped));
+            drop(view);
+            match found {
+                Some((_, true)) => {
+                    return failed(format!("c{} holds only the files that a restoration was about to change; name a checkpoint of the whole workspace", id))
+                }
+                Some((complete, false)) => (id, complete),
+                None => return failed(format!("no checkpoint c{} in the workspace {}", id, text::display(&main_entry.name))),
+            }
+        }
+        None => checkpoint(&main, format!("before experiment {}", shown).as_bytes())?,
+    };
     println!("checkpoint c{} of {} holds what the experiment starts from", start, text::display(&main_entry.name));
     if !whole {
         println!("  it is incomplete: `amber checkpoint show c{}` lists the files that it couldn't hold", start);
@@ -325,7 +480,7 @@ fn new(args: &Args) -> Result<u8, Problem> {
         name: Some(name.clone()),
         mountpoint: args.value(b"--mountpoint").map(|it| it.to_vec()),
         state: None,
-        application: None,
+        application: args.value(b"--application").map(|it| it.to_vec()),
         automount: false,
         hide_history: main_entry.hide_history,
         git_exclude: false,
@@ -337,7 +492,68 @@ fn new(args: &Args) -> Result<u8, Problem> {
         }
         return Ok(code);
     }
-    if filled {
+    if filled && overlay {
+        // The worktree's files become the checkpoint's. Nothing is deleted: a file that the
+        // checkpoint doesn't hold is left, and named.
+        let partial = |message: String| {
+            format!("{}; the experiment is registered, and part of the checkpoint's files were written: `amber experiment discard {}` drops it", message, shown)
+        };
+        let view = View::load(&main).map_err(&partial)?;
+        let files = view.store.checkpoint_files(start).map_err(|errno| partial(format!("can't read checkpoint c{}: {}", start, crate::describe(errno))))?;
+        let root = cli_restore::root_of(&main, None, &view).map_err(&partial)?;
+        let dir_fd = sys::open_absolute(&dir, sys::O_RDONLY | sys::O_DIRECTORY, 0)
+            .map_err(|errno| partial(format!("can't open {}: {}", text::display(&dir), crate::describe(errno))))?;
+        let (mut written, mut skipped) = (0, 0);
+        let mut known: Vec<Vec<u8>> = Vec::new();
+        for file in &files {
+            known.push(file.path.clone());
+            let bytes = match (file.state, stays_below(&file.path)) {
+                (State::Present(_), true) => view.bytes(file.state),
+                _ => None,
+            };
+            let bytes = match bytes {
+                Some(bytes) => bytes,
+                None => {
+                    if file.state != State::Absent {
+                        skipped += 1;
+                    }
+                    continue;
+                }
+            };
+            let mode = crate::view::mode_at(&root, &file.path).unwrap_or(0o644);
+            match overlay_file(dir_fd, &file.path, &bytes, mode) {
+                Ok(()) => written += 1,
+                Err(errno) => {
+                    println!("  left {}: {}", text::display(&file.path), crate::describe(errno));
+                    skipped += 1;
+                }
+            }
+        }
+        drop(view);
+        known.sort();
+        let mut ignore_path = dir.clone();
+        ignore_path.extend_from_slice(b"/.amberignore");
+        let ignore_file = client::read_file(&ignore_path, 1 << 20).ok().flatten().unwrap_or_default();
+        let rules = match amber_core::ignore::Rules::new(&ignore_file) {
+            Ok(rules) => Some(rules),
+            Err(_) => amber_core::ignore::Rules::new(b"").ok(),
+        };
+        let left = match &rules {
+            Some(rules) => files_not_in(dir_fd, rules, &known),
+            None => Vec::new(),
+        };
+        sys::close(dir_fd);
+        println!("wrote {} files of checkpoint c{} over {}", written, start, text::display(&dir));
+        if skipped > 0 {
+            println!("  {} files that the checkpoint couldn't hold, or that couldn't be written, were left as they are", skipped);
+        }
+        if !left.is_empty() {
+            println!("  {} files there aren't in the checkpoint, and were left:", left.len());
+            for path in &left {
+                println!("  kept {}", text::display(path));
+            }
+        }
+    } else if filled {
         // A directory with files in it is the user's, such as a Git worktree. It is used as it is.
         println!("{} has files, and is used as it is", text::display(&dir));
     } else {
@@ -659,7 +875,11 @@ fn discard(args: &Args) -> Result<u8, Problem> {
 
 /// Runs `amber experiment ...`.
 pub fn run(args: &[Vec<u8>]) -> Result<u8, Problem> {
-    let args = Args::parse(args, &[b"--dir", b"--mountpoint", b"--apply", b"--select", b"--theirs", b"--keep"], &[b"--all", b"--stat"])?;
+    let args = Args::parse(
+        args,
+        &[b"--dir", b"--mountpoint", b"--apply", b"--select", b"--theirs", b"--keep", b"--from", b"--application"],
+        &[b"--all", b"--stat", b"--overlay"],
+    )?;
     match args.positional.first().map(|it| it.as_slice()) {
         Some(b"new") => new(&args),
         Some(b"list") => list(&args),
