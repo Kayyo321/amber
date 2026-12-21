@@ -508,6 +508,78 @@ impl Store {
         }
     }
 
+    /// Whether the text that integrations send with their tasks is stored: a session's name and
+    /// task, a result's summary, a proposal's note. It is, unless the user turned it off.
+    pub fn keeps_task_text(&self) -> bool {
+        match self.db.query("SELECT value FROM meta WHERE key = ?1", &[Value::Blob(b"task_text".to_vec())], 1) {
+            Ok(rows) => rows.first().map(|row| int_at(row, 0) != 0).unwrap_or(true),
+            Err(_) => true,
+        }
+    }
+
+    pub fn set_task_text(&mut self, keep: bool) -> Result<(), i32> {
+        self.need_current()?;
+        self.transaction(|store| {
+            store
+                .db
+                .execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)", &[Value::Blob(b"task_text".to_vec()), Value::Int(keep as i64)])
+                .map_err(db_error)?;
+            Ok(())
+        })
+    }
+
+    /// What `forget_path` would drop: the path's revisions other than a present file's latest, and
+    /// how many checkpoints hold a version of it.
+    pub fn forgettable(&self, path: &[u8]) -> Result<(Vec<u64>, u64), i32> {
+        self.need_current()?;
+        let rows = self
+            .db
+            .query(
+                "SELECT id FROM revisions WHERE path = ?1
+                 AND id NOT IN (SELECT revision FROM live_paths WHERE path = ?1 AND present = 1 AND revision IS NOT NULL)
+                 ORDER BY id",
+                &[Value::Blob(path.to_vec())],
+                1,
+            )
+            .map_err(db_error)?;
+        let held = self
+            .db
+            .query("SELECT count(*) FROM checkpoint_files WHERE path = ?1 AND object IS NOT NULL", &[Value::Blob(path.to_vec())], 1)
+            .map_err(db_error)?;
+        Ok((rows.iter().map(|row| int_at(row, 0) as u64).collect(), held.first().map(|row| int_at(row, 0) as u64).unwrap_or(0)))
+    }
+
+    /// Removes a path's history at the user's request: its revisions, and the versions that
+    /// checkpoints hold of it, which they then list as not held. A file that is there keeps the one
+    /// revision that says what it holds now. Objects that nothing else references are queued for
+    /// deletion; `roots` are the objects that open handles read. Returns the revisions dropped,
+    /// and the objects queued with their bytes.
+    pub fn forget_path(&mut self, path: &[u8], roots: &[Digest]) -> Result<(Vec<u64>, u64, u64), i32> {
+        let (revisions, _) = self.forgettable(path)?;
+        let owned = path.to_vec();
+        self.transaction(|store| {
+            store
+                .db
+                .execute(
+                    "UPDATE checkpoints SET complete = 0 WHERE id IN (SELECT checkpoint FROM checkpoint_files WHERE path = ?1 AND object IS NOT NULL)",
+                    &[Value::Blob(owned.clone())],
+                )
+                .map_err(db_error)?;
+            store
+                .db
+                .execute(
+                    "UPDATE checkpoint_files SET state = 3, object = NULL, reason = ?2 WHERE path = ?1 AND object IS NOT NULL",
+                    &[Value::Blob(owned.clone()), Value::Blob(b"its history was removed on request".to_vec())],
+                )
+                .map_err(db_error)?;
+            // The revision that stays, if one does, no longer says what the file held before it.
+            store.db.execute("UPDATE revisions SET prior_state = 0, prior = NULL WHERE path = ?1", &[Value::Blob(owned.clone())]).map_err(db_error)?;
+            Ok(())
+        })?;
+        let (objects, bytes) = self.drop_and_queue(&revisions, roots)?;
+        Ok((revisions, objects, bytes))
+    }
+
     /// Records the backing tree's identity and path, in one transaction.
     pub fn set_backing(&mut self, fsid: u64, ino: u64, path: &[u8]) -> Result<(), i32> {
         let path = path.to_vec();

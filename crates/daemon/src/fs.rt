@@ -304,6 +304,17 @@ impl<B: Backing> Fs<B> {
 
     /// Runs retention and collection between two requests, and takes what it dropped out of `.amber`.
     /// Open history handles hold their bytes already, and their objects stay pinned.
+    /// Removes a path's history at the user's request. An object that an open history handle
+    /// reads stays until the handle closes and the next collection runs.
+    pub fn forget_history(&mut self, path: &[u8]) -> Result<(Vec<u64>, u64, u64), i32> {
+        let pinned = self.capture.pinned();
+        let forgotten = self.capture.store.forget_path(path, &pinned)?;
+        self.history.remove(&forgotten.0);
+        // Deleting the queued objects can wait for the next collection if it fails here.
+        let _ = self.capture.store.replay_deletions();
+        Ok(forgotten)
+    }
+
     pub fn collect(&mut self, max_bytes: Option<u64>, grace: u64) -> Result<collection::Report, i32> {
         let pinned = self.capture.pinned();
         let report = collection::run(&mut self.capture.store, max_bytes, grace, &pinned)?;

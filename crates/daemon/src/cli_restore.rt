@@ -42,7 +42,10 @@ pub const USAGE: &str = "  amber review REF                       what a session
                                          a workspace of its own for one attempt, from a checkpoint of this one
   amber experiment list | review NAME | diff NAME [PATH]... | compare [NAME]... | discard NAME
   amber experiment import NAME [PATH]... [--apply TOKEN] [--all] [--select PATH]... [--theirs PATH]... [--keep PATH]...
-                                         preview bringing an experiment's changes into the workspace it came from";
+                                         preview bringing an experiment's changes into the workspace it came from
+  amber privacy                          what history holds, who can read it, and the settings below
+  amber privacy task-text on|off         whether text that integrations send with their tasks is stored
+  amber forget PATH [--yes]              remove a file's history; without --yes, say what would go";
 
 /// Runs `command` if it is one of this family's, and returns its exit status.
 pub fn run(command: &[u8], args: &[Vec<u8>]) -> Option<u8> {
@@ -53,6 +56,8 @@ pub fn run(command: &[u8], args: &[Vec<u8>]) -> Option<u8> {
         b"restore" => change(args, false),
         b"restores" => restores(args),
         b"experiment" => crate::experiment::run(args),
+        b"privacy" => privacy(args),
+        b"forget" => forget(args),
         _ => return None,
     };
     Some(match result {
@@ -986,5 +991,95 @@ fn restores(args: &[Vec<u8>]) -> Result<u8, Problem> {
     } else {
         print!("{}", render::table(&["", &format!("when ({})", amber_review::when::zone(offset)), "kind", "of", "changed", "state", "before"], &rows, &args.style()));
     }
+    Ok(0)
+}
+
+/// The path as the index names it: relative to the workspace's root. A path below the mountpoint
+/// or the backing directory is taken as the file there.
+fn relative_to(target: &Target, path: &[u8]) -> Vec<u8> {
+    for root in [&target.mountpoint, &target.backing].into_iter().flatten() {
+        if path.len() > root.len() + 1 && path.starts_with(root) && path[root.len()] == b'/' {
+            return path[root.len() + 1..].to_vec();
+        }
+    }
+    path.strip_prefix(b"./").unwrap_or(path).to_vec()
+}
+
+/// `amber forget PATH [--yes]`: removes a file's history. A file that is still there keeps the
+/// one revision that records what it holds now; its bytes are in the workspace anyway.
+fn forget(args: &[Vec<u8>]) -> Result<u8, Problem> {
+    let args = Args::parse(args, &[], &[b"--yes"])?;
+    let path = match args.positional.as_slice() {
+        [path] => path.clone(),
+        _ => return usage("forget takes one PATH"),
+    };
+    let target = client::resolve(&args, None)?;
+    let path = relative_to(&target, &path);
+    let shown = text::display(&path);
+    let view = View::load(&target)?;
+    let (revisions, held) = view.store.forgettable(&path).map_err(|errno| format!("can't read amber.db: {}", crate::describe(errno)))?;
+    let known = view.changes.iter().any(|it| it.path == path);
+    drop(view);
+    if !known {
+        return Err(Problem::Failed(format!("history holds nothing of {}", shown)));
+    }
+    if !args.has(b"--yes") {
+        println!("This would remove {} of {} from history, and its versions from {}.", plural(revisions.len() as u64, "revision"), shown, plural(held, "checkpoint"));
+        println!("Sessions and restorations that touched it will say that its history is gone. This can't be undone.");
+        println!("A file that is still in the workspace keeps its current content, and one revision that records it.");
+        println!("Bytes that another file's history also holds stay, for that file.");
+        println!("To remove it: amber forget {} --yes", shown);
+        return Ok(0);
+    }
+    let (lines, code) = client::send(&target, &Command::new(b"forget", &[&path]))?;
+    client::print_reply(&lines);
+    Ok(code)
+}
+
+fn plural(count: u64, noun: &str) -> String {
+    format!("{} {}{}", count, noun, if count == 1 { "" } else { "s" })
+}
+
+/// `amber privacy` and `amber privacy task-text on|off`.
+fn privacy(args: &[Vec<u8>]) -> Result<u8, Problem> {
+    let args = Args::parse(args, &[], &[])?;
+    let target = client::resolve(&args, None)?;
+    match args.positional.as_slice() {
+        [] => {}
+        [setting, value] if setting == b"task-text" && (value == b"on" || value == b"off") => {
+            let (lines, code) = client::send(&target, &Command::new(b"setting", &[b"task-text", value]))?;
+            if code != 0 {
+                client::print_reply(&lines);
+                return Ok(code);
+            }
+            println!(
+                "{}",
+                if value == b"on" {
+                    "From now on, the names, task descriptions, summaries and notes that integrations send are stored."
+                } else {
+                    "From now on, the names, task descriptions, summaries and notes that integrations send are not stored. What is stored already stays; `amber session delete` removes a session's."
+                }
+            );
+            return Ok(0);
+        }
+        _ => return usage("privacy takes nothing, or task-text on|off"),
+    }
+    let view = View::load(&target)?;
+    let counts = view.store.counts().map_err(|errno| format!("can't read amber.db: {}", crate::describe(errno)))?;
+    println!("History of this workspace: {} of {}, {} stored bytes.", plural(counts[0] as u64, "revision"), plural(counts[1] as u64, "object"), counts[2]);
+    println!("  It is kept in {}, outside the workspace, readable by you alone.", text::display(&target.state));
+    println!("  It holds earlier versions of tracked files, including files that were deleted since.");
+    match target.entry.as_ref().map(|it| it.hide_history) {
+        Some(true) => println!("In the mount: .amber is hidden, so a program that reads the workspace's folder finds no history there."),
+        Some(false) => println!("In the mount: .amber shows history read-only. A program that indexes the folder can read it; register with --hide-history to hide it."),
+        None => println!("In the mount: .amber shows history read-only unless it was mounted with --hide-history."),
+    }
+    println!(
+        "Text from integrations (session names, task descriptions, summaries, notes): {}.",
+        if view.store.keeps_task_text() { "stored; `amber privacy task-text off` stops that" } else { "not stored" }
+    );
+    println!("Not captured: what .amberignore and the built-in rules leave out. A rule added later removes nothing that is stored.");
+    println!("To remove a file's history: amber forget PATH. To see what is held: amber activity, amber history PATH.");
+    println!("None of this is access control: any program that runs as you can read the state directory.");
     Ok(0)
 }

@@ -393,6 +393,36 @@ check "deleting a checkpoint is refused for a missing one" exits 1 "$amber" chec
 stop "$c/mnt"
 check "after unmount the tree is ordinary" test "$(ls -A "$c/backing" | grep -c amber)" = 0
 
+echo "# privacy"
+f=$work/forget
+mkdir -p "$f/backing"
+echo public > "$f/backing/keep.txt"
+start "$f/backing" "$f/mnt" "$f/state"
+echo "SECRET=hunter2" > "$f/mnt/.env"
+echo "SECRET=rotated" > "$f/mnt/.env"
+echo two > "$f/mnt/keep.txt"
+"$amber" checkpoint create with-secret --state "$f/state" > /dev/null
+rm "$f/mnt/.env"
+objects() {
+    find "$f/state/objects" -type f | wc -l
+}
+before=$(objects)
+check "the privacy summary says it is no access control" says "None of this is access control" "$amber" privacy --state "$f/state"
+check "forget without --yes removes nothing" says "This would remove 3 revisions" "$amber" forget .env --state "$f/state"
+check "nothing was removed yet" test "$(objects)" = "$before"
+check "forget refuses a path with no history" exits 1 "$amber" forget nope --state "$f/state" --yes
+check "forget removes the file's history" says "revisions removed: 3" "$amber" forget .env --state "$f/state" --yes
+check "forget deletes the objects" test "$(objects)" = "$((before - 2))"
+check "the history has nothing of it" exits 1 "$amber" history .env --state "$f/state"
+check "the mount's history has nothing of it" test -z "$(ls -A "$f/mnt/.amber/deleted" 2> /dev/null)"
+check "the checkpoint says that it no longer holds the file" says "removed on request" "$amber" checkpoint show c1 --state "$f/state"
+check "the checkpoint keeps its other files" says "keep.txt" "$amber" checkpoint show c1 --state "$f/state"
+check "collection finds nothing broken afterwards" exits 0 "$amber" gc --state "$f/state" --grace 0
+stop "$f/mnt"
+check "forget works without a mount" says "objects removed: 1" "$amber" forget keep.txt --state "$f/state" --yes
+check "a present file keeps the revision of what it holds" says "revisions: 1" "$amber" status --state "$f/state"
+check "the present file is untouched" holds "$f/backing/keep.txt" two
+
 echo "# experiments"
 p=$work/proj
 mkdir -p "$p/src"
