@@ -9,7 +9,7 @@ Amber mounts a separate view of an existing backing directory. The backing files
 ### Supported v1 scope
 
 - One local x86-64 Linux daemon per backing tree and state directory, owned by one user; no `allow_other` or cross-user history access. Backing storage and state must use local filesystems with the required rename, locking, and sync semantics.
-- Regular single-link files and directories; basic reads, writes, truncates, directory operations, and regular-file renames. Symlink traversal, hard links, special files, writable shared mappings, writeback caching, directory renames, rename exchange and cross-mount operations are not supported in v1. Return an explicit error for unsupported operations rather than claiming transparent POSIX passthrough.
+- Regular single-link files and directories; basic reads, writes, truncates, directory operations, and regular-file renames. Symlink traversal, hard links, special files, writable shared mappings, writeback caching, directory renames, rename exchange and cross-mount operations are not supported in v1. Return an explicit error for unsupported operations rather than claiming transparent POSIX passthrough. A file that is open for writing through the mount has one writer: a second writable open, an unlink or a rename of it fails with `EBUSY` until it is closed, also under ignored paths such as `.git/`. The mount is `noexec`.
 - No versioning of metadata-only changes. A change made past the mount, in the backing directory or while nothing is mounted, isn't captured as it happens: a reconcile walk finds it afterwards and records the file's new content as an external change, without its writer or the states in between (section 10). An advisory lock coordinates Amber instances, not ordinary writers. Refuse configurations that Amber can detect violate these assumptions.
 - No distributed sync, encryption at rest, multi-user isolation policy, or macOS/Windows support in v1. Restoring is guarded and per file (section 12); it is not a snapshot rollback.
 - The graphical client in `gui/` is outside the trusted computing base: it renders what `amber client` gives it ([client protocol 1](client-protocol.md)) and decides nothing. [GUI feasibility](gui.md) holds the evaluation and the decision. Every operation is also a command.
@@ -50,6 +50,8 @@ Use the compiler and proof kernel from `RATTLE_COMMIT` on x86-64 Linux. The daem
 | A participant is confirmed only by a registration or a dedicated workspace; a profile, a process name or a user's window never confirms it | `evidence::attribute` (`confirmed`, `labels`) |
 | Only a confirmed, fully covered, unchanged file is restored without review | `restore::decide` (`exact`, `later_changes`), `restore::may_apply` (`reviewed`, `untouched`) |
 | A conflict is applied only with the earlier state or the user's edited text; a merge only as merged, earlier or edited | `restore::may_apply` (`conflict`, `merged`) |
+| Edited text is taken only for a merged or conflicting file, never in place of an exact or reviewed restore | `restore::may_apply` (`edited`) |
+| A workspace's own mount is called protected only while its protection is | `coverage::mount_sight` (`local`) |
 | A retrospective session gets the coverage that its revisions have | `session::window` (`complete`, `inactive`), `evidence::inherit` |
 | A missing or inferred integration event is never a registration | `integration::boundary` (`registered`, `missing`, `inferred`) |
 | A disconnected integration is served nothing, and no integration applies a restoration | `integration::serves` (`connected`, `declared`, `never_applies`) |
@@ -221,7 +223,7 @@ Editors write a temp file and rename it over the target. v1 does not record revi
 | `.#file` (`.#*`) | Emacs lock |
 | `4913` | Vim probe file |
 
-Matching is on the final path component. Creates, writes, and unlinks of these names pass through to the backing directory and produce no `revisions` row.
+Matching is on the final path component. Creates, writes, and unlinks of these names pass through to the backing directory and produce no `revisions` row. Editors' other working files are left out by the built-in ignore rules of section 8, which a user rule can negate: Vim's other swap names and probes (`.*.sw?`, `.*.swpx`), Kate's swap (`*.kate-swp`) and backup copies (`*~`). nano's emergency `*.save` holds unsaved work and stays tracked.
 
 ### Rename coalescing
 
@@ -252,7 +254,9 @@ Built-in defaults, applied even without a file:
 - `node_modules/`
 - `target/`
 - `bazel-*`
-- `*.swp`
+- `*.swp`, `.*.sw?`, `.*.swpx`
+- `*.kate-swp`
+- `*~`
 - `.DS_Store`
 
 Read rules once per mount; edits apply at the next mount. Specify precedence, anchoring, escaped characters and directory matching in tests; built-in defaults run first and user rules run in file order (last match wins). Evaluate descendants consistently with ignored parents. Force the root `.amberignore` to remain tracked. Treat rules as byte patterns over mount-relative components. Parse failures block mount with a diagnostic. Ignores are not secure deletion and do not erase previously retained versions.
@@ -276,7 +280,7 @@ A workspace is a backing directory with a name, a mountpoint and a state directo
 
 `amber workspace add DIR` refuses a backing directory that is already registered, overlaps another workspace's backing directory, mountpoint or state, holds a real `.amber`, or is on a filesystem that fails the mount's checks. It reports the Git branch or detached commit by reading `.git` (also for a linked worktree), and with `--git-exclude` adds `/.amber/` to the repository's `info/exclude`; it never writes there unasked. A registered workspace's first mount records every tracked file and makes a baseline checkpoint.
 
-`amber workspace open NAME` mounts it and serves it in the foreground; a second open of a mounted workspace is refused. `amber service install` writes a systemd user unit per chosen workspace (`amber-NAME.service`, `Restart=on-failure`, stopped by `amber unmount`) and its enabling link under the user's configuration directory. Nothing runs as root. Amber can't start a process, so it prints the `systemctl --user` command that makes systemd read the units rather than running it.
+`amber workspace open NAME` mounts it and serves it in the foreground; a second open of a mounted workspace is refused. `amber service install` writes a systemd user unit per chosen workspace (`amber-NAME.service`, `Restart=on-failure`, stopped with `amber workspace close`; a workspace closed by hand stays closed) and its enabling link under the user's configuration directory. Nothing runs as root. Amber can't start a process, so it prints the `systemctl --user` command that makes systemd read the units rather than running it.
 
 `amber status` and `amber workspace status` say **protected** only when `coverage::protection` does: the workspace is mounted at its registered mountpoint with its own state, its daemon answers, capture isn't suspended, nothing awaits recovery, and no tracked file is known to have changed outside the mount since it was mounted. Otherwise they say **inactive** or **degraded** with the reasons, and exit 3. A missing backing directory, a mount of another directory, and a daemon that doesn't answer are each reported; nothing falls back to recording a different directory.
 
@@ -371,22 +375,23 @@ None of this is access control. Any program running as the user can read the sta
 
 ## 16. Coverage
 
-Amber records only what passes through its mount on this machine. `amber coverage` prints, from `coverage::sight`:
+Amber records only what passes through its mount on this machine. `amber coverage` prints, from `coverage::mount_sight` and `coverage::sight`:
 
 | Place | What Amber says |
 |---|---|
-| The mounted workspace, registered and recording | protected |
+| The mounted workspace, registered and protected | protected |
+| The mounted workspace while its protection is degraded | partially observed: what comes through the mount is still recorded |
 | The backing directory, written directly | unobserved; found afterwards as external changes (section 10) |
 | Another Git worktree of the repository | unregistered, or a workspace of its own with separate history |
-| A container that binds the mounted workspace | partially observed: changes are recorded, its processes can't be named |
+| A container that binds the mounted workspace | partially observed: what it changes through the mount is recorded, its processes can't be named. A runtime that runs as another user, as rootful Docker does, can't open the mount at all |
 | A container that binds the backing directory | unobserved |
 | A remote machine, a cloud agent, a network copy | unobserved |
 
-Remote SSH editing, development containers, network filesystems as backing storage and IDE-managed temporary workspaces haven't been tested. A network filesystem is outside the supported scope of section 1.
+Remote SSH editing, development containers, rootless container runtimes and network filesystems as backing storage haven't been tested. A network filesystem is outside the supported scope of section 1.
 
 ### Application compatibility
 
-No GUI or AI application has been tested against an Amber mount, so there is no compatibility matrix yet. Fill it only from observed runs, one row per application and one column each for: capture, correct preimage and postimage, application identified, task identified, human and AI edits separable, automatic undo eligible, review required. What the tests in `tests/` establish is application-independent: capture, grouping, registered sessions and guarded restoration for processes that write through the mount with ordinary system calls, including atomic-save renames.
+[Application compatibility](compatibility.md) holds what was observed of editors, command-line AI agents, containers, worktrees and the login service against a real mount, and says "not tested" for the rest. Add to it only from observed runs of `tests/compat/`. What the tests in `tests/` establish is application-independent: capture, grouping, registered sessions and guarded restoration for processes that write through the mount with ordinary system calls, including atomic-save renames.
 
 ## 17. CLI surface and v1 milestones
 
@@ -456,7 +461,7 @@ Exit codes: 0 done; 1 refused or failed; 2 usage; 3 degraded, inactive, or a che
 | Command | Behavior |
 |---|---|
 | `amber mount` | Open `/dev/fuse`, attach the mount, enter the request loop. `--foreground` keeps the daemon in the foreground. `--hide-history` serves the tree without `.amber/`. `--baseline` records every tracked file and makes a baseline checkpoint, as a registered workspace's mount does. |
-| `amber unmount` | Drain tracked handles and pending capture before clean detach; report a busy or degraded state explicitly. Backing files remain in place. The daemon records every batch with unrecorded changes, then reports what is open. With anything open, the mount stays and the open files are listed (exit 1). After a capture failure, it detaches and exits 3. Require a matching `fuse.amber` mount in the mount table. An explicit `--state` must match its source. If no daemon answers, detach that Amber mount without draining and report it. |
+| `amber unmount` | Drain tracked handles and pending capture before clean detach; report a busy or degraded state explicitly. Backing files remain in place. The daemon records every batch with unrecorded changes, then reports what is open. With anything open, the mount stays and the open files are listed (exit 1). After a capture failure, it detaches and exits 3. Require a matching `fuse.amber` mount in the mount table. An explicit `--state` must match its source. If no daemon answers, detach that Amber mount without draining and report it. A copy of the mount in another mount namespace, as a container or a sandboxed application keeps one, outlives the detach: the daemon is then asked to end, and does unless a file is open through that copy, which is reported (exit 16). |
 | `amber status` | Print mount state, revision and object counts, stored bytes, pending recovery and known history gaps. While mounted, also print the daemon's open files and whether capture is suspended. Pending recovery or a known gap gives exit status 3. |
 | `amber status [NAME]` | The workspace's protection, Git branch, and its activity as a timeline of sessions, groups, checkpoints and restorations, each with the commands that act on it. Exit 3 unless protected. `amber status --state DIR` with nothing else keeps the form above. |
 | `amber gc` | Request coordinated retention and collection. `--max-bytes` sets a best-effort target. Report reachable, reclaimed, and pending bytes separately. Use `unknown` if pending files cannot be measured. A partial deletion failure reports zero confirmed reclaimed bytes and exits nonzero. While mounted, the daemon runs it between requests, with open history handles pinning their objects; otherwise it runs in the command under the state lock. |
