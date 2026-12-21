@@ -79,7 +79,7 @@ Mounting is not a method: Amber can't start a process. The client starts `amber 
 - `HUNK` is `{"before_start": N, "after_start": N, "lines": [{"kind": " "|"-"|"+", "text": TEXT}]}`: up to 3 equal lines around each change, starts numbered as `diff -u` numbers them. A line's `text` has no newline.
 - For a session or group, `before` is what the file held before its first change there and `after` what its last change left. For a checkpoint, `before` is the checkpoint and `after` the file now. For a revision, its own two sides.
 
-`REVISION` is `{"ref": "v<N>", "path": PATH, "time": TIME, "what": TEXT, "bytes": N|null, "writer": TEXT, "session": REF|null, "outside": bool, "held": bool, "renamed_from": PATH|null, "branch": BRANCH|null}`. With `follow`, `history` continues under the name a file was renamed from, and each revision's `path` says which name it was recorded under.
+`REVISION` is `{"ref": "v<N>", "path": PATH, "time": TIME, "what": TEXT, "bytes": N|null, "writer": TEXT, "session": REF|null, "outside": bool, "held": bool, "renamed_from": PATH|null, "branch": BRANCH|null}`. With `follow`, `history` also lists what was recorded, before a rename, under the name the file was renamed from; each revision's `path` says which name it was recorded under. Every revision that `history` lists without `follow` is listed with it: a save that renames a temporary file over the path hides nothing that the path held before.
 
 `END` names one side of a comparison of `path`: `"v<N>"` (what that revision left), `"before:v<N>"` (what it replaced), `"c<N>"` (the checkpoint's version), `"start:s<N>"` (what the file held when the session began), `"current"` (the file now), or `{"text": TEXT}` (content the client supplies, such as Git's version of the file). A revision named in an `END` may be one recorded under an earlier name of the file.
 
@@ -153,7 +153,7 @@ An experiment starts from the workspace's files as they are, uncommitted changes
 | `forget` | `{"path"}` | `{"revisions": N, "objects": N, "bytes": N}` |
 | `integrations.list` | | `{"integrations": [{"id": N, "name": TEXT, "capabilities": [TEXT], "connected": bool, "verified": bool}], "participants": [PARTICIPANT]}` |
 
-`PARTICIPANT` is `{"id": TEXT, "label": TEXT, "kind": TEXT, "method": TEXT, "confidence": CONFIDENCE, "processes": [TEXT], "first_seen": TIME, "last_seen": TIME, "sessions": [REF], "revisions": N, "notes": [TEXT]}`. `label` is a profile's name, an integration's name or a process name, never an identity. `method` is `registered integration`, `observed process name`, `dedicated workspace`, `time window named by the user` or `none`.
+`PARTICIPANT` is `{"id": TEXT, "label": TEXT, "kind": TEXT, "method": TEXT, "confidence": CONFIDENCE, "processes": [TEXT], "first_seen": TIME, "last_seen": TIME, "sessions": [REF], "revisions": N, "notes": [TEXT]}`. `label` is a profile's name, an integration's name or a process name, never an identity. `kind` is the type that an application profile gives, and empty when no profile names the participant. `method` is `registered integration`, `observed process name`, `dedicated workspace`, `time window named by the user` or `none`.
 
 ## Rules for a client
 

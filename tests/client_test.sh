@@ -671,6 +671,20 @@ check('history without follow keeps to one name', {it['path'] for it in plain} =
 check('history with follow goes on under the earlier name', {it['path'] for it in followed} == {'r1.txt', 'r2.txt'} and len(followed) > len(plain), followed)
 check('the arrival names what it was renamed from', any(it['renamed_from'] == 'r1.txt' for it in followed), followed)
 older = [it for it in followed if it['path'] == 'r1.txt']
+# A save that renames a temporary file over the path, as `sed -i` does: the path's own history stays.
+write(mnt + '/over.txt', b'one\n')
+write(mnt + '/over.txt', b'one\ntwo\n')
+until(lambda: len(c.ok('history', {'workspace': 'main', 'path': 'over.txt'})['revisions']) >= 2)
+write(mnt + '/over-tmp9', b'one\ntwo\nthree\n')
+os.rename(mnt + '/over-tmp9', mnt + '/over.txt')
+until(lambda: any(it['renamed_from'] == 'over-tmp9' for it in c.ok('history', {'workspace': 'main', 'path': 'over.txt'})['revisions']))
+plain = c.ok('history', {'workspace': 'main', 'path': 'over.txt'})['revisions']
+followed = c.ok('history', {'workspace': 'main', 'path': 'over.txt', 'follow': True})['revisions']
+refs = lambda revisions: [it['ref'] for it in revisions]
+check('following a rename over a file loses none of its own revisions', all(ref in refs(followed) for ref in refs(plain)) and len(plain) >= 3, (plain, followed))
+check('and adds what the temporary name held', {it['path'] for it in followed} == {'over.txt', 'over-tmp9'}, followed)
+check('followed history stays newest first', refs(followed) == sorted(refs(followed), key=lambda ref: -int(ref[1:])), followed)
+check('a limit applies to followed history', len(c.ok('history', {'workspace': 'main', 'path': 'over.txt', 'follow': True, 'limit': 2})['revisions']) == 2)
 first_r1 = older[-1]['ref']
 d = c.ok('diff', {'workspace': 'main', 'path': 'r2.txt', 'from': first_r1, 'to': 'current'})
 check('an END may be a revision under the file\'s earlier name', d['before']['text'] == 'r one\n' and d['after']['text'] == 'r one\nmore\nlast\n', d)

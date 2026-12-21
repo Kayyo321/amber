@@ -2066,30 +2066,29 @@ impl ApiServer {
         ])
     }
 
-    /// A file's revisions, newest first. With `follow`, a rename's arrival leads on to the name that
-    /// the file had before it.
+    /// A file's revisions, newest first. With `follow`, a rename's arrival also brings in what was
+    /// recorded before it under the name that the file came from. The path's own revisions all stay:
+    /// a save that renames a temporary file over this one must not hide what the path held before.
     fn history(&mut self, params: &Params) -> Answer {
         let (target, _) = workspace_of(params)?;
         let path = params.need_path("path")?;
         let limit = params.count("limit", MOST)?.unwrap_or(HISTORY_LIMIT) as usize;
         let follow = params.flag("follow")?.unwrap_or(false);
         let index = load(&target)?;
-        let mut name = path.clone();
-        let mut seen: Vec<Vec<u8>> = vec![name.clone()];
+        let mut names: Vec<Vec<u8>> = vec![path.clone()];
         let mut revisions: Vec<Json> = Vec::new();
         for change in index.changes.iter().rev() {
             if revisions.len() >= limit {
                 break;
             }
-            if change.path != name {
+            if !names.contains(&change.path) {
                 continue;
             }
             revisions.push(self.revision_json(&index, change));
             if let (true, Some(source)) = (follow, &change.source) {
-                // A file renamed back and forth is followed once round.
-                if !seen.contains(source) {
-                    seen.push(source.clone());
-                    name = source.clone();
+                // From here back, the earlier name's revisions belong to this file too.
+                if !names.contains(source) {
+                    names.push(source.clone());
                 }
             }
         }
