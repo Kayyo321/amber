@@ -1,3 +1,6 @@
 /bazel-*
 /MODULE.bazel.lock
 /user.bazelrc
+
+# The graphical client builds with Cargo.
+/gui/target/

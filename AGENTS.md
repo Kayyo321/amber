@@ -9,7 +9,16 @@ Amber is a design for a mountable versioning filesystem. The canonical spec is [
 - Put AnTT `requires` / `ensures` contracts on core functions. Specs live in `specs/`; proofs live in `proofs/`.
 - Depend only on Rattle's minimal stdlib: `core`, `os`, `alloc`, `std`, `heap` (plus `access` / `global` when the allocator requires them).
 - `--proved` builds target **x86-64 Linux**. That is the primary verification target.
-- Do not add Cargo, `Cargo.toml`, crates.io dependencies, or a Rust package manager workflow.
+- Do not add Cargo, `Cargo.toml`, crates.io dependencies, or a Rust package manager workflow, except in `gui/` (below).
+
+### The graphical client (`gui/`)
+
+By the owner's decision, the graphical client is written in Rust, built with Cargo, and lives in `gui/` in this repository. It is outside the trusted computing base, and it stays there:
+
+- It talks only to `amber client` ([`docs/client-protocol.md`](docs/client-protocol.md)). It never opens the state directory, the index or the control socket, and never writes a workspace's files.
+- It renders what the protocol gives it. Protection, attribution, coverage and what a restoration may do are decided in Rattle; do not recompute them in the client.
+- It may start processes that Rattle can't: the `amber` binary, `systemctl --user`, `git worktree`, and the application that opens a folder.
+- Nothing under `crates/` may depend on `gui/`, and the Bazel build does not build it.
 
 Iterate with `rattle build --unproved` or Bazel `proved = False` only for local speed. Before claiming a verified-core change, run the pinned proved target, name the checked contracts, and separately test the Linux/FFI behaviors those contracts assume.
 
