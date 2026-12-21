@@ -383,7 +383,7 @@ fn status(args: &[Vec<u8>]) -> Outcome {
 /// Who an entry is shown under, in words that claim no more than the record does. An automatic
 /// group and a session over a time window carry a process name, which is what procfs gave and
 /// nothing more. Anything else that has a name got it from an integration.
-fn who_words(view: &View, entry: &Entry) -> String {
+pub fn who_words(view: &View, entry: &Entry) -> String {
     if entry.who.is_empty() {
         return "-".to_string();
     }
@@ -460,7 +460,7 @@ fn session(args: &[Vec<u8>]) -> Outcome {
     }
 }
 
-fn session_kind(kind: i64) -> &'static str {
+pub fn session_kind(kind: i64) -> &'static str {
     match kind {
         records::SESSION_WINDOW => "time window",
         records::SESSION_REGISTERED => "registered by an integration",
@@ -482,7 +482,7 @@ fn session_who(view: &View, session: &Session) -> String {
     }
 }
 
-fn session_outcome(session: &Session) -> &'static str {
+pub fn session_outcome(session: &Session) -> &'static str {
     match (session.to_ns, session.outcome) {
         (None, _) => "in progress",
         (_, Some(records::OUTCOME_COMPLETED)) => "completed",
@@ -770,7 +770,7 @@ fn checkpoint(args: &[Vec<u8>]) -> Outcome {
     }
 }
 
-fn checkpoint_kind(kind: i64) -> &'static str {
+pub fn checkpoint_kind(kind: i64) -> &'static str {
     match kind {
         records::CHECKPOINT_MANUAL => "manual",
         records::CHECKPOINT_BASELINE => "baseline",
@@ -1001,7 +1001,7 @@ fn tracked_paths(call: &Call, view: &View, given: &[u8]) -> Vec<Vec<u8>> {
     found
 }
 
-fn what_words(change: &Change) -> String {
+pub fn what_words(change: &Change) -> String {
     match change.what {
         What::Captured => "captured".to_string(),
         What::Preimaged => "preimage".to_string(),
@@ -1019,7 +1019,7 @@ fn what_words(change: &Change) -> String {
 /// Who wrote a revision, as far as the record says. A restoration and a change found outside the
 /// mount say so themselves. A registered session is one that the daemon tied the writer to. A
 /// process name alone is an observation, and is worded as one.
-fn writer_words(view: &View, change: &Change) -> String {
+pub fn writer_words(view: &View, change: &Change) -> String {
     if let Some(id) = change.restore {
         return format!("restoration r{}", id);
     }

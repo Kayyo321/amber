@@ -12,7 +12,8 @@ load("@rules_shell//shell:sh_test.bzl", "sh_test")
 # review_test: the format upgrade, undo, restore, guards, restorations that die, changes outside the
 #   mount, retention, experiments, registered sessions and the acceptance scenario.
 # mcp_test: integrations and the MCP server.
-# The last three also need python3.
+# client_test: `amber client`, the user interface's protocol.
+# The last four also need python3.
 [
     sh_test(
         name = name,
@@ -33,5 +34,6 @@ load("@rules_shell//shell:sh_test.bzl", "sh_test")
         ("status_test", []),
         ("review_test", ["fixtures/state-v1.tar"]),
         ("mcp_test", []),
+        ("client_test", []),
     ]
 ]

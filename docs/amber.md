@@ -336,6 +336,8 @@ An integration is optional. `amber adapter register NAME` gives it a token and a
 
 `amber mcp` is a Model Context Protocol server on standard input and output for one workspace. Its read tools return the status, activity, a session, a diff, a file's history and a restoration preview; its other tools open and end the server's own session (tied to the process that started the server), ask for a checkpoint, report a result and propose a restoration. There is no tool that applies, undoes, deletes or configures anything. A proposal is listed by `amber proposals`; only the user applies it, with `amber undo` or `amber restore`, after the preview.
 
+`amber client` serves a user interface on standard input and output: [client protocol 1](client-protocol.md), one JSON request and one answer per line. Every answer comes from the code that the commands use; a restoration it applies goes through the same plan, token, approval and mount as `amber undo --apply`.
+
 A process that a registered session is tied to can't begin a restoration, remove history, delete or edit sessions and checkpoints, settle proposals, or end a session without its integration's token. This is a check on the control socket's peer, not isolation: see the assumptions in section 2.
 
 ## 15. Privacy
@@ -420,6 +422,7 @@ amber notify benchmark-result --token T --name TEXT --value TEXT [--summary TEXT
 amber notify checkpoint --token T [NAME]
 amber notify propose-restore --token T REF [--note TEXT]
 amber mcp
+amber client [--utc-offset +HH:MM]
 ```
 
 The commands after `gc` take `--workspace NAME` or `--state DIR`; without either, the workspace is the registered one that holds the current directory. `REF` is `s<N>` for a session, `g<N>` for an automatic group, `c<N>` for a checkpoint, `r<N>` for a restoration and `v<N>` for a revision. `WHEN` is `now`, `-15m`, `-2h`, `-1d`, `@SECONDS`, `HH:MM`, `YYYY-MM-DD` or `"YYYY-MM-DD HH:MM"`.

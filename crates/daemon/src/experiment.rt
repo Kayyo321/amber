@@ -31,29 +31,29 @@ use crate::workspace;
 const MAX_LOADED: u64 = 1 << 30;
 
 /// One file that an experiment left different from its baseline.
-struct Delta {
-    path: Vec<u8>,
-    base: State,
-    theirs: State,
-    base_bytes: Option<Vec<u8>>,
-    theirs_bytes: Option<Vec<u8>>,
+pub struct Delta {
+    pub path: Vec<u8>,
+    pub base: State,
+    pub theirs: State,
+    pub base_bytes: Option<Vec<u8>>,
+    pub theirs_bytes: Option<Vec<u8>>,
     /// The file's mode in the experiment, if it is there.
-    mode: Option<u32>,
+    pub mode: Option<u32>,
 }
 
 /// What an experiment holds now, against its baseline.
-struct Survey {
+pub struct Survey {
     /// The checkpoint that this survey made of the experiment as it is now.
-    snapshot: u64,
+    pub snapshot: u64,
     /// Whether both checkpoints hold every tracked file.
-    complete: bool,
-    deltas: Vec<Delta>,
+    pub complete: bool,
+    pub deltas: Vec<Delta>,
     /// Files that one of the checkpoints couldn't hold, and why.
-    unheld: Vec<(Vec<u8>, String)>,
+    pub unheld: Vec<(Vec<u8>, String)>,
     /// The latest test result that was reported there.
-    tests: Option<String>,
+    pub tests: Option<String>,
     /// The latest value of each benchmark that was reported there.
-    benchmarks: Vec<String>,
+    pub benchmarks: Vec<String>,
 }
 
 fn failed<T>(message: String) -> Result<T, Problem> {
@@ -76,11 +76,11 @@ fn checkpoint(target: &Target, name: &[u8]) -> Result<(u64, bool), String> {
     }
 }
 
-fn forget_checkpoint(target: &Target, id: u64) {
+pub fn forget_checkpoint(target: &Target, id: u64) {
     let _ = client::send(target, &Command::new(b"checkpoint-delete", &[id.to_string().as_bytes()]));
 }
 
-fn experiment_named(name: &[u8]) -> Result<(Workspace, Workspace), String> {
+pub fn experiment_named(name: &[u8]) -> Result<(Workspace, Workspace), String> {
     let all = client::workspaces()?;
     let entry = registry::find(&all, name).ok_or(format!("no workspace is named {}", text::display(name)))?;
     let parent = entry.parent.as_ref().ok_or(format!(
@@ -94,7 +94,7 @@ fn experiment_named(name: &[u8]) -> Result<(Workspace, Workspace), String> {
 
 /// Compares the experiment as it is now with its baseline. The checkpoint that it takes is the
 /// caller's to keep or to forget. With `load`, the changed files' bytes are read.
-fn survey(entry: &Workspace, filters: &[Vec<u8>], name: &[u8], load: bool) -> Result<Survey, String> {
+pub fn survey(entry: &Workspace, filters: &[Vec<u8>], name: &[u8], load: bool) -> Result<Survey, String> {
     let shown = text::display(&entry.name);
     let baseline = entry.baseline.ok_or(format!("the experiment {} has no baseline checkpoint, so what it changed can't be told", shown))?;
     let target = client::target_of(entry);
@@ -190,7 +190,7 @@ fn survey(entry: &Workspace, filters: &[Vec<u8>], name: &[u8], load: bool) -> Re
     result
 }
 
-fn tag_of(delta: &Delta) -> &'static str {
+pub fn tag_of(delta: &Delta) -> &'static str {
     match (delta.base, delta.theirs) {
         (State::Absent, _) => "created",
         (_, State::Absent) => "deleted",
@@ -198,7 +198,7 @@ fn tag_of(delta: &Delta) -> &'static str {
     }
 }
 
-fn counts(delta: &Delta) -> (Option<usize>, Option<usize>) {
+pub fn counts(delta: &Delta) -> (Option<usize>, Option<usize>) {
     if cli_restore::is_plain_text(&delta.base_bytes) && cli_restore::is_plain_text(&delta.theirs_bytes) {
         let (a, b) = (delta.base_bytes.as_deref().unwrap_or(b""), delta.theirs_bytes.as_deref().unwrap_or(b""));
         let (added, removed) = diff::count(&diff::hunks(&diff::lines(a), &diff::lines(b)));
@@ -499,14 +499,13 @@ fn review(args: &Args, diffs: bool) -> Result<u8, Problem> {
     Ok(0)
 }
 
-/// `amber experiment import NAME [PATH]...`: the preview, or with `--apply TOKEN` the change.
-fn import(args: &Args) -> Result<u8, Problem> {
-    let name = name_of(args, "import")?;
-    let (entry, main) = experiment_named(&name)?;
-    let filters: Vec<Vec<u8>> = args.positional[2..].to_vec();
-    let target = client::target_of(&main);
+/// The plan that imports an experiment's changes into the workspace it came from, the survey that
+/// it was made from, and that workspace's daemon, if one answers. The survey's checkpoint is the
+/// caller's to keep or to forget.
+pub fn import_plan(entry: &Workspace, main: &Workspace, filters: &[Vec<u8>]) -> Result<(Plan, Survey, Option<client::Live>), String> {
+    let target = client::target_of(main);
     let label = format!("imported into {}", text::display(&main.name));
-    let survey = survey(&entry, &filters, label.as_bytes(), true)?;
+    let survey = survey(entry, filters, label.as_bytes(), true)?;
     let live = client::live(&target);
     let root = match &live {
         Some(live) => live.mountpoint.clone(),
@@ -554,6 +553,16 @@ fn import(args: &Args) -> Result<u8, Problem> {
         facts,
         files,
     };
+    Ok((plan, survey, live))
+}
+
+/// `amber experiment import NAME [PATH]...`: the preview, or with `--apply TOKEN` the change.
+fn import(args: &Args) -> Result<u8, Problem> {
+    let name = name_of(args, "import")?;
+    let (entry, main) = experiment_named(&name)?;
+    let filters: Vec<Vec<u8>> = args.positional[2..].to_vec();
+    let target = client::target_of(&main);
+    let (plan, survey, live) = import_plan(&entry, &main, &filters)?;
     let experiment = client::target_of(&entry);
     let given = args.value(b"--apply").map(|it| it.to_vec());
     let outcome = match &given {

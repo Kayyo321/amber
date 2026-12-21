@@ -4,7 +4,7 @@
 
 ## Framing
 
-- One JSON object per line, UTF-8, at most 8 MiB. Requests are answered in order.
+- One JSON object per line, UTF-8, at most 4 MiB. A longer line gets a `parse` error and is skipped. Requests are answered in order.
 - Request: `{"id": N, "method": "NAME", "params": {...}}`. `params` may be left out.
 - Success: `{"id": N, "ok": true, "result": {...}}`.
 - Failure: `{"id": N, "ok": false, "error": {"code": "CODE", "message": "TEXT"}}`.
@@ -12,7 +12,7 @@
 - A line that isn't a JSON object gets `{"id": null, "ok": false, "error": {"code": "parse", ...}}`. End of input ends the server.
 - The first request is `hello`. Until then every other method is refused with `usage`.
 
-A path is a string. Bytes that aren't UTF-8, control bytes and backslashes are written `\xNN` and `\\`, as `amber` prints them. A client sends a path back exactly as it received it. Times are `{"unix": SECONDS, "text": "2026-12-21 14:32"}`, local to the server's `--utc-offset` (default UTC). A `ref` is `s<N>`, `g<N>`, `c<N>`, `r<N>` or `v<N>`.
+A path is a string. A backslash is written `\\`, and each byte of anything that isn't a printable UTF-8 character (bytes that aren't UTF-8, control characters, characters that show nothing or turn the text's direction) is written `\xNN`. A client sends a path back exactly as it received it; a backslash that starts neither escape is a `usage` error. File content in a `DIFF` is escaped the same way only if it isn't UTF-8, and keeps its newlines and tabs. Times are `{"unix": SECONDS, "text": "2026-12-21 14:32"}`, local to the server's `--utc-offset` (default UTC). A `ref` is `s<N>`, `g<N>`, `c<N>`, `r<N>` or `v<N>`.
 
 Every method but `hello` and the `workspaces.*` ones takes `"workspace": NAME`, a registered workspace.
 
@@ -22,7 +22,7 @@ Every method but `hello` and the `workspaces.*` ones takes `"workspace": NAME`, 
 
 | Method | Params | Result |
 |---|---|---|
-| `hello` | `{"client": TEXT}` | `{"protocol": 1, "amber": VERSION}` |
+| `hello` | `{"client": TEXT}` | `{"protocol": 1, "amber": VERSION}`; `VERSION` is `"1"` until Amber has release versions |
 
 A client must stop if `protocol` isn't 1.
 
@@ -33,7 +33,7 @@ A client must stop if `protocol` isn't 1.
 | `workspaces.list` | | `{"workspaces": [WORKSPACE]}` |
 | `workspaces.add` | `{"dir", "name"?, "mountpoint"?, "automount"?: bool, "hide_history"?: bool, "application"?, "git_exclude"?: bool}` | `{"workspace": WORKSPACE, "lines": [TEXT]}` |
 | `workspaces.remove` | `{"name"}` | `{"lines": [TEXT]}` |
-| `workspaces.unmount` | `{"name"}` | `{"lines": [TEXT], "open_files": [PATH]}`; `busy` if files are open |
+| `workspaces.unmount` | `{"name"}` | `{"lines": [TEXT], "open_files": [PATH]}`; `busy` if files are open, with the error's `"open_files": [PATH]`; `unmounted` if it isn't mounted |
 
 `WORKSPACE` is `{"name", "backing", "mountpoint", "state", "automount": bool, "hide_history": bool, "application": TEXT|null, "experiment_of": NAME|null, "mounted": bool, "protection": "protected"|"degraded"|"inactive", "notes": [TEXT], "git": {"branch": TEXT|null, "commit": TEXT|null}|null}`.
 
@@ -45,13 +45,13 @@ Mounting is not a method: Amber can't start a process. The client starts `amber 
 
 | Method | Params | Result |
 |---|---|---|
-| `status` | `{"days"?: N, "limit"?: N}` | `{"workspace": WORKSPACE, "entries": [ENTRY], "proposals": [PROPOSAL]}` |
+| `status` | `{"days"?: N, "limit"?: N}` (default: every day, 200 entries) | `{"workspace": WORKSPACE, "entries": [ENTRY], "proposals": [PROPOSAL]}` |
 | `subject` | `{"ref"}` | `SUBJECT` |
 | `diff` | `{"ref", "path"}` | `DIFF` |
-| `history` | `{"path", "limit"?: N}` | `{"revisions": [REVISION]}` |
+| `history` | `{"path", "limit"?: N}` (default 50), newest first | `{"revisions": [REVISION]}` |
 | `check` | `{"full"?: bool}` | `{"lines": [TEXT], "changed": N}` |
 
-`ENTRY` is `{"ref": REF|null, "kind": "session"|"group"|"checkpoint"|"restoration"|"external"|"first-record", "time": TIME, "who": TEXT, "title": TEXT, "summary": TEXT, "confidence": CONFIDENCE|null, "coverage": COVERAGE|null, "in_progress": bool, "lines": [TEXT], "actions": [ACTION]}`, newest first.
+`ENTRY` is `{"ref": REF|null, "kind": "session"|"group"|"checkpoint"|"restoration"|"external"|"first-record"|"result"|"gap", "time": TIME, "who": TEXT, "title": TEXT, "summary": TEXT, "confidence": CONFIDENCE|null, "coverage": COVERAGE|null, "in_progress": bool, "lines": [TEXT], "actions": [ACTION]}`, newest first.
 
 - `who` is a label ("You", a process name, an integration's name), never an identity.
 - `CONFIDENCE` is `"confirmed"`, `"observed"`, `"mixed"` or `"unattributed"`. `COVERAGE` is `"complete"`, `"partial"` or `"none"`.
@@ -59,7 +59,7 @@ Mounting is not a method: Amber can't start a process. The client starts `amber 
 
 `PROPOSAL` is `{"id": N, "ref": REF, "note": TEXT|null, "by": TEXT}`.
 
-`SUBJECT` is `{"ref", "kind", "title", "who", "from": TIME, "to": TIME|null, "confidence", "coverage", "notes": [TEXT], "files": [FILE], "results": [RESULT], "pinned": bool|null}`.
+`SUBJECT` is `{"ref", "kind": "session"|"group"|"checkpoint"|"restoration"|"revision"|"experiment", "title", "who", "from": TIME, "to": TIME|null, "confidence": CONFIDENCE|null, "coverage": COVERAGE|null, "notes": [TEXT], "files": [FILE], "results": [RESULT], "pinned": bool|null}`. `confidence` is null for a checkpoint, a restoration and a revision; `coverage` is null for a restoration and a revision, and for a checkpoint says whether it is complete. `pinned` is a session's alone.
 
 - `FILE` is `{"path", "change": "created"|"modified"|"deleted", "added": N, "removed": N, "revisions": N, "outside": bool, "writers": [TEXT]}`.
 - `RESULT` is `{"kind": "tests"|"benchmark", "passed": bool|null, "name": TEXT|null, "value": TEXT|null, "summary": TEXT|null, "time": TIME}`.
@@ -67,7 +67,7 @@ Mounting is not a method: Amber can't start a process. The client starts `amber 
 `DIFF` is `{"path", "before": SIDE, "after": SIDE, "hunks": [HUNK]}`.
 
 - `SIDE` is `{"state": "absent"|"present"|"unknown", "text": TEXT|null, "binary": bool, "bytes": N}`. `text` is null for binary content, unknown content, and content over 1 MiB.
-- `HUNK` is `{"before_start": N, "after_start": N, "lines": [{"kind": " "|"-"|"+", "text": TEXT}]}`.
+- `HUNK` is `{"before_start": N, "after_start": N, "lines": [{"kind": " "|"-"|"+", "text": TEXT}]}`: up to 3 equal lines around each change, starts numbered as `diff -u` numbers them. A line's `text` has no newline.
 - For a session or group, `before` is what the file held before its first change there and `after` what its last change left. For a checkpoint, `before` is the checkpoint and `after` the file now. For a revision, its own two sides.
 
 `REVISION` is `{"ref": "v<N>", "time": TIME, "what": TEXT, "bytes": N|null, "writer": TEXT, "session": REF|null, "outside": bool, "held": bool}`.
@@ -80,7 +80,7 @@ Mounting is not a method: Amber can't start a process. The client starts `amber 
 | `apply` | `{"kind", "ref", "paths"?, "token", "select"?: [PATH], "earlier"?: [PATH], "theirs"?: [PATH], "keep"?: [PATH]}` | `APPLIED`, or error `stale` |
 | `restores.list` | | `{"restorations": [{"ref": "r<N>", "time": TIME, "kind": TEXT, "source": TEXT, "state": TEXT, "applied": N, "steps": N, "checkpoint": REF|null}]}` |
 
-For `import`, `ref` is an experiment's name and `workspace` is its parent. `undo` takes `s`, `g`, `r` and `v` refs; `restore` takes `c` and `v` refs.
+For `import`, `ref` is an experiment's name and `workspace` is its parent. `undo` takes `s`, `g` and `r` refs; `restore` takes `c` and `v` refs. Only a checkpoint's `restore` and an import take `paths`.
 
 `PREVIEW` is `{"token": TEXT, "title": TEXT, "facts": [TEXT], "mounted": bool, "files": [PLANNED], "text": TEXT}`.
 
@@ -92,7 +92,7 @@ For `import`, `ref` is an experiment's name and `workspace` is its parent. `undo
 
 `apply` sends the user's choices: a path in `select` takes `"apply"`, in `earlier` or `theirs` takes that, in `keep` is left alone. An `exact` file not in `keep` is applied. The server recomputes the plan; if `token` no longer matches, the error is `stale` and its `message` says so; the client asks for a new preview. `apply` is the user's approval at Amber's interface: a client sends it only after showing the preview that carried the token, on an explicit confirmation.
 
-`APPLIED` is `{"restoration": "r<N>", "checkpoint": REF|null, "applied": N, "total": N, "files": [{"path", "outcome": "restored"|"left", "reason": TEXT|null}], "lines": [TEXT]}`.
+`APPLIED` is `{"restoration": "r<N>"|null, "checkpoint": REF|null, "applied": N, "total": N, "files": [{"path", "outcome": "restored"|"left", "reason": TEXT|null}], "lines": [TEXT]}`. When nothing was selected, nothing is changed: `restoration` is null and `applied` and `total` are 0.
 
 Undoing a restoration (`preview` and `apply` with `kind: "undo"` and an `r` ref) reverses exactly what it applied: that is redo, and taking a restoration back.
 
@@ -126,7 +126,7 @@ Undoing a restoration (`preview` and `apply` with `kind: "undo"` and an `r` ref)
 
 | Method | Params | Result |
 |---|---|---|
-| `coverage` | | `{"places": [{"place": TEXT, "sight": "protected"|"partially observed"|"unregistered"|"unobserved", "notes": [TEXT]}]}` |
+| `coverage` | | `{"places": [{"place": TEXT, "sight": "protected"|"partially observed"|"unregistered"|"unobserved", "notes": [TEXT]}]}`, as `amber coverage` prints them |
 | `privacy` | | `{"revisions": N, "objects": N, "bytes": N, "state": PATH, "history_hidden": bool|null, "task_text": bool, "lines": [TEXT]}` |
 | `privacy.set` | `{"task_text": bool}` | `{}` |
 | `forget.preview` | `{"path"}` | `{"revisions": N, "checkpoints": N, "lines": [TEXT]}` |

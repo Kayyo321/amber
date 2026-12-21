@@ -9,6 +9,7 @@
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
+mod api;
 mod backend;
 mod capture;
 mod cli_restore;
@@ -112,7 +113,7 @@ pub fn fail(message: &str) -> u8 {
 
 /// Prints every command.
 fn usage() {
-    eprintln!("{}\n{}\n{}\n{}", USAGE, cli_status::USAGE, cli_restore::USAGE, mcp::USAGE);
+    eprintln!("{}\n{}\n{}\n{}\n{}", USAGE, cli_status::USAGE, cli_restore::USAGE, mcp::USAGE, api::USAGE);
 }
 
 fn main() -> u8 {
@@ -134,7 +135,7 @@ fn main() -> u8 {
         _ => {}
     }
     // The interface's commands take their own arguments. What they leave is the daemon's.
-    let families: [fn(&[u8], &[Vec<u8>]) -> Option<u8>; 3] = [cli_status::run, cli_restore::run, mcp::run];
+    let families: [fn(&[u8], &[Vec<u8>]) -> Option<u8>; 4] = [cli_status::run, cli_restore::run, mcp::run, api::run];
     for family in families {
         if let Some(code) = family(&command, &args[2..]) {
             return code;

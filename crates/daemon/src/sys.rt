@@ -561,3 +561,31 @@ pub fn read_link_at(dir: u32, name: &[u8], buffer: &mut [u8; 4096]) -> Result<us
     };
     answer(linux::readlinkat(dir, &string, buffer, 4096))
 }
+
+/// A new descriptor for what `fd` is.
+#[unconfined]
+pub fn duplicate(fd: u32) -> Result<u32, i32> {
+    match answer(linux::dup(fd)) {
+        Ok(it) => Ok(it as u32),
+        Err(errno) => Err(errno),
+    }
+}
+
+/// Makes `target` a descriptor for what `source` is, closing what `target` was.
+#[unconfined]
+pub fn duplicate_onto(source: u32, target: u32) -> Result<(), i32> {
+    unit(unsafe { linux::dup2(source, target) })
+}
+
+/// An anonymous file in memory, closed on exec.
+#[unconfined]
+pub fn memory_file(name: &[u8]) -> Result<u32, i32> {
+    let string = match terminated(name) {
+        Some(it) => it,
+        None => return Err(ENAMETOOLONG),
+    };
+    match answer(linux::memfd_create(&string, 1)) {
+        Ok(fd) => Ok(fd as u32),
+        Err(errno) => Err(errno),
+    }
+}

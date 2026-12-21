@@ -538,7 +538,7 @@ pub fn preview_text(target: &Target, subject: &Subject) -> Result<String, String
     Ok(preview(&plan, &Style { width: 100, color: false, unicode: false }))
 }
 
-fn plan_for(view: &View, root: &[u8], target: &Target, subject: &Subject, filters: &[Vec<u8>]) -> Result<Plan, String> {
+pub fn plan_for(view: &View, root: &[u8], target: &Target, subject: &Subject, filters: &[Vec<u8>]) -> Result<Plan, String> {
     match subject {
         Subject::Session(_) | Subject::Group(_) => plan_undo(view, root, subject, is_apart(target), client::now_ns()),
         Subject::Restoration(id) => plan_restoration(view, root, *id),
@@ -625,35 +625,62 @@ struct Step<'a> {
     bytes: Option<&'a [u8]>,
 }
 
-/// Applies a plan with the user's choices. `given` is the token that the user passed.
-pub fn apply(target: &Target, live: Option<&Live>, plan: &Plan, args: &Args, given: &[u8]) -> Result<u8, Problem> {
+/// What the user chose for a plan's files: the paths given with `--select`, with `--earlier` or
+/// `--theirs`, with `--keep`, and whether `--all` was given.
+pub struct Choices {
+    pub select: Vec<Vec<u8>>,
+    pub earlier: Vec<Vec<u8>>,
+    pub keep: Vec<Vec<u8>>,
+    pub all: bool,
+}
+
+/// A restoration that ran.
+pub struct Applied {
+    pub restoration: u64,
+    pub checkpoint: Option<u64>,
+    /// How many steps the choices called for.
+    pub total: usize,
+    /// Each step that the daemon settled, and whether it was applied.
+    pub files: Vec<(Vec<u8>, bool)>,
+    /// The steps that this command couldn't write, and why.
+    pub refused: Vec<(Vec<u8>, String)>,
+    /// The exit status of `restore-end`.
+    pub code: u8,
+}
+
+/// How applying a plan went.
+pub enum Applying {
+    /// The token isn't this plan's.
+    Stale,
+    Unmounted,
+    /// The choices called for no step.
+    Nothing,
+    /// The daemon refused to begin, with its reply.
+    Refused(Vec<Vec<u8>>, u8),
+    Done(Applied),
+}
+
+/// Applies a plan with the user's choices. `given` is the token that the user passed. This is the
+/// user's approval at Amber's own interface, of a preview that was shown.
+pub fn apply_choices(target: &Target, live: Option<&Live>, plan: &Plan, choices: &Choices, given: &[u8]) -> Result<Applying, Problem> {
     let shown = given == token(plan).as_bytes();
     if !shown {
-        println!("{}", preview(plan, &args.style()));
-        eprintln!("amber: that token is for another preview: the files or their history changed since. Nothing was changed; this is how it stands now.");
-        return Ok(ops::STALE);
+        return Ok(Applying::Stale);
     }
     let live = match live {
         Some(live) => live,
-        None => {
-            eprintln!("amber: the workspace isn't mounted. Amber changes files only through its mount, where each change is checked and recorded; `amber workspace open NAME` mounts it.");
-            return Ok(ops::UNMOUNTED);
-        }
+        None => return Ok(Applying::Unmounted),
     };
-    let named = |flag: &[u8]| -> Result<Vec<Vec<u8>>, Problem> {
-        let mut paths = Vec::new();
-        for value in args.values(flag) {
-            if !plan.files.iter().any(|file| file.path == value) {
+    let named = |values: &[Vec<u8>]| -> Result<Vec<Vec<u8>>, Problem> {
+        for value in values {
+            if !plan.files.iter().any(|file| file.path == *value) {
                 return Err(Problem::Failed(format!("{} isn't a file of this plan", text::display(value))));
             }
-            paths.push(value.to_vec());
         }
-        Ok(paths)
+        Ok(values.to_vec())
     };
-    let (selects, mut earlier, keeps) = (named(b"--select")?, named(b"--earlier")?, named(b"--keep")?);
-    // An import calls the version that it brings the experiment's.
-    earlier.extend(named(b"--theirs")?);
-    let all = args.has(b"--all");
+    let (selects, earlier, keeps) = (named(&choices.select)?, named(&choices.earlier)?, named(&choices.keep)?);
+    let all = choices.all;
     // The user confirms here, at Amber's own interface, a preview that was shown.
     let approval = planner::approval(Party::User, Party::User, true, shown);
     let mut steps: Vec<Step> = Vec::new();
@@ -686,8 +713,7 @@ pub fn apply(target: &Target, live: Option<&Live>, plan: &Plan, args: &Args, giv
         steps.push(Step { file, selected, choice, target, bytes });
     }
     if steps.is_empty() {
-        println!("Nothing was selected, so nothing was changed.");
-        return Ok(0);
+        return Ok(Applying::Nothing);
     }
     let kind: &[u8] = match plan.kind {
         records::RESTORE_UNDO => b"undo",
@@ -701,8 +727,7 @@ pub fn apply(target: &Target, live: Option<&Live>, plan: &Plan, args: &Args, giv
     }
     let (lines, code) = client::send(target, &begin)?;
     if code != 0 {
-        client::print_reply(&lines);
-        return Ok(code);
+        return Ok(Applying::Refused(lines, code));
     }
     let id = protocol::value_of(&lines, b"restore").and_then(text::number);
     let checkpoint = protocol::value_of(&lines, b"checkpoint").and_then(text::number);
@@ -710,7 +735,7 @@ pub fn apply(target: &Target, live: Option<&Live>, plan: &Plan, args: &Args, giv
         Some(id) => id,
         None => return Err(Problem::Failed("the daemon didn't name the restoration".to_string())),
     };
-    let mut refused: Vec<String> = Vec::new();
+    let mut refused: Vec<(Vec<u8>, String)> = Vec::new();
     for (index, step) in steps.iter().enumerate() {
         // The daemon recorded what these files held before it armed anything.
         if !planner::may_apply(step.file.decision, step.selected, step.choice, approval, checkpoint.is_some()) {
@@ -723,41 +748,88 @@ pub fn apply(target: &Target, live: Option<&Live>, plan: &Plan, args: &Args, giv
             _ => Err(sys::EINVAL),
         };
         if let Err(errno) = result {
-            // Said after the restoration ends: a closed terminal must not cut it short.
-            refused.push(format!("amber: left {} alone: {}", text::display(path), match errno {
+            refused.push((path.clone(), match errno {
                 sys::EBUSY => "it changed since the preview",
                 sys::ELOOP | sys::EXDEV => "a symlink or another filesystem is in its path",
                 _ => crate::describe(errno),
-            }));
+            }.to_string()));
         }
     }
     let (lines, code) = client::send(target, &Command::new(b"restore-end", &[id.to_string().as_bytes()]))?;
-    for line in &refused {
-        eprintln!("{}", line);
-    }
-    let mut applied = 0;
-    let mut left = 0;
+    let mut files = Vec::new();
     for line in &lines {
         let words: Vec<&[u8]> = line.split(|byte| *byte == b' ').collect();
         if let [b"step:", _, outcome, path] = words.as_slice() {
-            let path = text::unescape(path).unwrap_or_default();
-            if *outcome == b"applied" {
-                applied += 1;
-                println!("{}  {}", if plan.kind == records::RESTORE_IMPORT { "imported" } else { "restored" }, text::display(&path));
-            } else {
-                println!("left      {}  (changed since the preview, or couldn't be written)", text::display(&path));
-                left += 1;
-            }
+            files.push((text::unescape(path).unwrap_or_default(), *outcome == b"applied"));
         }
     }
-    println!("{} of {} files changed. Restoration r{}.", applied, steps.len(), id);
+    Ok(Applying::Done(Applied { restoration: id, checkpoint, total: steps.len(), files, refused, code }))
+}
+
+/// What `amber undo`, `amber restore` and `amber experiment import` print of a restoration that ran.
+pub fn applied_lines(plan: &Plan, applied: &Applied) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut count = 0;
+    let mut left = 0;
+    for (path, done) in &applied.files {
+        if *done {
+            count += 1;
+            out.push(format!("{}  {}", if plan.kind == records::RESTORE_IMPORT { "imported" } else { "restored" }, text::display(path)));
+        } else {
+            out.push(format!("left      {}  (changed since the preview, or couldn't be written)", text::display(path)));
+            left += 1;
+        }
+    }
+    out.push(format!("{} of {} files changed. Restoration r{}.", count, applied.total, applied.restoration));
     if left > 0 {
-        println!("{} {} left as {}.", left, if left == 1 { "file was" } else { "files were" }, if left == 1 { "it is" } else { "they are" });
+        out.push(format!("{} {} left as {}.", left, if left == 1 { "file was" } else { "files were" }, if left == 1 { "it is" } else { "they are" }));
     }
-    if let Some(checkpoint) = checkpoint {
-        println!("What they held before is in checkpoint c{}: `amber undo r{}` previews taking this back.", checkpoint, id);
+    if let Some(checkpoint) = applied.checkpoint {
+        out.push(format!("What they held before is in checkpoint c{}: `amber undo r{}` previews taking this back.", checkpoint, applied.restoration));
     }
-    Ok(code)
+    out
+}
+
+/// Applies a plan with the choices that the arguments give. `given` is the token that the user passed.
+pub fn apply(target: &Target, live: Option<&Live>, plan: &Plan, args: &Args, given: &[u8]) -> Result<u8, Problem> {
+    let mut earlier: Vec<Vec<u8>> = args.values(b"--earlier").iter().map(|it| it.to_vec()).collect();
+    // An import calls the version that it brings the experiment's.
+    earlier.extend(args.values(b"--theirs").iter().map(|it| it.to_vec()));
+    let choices = Choices {
+        select: args.values(b"--select").iter().map(|it| it.to_vec()).collect(),
+        earlier,
+        keep: args.values(b"--keep").iter().map(|it| it.to_vec()).collect(),
+        all: args.has(b"--all"),
+    };
+    match apply_choices(target, live, plan, &choices, given)? {
+        Applying::Stale => {
+            println!("{}", preview(plan, &args.style()));
+            eprintln!("amber: that token is for another preview: the files or their history changed since. Nothing was changed; this is how it stands now.");
+            Ok(ops::STALE)
+        }
+        Applying::Unmounted => {
+            eprintln!("amber: the workspace isn't mounted. Amber changes files only through its mount, where each change is checked and recorded; `amber workspace open NAME` mounts it.");
+            Ok(ops::UNMOUNTED)
+        }
+        Applying::Nothing => {
+            println!("Nothing was selected, so nothing was changed.");
+            Ok(0)
+        }
+        Applying::Refused(lines, code) => {
+            client::print_reply(&lines);
+            Ok(code)
+        }
+        Applying::Done(applied) => {
+            // Said after the restoration ends: a closed terminal must not cut it short.
+            for (path, why) in &applied.refused {
+                eprintln!("amber: left {} alone: {}", text::display(path), why);
+            }
+            for line in applied_lines(plan, &applied) {
+                println!("{}", line);
+            }
+            Ok(applied.code)
+        }
+    }
 }
 
 fn subject_of(args: &Args) -> Result<Subject, Problem> {
@@ -1092,7 +1164,7 @@ fn privacy(args: &[Vec<u8>]) -> Result<u8, Problem> {
     Ok(0)
 }
 
-fn sight_words(sight: Sight) -> &'static str {
+pub fn sight_words(sight: Sight) -> &'static str {
     match sight {
         Sight::ObservedLocal => "protected",
         Sight::PartlyObserved => "partially observed",
@@ -1101,19 +1173,24 @@ fn sight_words(sight: Sight) -> &'static str {
     }
 }
 
-/// `amber coverage`: what Amber sees of each place that can change the workspace's files. Only
-/// changes through this machine's mount of a registered workspace are recorded as they happen.
-fn coverage(args: &[Vec<u8>]) -> Result<u8, Problem> {
-    let args = Args::parse(args, &[], &[])?;
-    if !args.positional.is_empty() {
-        return usage("coverage takes no arguments");
-    }
-    let target = client::resolve(&args, None)?;
-    let live = client::live(&target);
+/// One place that can change a workspace's files, and what Amber sees of it.
+pub struct Seen {
+    pub place: String,
+    pub sight: Sight,
+    /// Words that follow the sight on its line, if any.
+    pub after: String,
+    pub notes: Vec<String>,
+}
+
+/// What Amber sees of each place that can change the workspace's files, and whether its mount
+/// records changes now. Only changes through this machine's mount of a registered workspace are
+/// recorded as they happen.
+pub fn coverage_of(target: &Target) -> (Vec<Seen>, bool) {
+    let live = client::live(target);
     // A workspace that was never mounted has no history to load, and nothing is seen of it.
-    let (protection, notes, outside, recorded) = match View::load(&target) {
+    let (protection, notes, outside, recorded) = match View::load(target) {
         Ok(view) => {
-            let (protection, notes) = view.protection(&target, live.as_ref());
+            let (protection, notes) = view.protection(target, live.as_ref());
             // The index says which tree its history is of, if the registry doesn't.
             let recorded = view.store.backing().ok().flatten().map(|it| it.2);
             (protection, notes, view.outside_since_mount(), recorded)
@@ -1128,39 +1205,66 @@ fn coverage(args: &[Vec<u8>]) -> Result<u8, Problem> {
     } else {
         places::sight(Place::ThroughMount, false, false, false)
     };
+    let mut out = Vec::new();
+    let seen = |place: String, sight: Sight, notes: Vec<String>| Seen { place, sight, after: String::new(), notes };
     let mount = live.as_ref().map(|it| it.mountpoint.clone()).or(target.mountpoint.clone());
-    match &mount {
-        Some(mount) => println!("Local workspace, opened at {}: {}", text::display(mount), sight_words(through)),
-        None => println!("Local workspace: {}", sight_words(through)),
-    }
-    for note in &notes {
-        println!("  {}", note);
-    }
+    let place = match &mount {
+        Some(mount) => format!("Local workspace, opened at {}", text::display(mount)),
+        None => "Local workspace".to_string(),
+    };
+    out.push(seen(place, through, notes));
     if let Some(backing) = target.backing.as_ref().or(recorded.as_ref()) {
-        println!("Backing directory {}, written directly: {}", text::display(backing), sight_words(places::sight(Place::BackingDirect, registered, recording, false)));
-        println!("  `amber check` finds such changes afterwards, as external ones: without who made them or what the file held in between.");
+        let mut notes = vec!["`amber check` finds such changes afterwards, as external ones: without who made them or what the file held in between.".to_string()];
         if outside > 0 {
-            println!("  {} changed that way since the mount.", plural(outside, "file"));
+            notes.push(format!("{} changed that way since the mount.", plural(outside, "file")));
         }
+        out.push(seen(
+            format!("Backing directory {}, written directly", text::display(backing)),
+            places::sight(Place::BackingDirect, registered, recording, false),
+            notes,
+        ));
         let all = client::workspaces().unwrap_or_default();
         for tree in crate::workspace::other_worktrees(backing) {
             let known = all.iter().find(|it| it.backing == tree);
             let sight = places::sight(Place::OtherWorktree, known.is_some(), false, false);
-            match known {
-                Some(workspace) => println!(
-                    "Git worktree {}: {} here; it is the workspace {}, with its own history",
-                    text::display(&tree),
-                    sight_words(sight),
-                    text::display(&workspace.name)
-                ),
-                None => println!("Git worktree {}: {}", text::display(&tree), sight_words(sight)),
-            }
+            let after = match known {
+                Some(workspace) => format!(" here; it is the workspace {}, with its own history", text::display(&workspace.name)),
+                None => String::new(),
+            };
+            out.push(Seen { place: format!("Git worktree {}", text::display(&tree)), sight, after, notes: Vec::new() });
         }
     }
-    println!("Container that binds the mounted workspace: {}", sight_words(places::sight(Place::Container, registered || live.is_some(), recording, true)));
-    println!("  Its changes are recorded; its processes can't be named from outside it.");
-    println!("Container that binds the backing directory: {}", sight_words(places::sight(Place::Container, registered || live.is_some(), recording, false)));
-    println!("Remote machine or cloud agent: {}", sight_words(places::sight(Place::Remote, registered, recording, false)));
-    println!("  What it changes reaches history only if it arrives through this mount, as whatever wrote it here.");
+    out.push(seen(
+        "Container that binds the mounted workspace".to_string(),
+        places::sight(Place::Container, registered || live.is_some(), recording, true),
+        vec!["Its changes are recorded; its processes can't be named from outside it.".to_string()],
+    ));
+    out.push(seen(
+        "Container that binds the backing directory".to_string(),
+        places::sight(Place::Container, registered || live.is_some(), recording, false),
+        Vec::new(),
+    ));
+    out.push(seen(
+        "Remote machine or cloud agent".to_string(),
+        places::sight(Place::Remote, registered, recording, false),
+        vec!["What it changes reaches history only if it arrives through this mount, as whatever wrote it here.".to_string()],
+    ));
+    (out, recording)
+}
+
+/// `amber coverage`: what Amber sees of each place that can change the workspace's files.
+fn coverage(args: &[Vec<u8>]) -> Result<u8, Problem> {
+    let args = Args::parse(args, &[], &[])?;
+    if !args.positional.is_empty() {
+        return usage("coverage takes no arguments");
+    }
+    let target = client::resolve(&args, None)?;
+    let (seen, recording) = coverage_of(&target);
+    for it in &seen {
+        println!("{}: {}{}", it.place, sight_words(it.sight), it.after);
+        for note in &it.notes {
+            println!("  {}", note);
+        }
+    }
     Ok(if recording { 0 } else { 3 })
 }
