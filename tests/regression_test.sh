@@ -3,6 +3,7 @@
 set -eu
 python3 - "$1" <<'PY'
 import json, os, re, sqlite3, subprocess, sys, tempfile, time
+from contextlib import closing
 from pathlib import Path
 
 binary = Path(sys.argv[1]).resolve(strict=True)
@@ -33,7 +34,7 @@ with tempfile.TemporaryDirectory(prefix="amber-regression-") as tmp:
         return amber("experiment", "new", name, "--dir", dest, *args, **kw)
 
     def query(sql, *args):
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             return conn.execute(sql, args).fetchall()
 
     def token():
